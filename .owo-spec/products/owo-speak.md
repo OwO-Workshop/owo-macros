@@ -120,7 +120,7 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 - **With OwO Mux (Opt-In Encrypted Transcripts Seam):**
   - `OwO Mux` never reads plaintext transcript or dictionary files from disk (none exist).
   - When the user enables `OwO Speak`'s optional `0600` `~/Library/Application Support/owo/speak/control.sock`, `OwO Mux`'s optional `Transcripts` tab connects as a `getpeereid()`-authenticated local peer to list, search, or copy decrypted `Me` / `Others` transcript snippets into an active coding agent session on demand.
-- **With OwO Pad & OwO Macros (`OwO-Workshop/owo-hardware`):**
+- **With OwO Pad (`OwO-Workshop/owo-hardware`) & OwO Macros (`OwO-Workshop/owo-macros`):**
   - OwO Pad's Key 0 (`KC_RCTL`, unwrapped zero-lag modifier) or `Fn` triggers push-to-talk / hands-free dictation directly with zero dependency on OwO Macros.
   - Optional future status cues can signal OwO Terminal (`thinking`/`working`/`happy` avatar states) strictly via local opt-in USB CDC Wire Protocol v1.
 - **With OwO Harness:** Built end-to-end by dogfooding `OwO-Workshop/owo-harness` (`ticket-runbook`, TDD, clean-slate audits, `ADR-0002` privacy gates).

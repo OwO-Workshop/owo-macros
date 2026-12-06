@@ -43,7 +43,8 @@ jobs:
           file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/MacOS/OwOMacros" | grep -q "arm64"
           ! file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/MacOS/OwOMacros" | grep -q "x86_64"
           plutil -lint "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Info.plist"
-          test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns"
+          test -s "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns"
+          file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns" | grep -q "Mac OS X icon"
           test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
 
       - name: Verify headless, zero-network, legacy-reference, and privacy gates

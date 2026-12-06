@@ -10,7 +10,8 @@ The following names, logos, and visual marks belong to `constdecimalserrno` (`ht
 
 - **The OwO Line**
 - **OwO Mux**
-- **OwO Terminal**, **OwO Pad**, **OwO Studio**, **OwO Macros**
+- **OwO Terminal**, **OwO Pad**, **OwO Studio**
+- **OwO Macros**
 - **OwO Harness**, **OwO Monitor**
 - The **OwO Mux** and **OwO Macros** app icons, menu-bar face mark, and official **OwO Buddy** sprite set
 
