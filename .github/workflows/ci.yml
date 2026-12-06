@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owo-macros-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  macos-ci:
+    name: OwO Macros macOS (arm64) Tests & Build
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Lint shell scripts
+        run: |
+          bash -n install.sh examples/*.sh
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install --quiet shellcheck
+          fi
+          shellcheck install.sh examples/*.sh
+
+      - name: Run OwO Macros Swift unit tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./install.sh test
+
+      - name: Build OwO Macros.app (arm64-apple-macos15)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          ./install.sh build
+          file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/MacOS/OwOMacros" | grep -q "arm64"
+          ! file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/MacOS/OwOMacros" | grep -q "x86_64"
+          plutil -lint "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Info.plist"
+          test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns"
+          test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
+
+      - name: Verify headless, zero-network, legacy-reference, and privacy gates
+        run: |
+          ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
+          ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh examples/
+          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml examples/ | grep -v -E "migrate|legacy|retire"
+          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ examples/ install.sh README.md

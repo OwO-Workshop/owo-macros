@@ -1,0 +1,15 @@
+# OwO Macros configuration (~/.config/owo/macros.toml)
+schema_version = 1
+
+[hotkeys]
+hop = "F13"
+macros = ["F16", "F17", "F18"]
+
+[[macros]]
+script = "examples/new-agent-session.sh"
+
+[[macros]]
+type = "yes"
+
+[[macros]]
+type = "no"
