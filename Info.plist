@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.constdecimalserrno.owo-macros</string>
+	<key>CFBundleName</key>
+	<string>OwO Macros</string>
+	<key>CFBundleDisplayName</key>
+	<string>OwO Macros</string>
+	<key>CFBundleExecutable</key>
+	<string>OwOMacros</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1.0.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>The Hop key targets OwO Mux first and falls back to iTerm2 and Ghostty sessions, and your local script macros can launch or automate coding agents and other Mac apps.</string>
+</dict>
+</plist>
