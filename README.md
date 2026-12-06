@@ -1,3 +1,7 @@
+<p align="left">
+  <img src=".owo-spec/assets/product-icons/png/owo-macros.png" alt="OwO Macros" width="72" />
+</p>
+
 # OwO Macros
 
 Strictly headless, zero-network Apple Silicon (`arm64-apple-macos15`) macOS global-hotkey daemon (`OwO Macros.app`) for **OwO Pad**, **Wooting UwU**, or any macro keypad.

@@ -16,6 +16,7 @@ ID="dev.constdecimalserrno.owo-macros"
 LEGACY_IDS=("dev.constdecimalserrno.owo-helper" "dev.constdecimalserrno.uwu")
 NAME="OwO Macros"
 EXE="OwOMacros"
+ICON_PNG="$SCRIPT_DIR/.owo-spec/assets/product-icons/png/owo-macros.png"
 
 # Build outside the git checkout so iCloud/sync extended attributes never break codesign.
 TMP_ROOT="${TMPDIR:-/tmp}"
@@ -62,6 +63,23 @@ ensure_build_dir() {
     chmod -- 700 "$BUILD"
 }
 
+build_icon() {
+    if [ ! -f "$ICON_PNG" ]; then
+        say "missing canonical product icon: $ICON_PNG"
+        exit 1
+    fi
+    local iconset="$BUILD/AppIcon.iconset"
+    rm -rf -- "$iconset"
+    mkdir -p -- "$iconset"
+    local pt px2
+    for pt in 16 32 128 256 512; do
+        px2=$((pt * 2))
+        sips -z "$pt" "$pt" "$ICON_PNG" --out "$iconset/icon_${pt}x${pt}.png" >/dev/null
+        sips -z "$px2" "$px2" "$ICON_PNG" --out "$iconset/icon_${pt}x${pt}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$BUILT/Contents/Resources/AppIcon.icns"
+}
+
 build() {
     require_apple_silicon
     need_tools
@@ -73,8 +91,7 @@ build() {
     cp -- macros.toml "$BUILT/Contents/Resources/macros.toml"
     cp -R -- examples "$BUILT/Contents/Resources/"
 
-    swift src/icon.swift "$BUILD" >/dev/null
-    iconutil -c icns "$BUILD/AppIcon.iconset" -o "$BUILT/Contents/Resources/AppIcon.icns"
+    build_icon
 
     swiftc -O -whole-module-optimization -swift-version 5 -target arm64-apple-macos15.0 \
         src/core.swift src/stage_docker.swift src/main.swift \
@@ -123,6 +140,7 @@ dmg() {
     mkdir -p -- "$CLEANUP_DMG_STAGE/.background"
     ditto -- "$BUILT" "$CLEANUP_DMG_STAGE/$NAME.app"
     ln -s /Applications "$CLEANUP_DMG_STAGE/Applications"
+    swift src/icon.swift "$BUILD" >/dev/null
     tiffutil -cathidpicheck "$BUILD/background.png" "$BUILD/background@2x.png" \
         -out "$CLEANUP_DMG_STAGE/.background/background.tiff" >/dev/null 2>&1
 

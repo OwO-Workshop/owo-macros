@@ -22,7 +22,7 @@ Across **The OwO Line**, **no Zone B1 runtime binary, daemon, XPC service, stati
 
 Configuration, sensitive vaults, and mutable harness workspaces are strictly separated into three zones:
 
-- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `print.toml`, `harness.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero printer Access Codes, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
+- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `macros.toml`, `print.toml`, `harness.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero printer Access Codes, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
 - **Zone 2 - Runtime State & Encrypted `.owoe` Vaults (`~/Library/Application Support/owo/`, dir `0700`, files `0600`):** Sensitive user data persisted to disk (`OwO Speak` meeting transcripts, personal `dictionary.owoe`, `snippets.owoe`, and any opt-in retained audio) MUST be encrypted at rest using the versioned **`.owoe`** authenticated envelope:
   - **Authenticated encryption:** **`AES-256-GCM`** (accelerated by ARMv8 hardware Crypto extensions on Apple Silicon) with a unique 96-bit CSPRNG nonce per record and explicit Associated Authenticated Data (AAD binding format version, record ID, and metadata) so tampering or record swapping fails closed.
   - **Hardware-backed key storage:** Store encryption keys exclusively in the **macOS Keychain / Secure Enclave** with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (zero iCloud Keychain sync, zero plaintext keys on disk, zero hardcoded fallback keys).
@@ -91,9 +91,9 @@ Configuration, sensitive vaults, and mutable harness workspaces are strictly sep
 - Recover poisoned `Mutex` / `RwLock` locks explicitly or return errors rather than panicking.
 - Confine `unsafe` strictly to audited FFI (Metal, IOKit, Mach, `libghostty-vt`, `libowo_config.a`) and benchmark-gated `aarch64` SIMD/asm kernels, each with a `// SAFETY:` block proving every invariant.
 
-### Swift (`OwO Macros`, `OwO Speak` Metal Pill)
+### Swift (`OwO Macros` — `OwO-Workshop/owo-macros`, `OwO Speak` Metal Pill)
 - Zero force unwraps (`!`), `try!`, or implicitly unwrapped optionals on untrusted config, IPC, or HID/USB input.
-- Validate `~/.config/owo/hardware.toml` (and migrated `actions.json`) strictly via `owo-config-core` (`libowo_config.a`) before executing any action; never execute arbitrary shell strings from untrusted sources without explicit user configuration and safe argument handling.
+- Validate `~/.config/owo/macros.toml` (and migrated `hardware.toml` `[macros]` / `actions.json`) strictly against `schemas/v1/macros.schema.json` via `owo-config-core` (`libowo_config.a`) before executing any action; never execute arbitrary shell strings from untrusted sources without explicit user configuration and safe argument handling.
 - Check macOS Accessibility and Input Monitoring permissions explicitly and fail closed with a clear status prompt when absent; sign and notarize with Developer ID (`ADR-0005`) so TCC grants survive upgrades cleanly.
 
 ### Hardware CAD/ECAD (`ADR-0014`)
