@@ -25,6 +25,9 @@ jobs:
       - name: Lint shell scripts
         run: |
           bash -n install.sh examples/*.sh
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install --quiet shellcheck
+          fi
           shellcheck install.sh examples/*.sh
 
       - name: Run OwO Macros Swift unit tests
