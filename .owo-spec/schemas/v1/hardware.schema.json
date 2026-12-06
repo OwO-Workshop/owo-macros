@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/hardware.schema.json",
   "title": "OwO Hardware Overlay Configuration (hardware.toml)",
-  "description": "Configuration at ~/.config/owo/hardware.toml (mode 0600) governing OwO Helper hotkeys/macros, OwO Terminal USB CDC broker settings, and OwO Pad Vial HID parameters.",
+  "description": "Configuration at ~/.config/owo/hardware.toml (mode 0600) governing OwO Macros hotkeys/macros, OwO Terminal USB CDC broker settings, and OwO Pad Vial HID parameters.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version"],
@@ -11,7 +11,7 @@
       "const": 1,
       "description": "Configuration schema version. Must be 1."
     },
-    "helper": {
+    "macros": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -47,7 +47,7 @@
           "uniqueItems": true,
           "default": ["ghostty", "iterm2"]
         },
-        "macros": {
+        "actions": {
           "type": "object",
           "description": "Macro bindings keyed by F16-F18 or macro_1..macro_8. Each entry MUST specify exactly one action key (type, run, or script).",
           "additionalProperties": false,
@@ -161,9 +161,9 @@
   "$defs": {
     "macroAction": {
       "type": "object",
-      "additionalProperties": false,
       "oneOf": [
         {
+          "additionalProperties": false,
           "required": ["type"],
           "properties": {
             "label": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -176,6 +176,7 @@
           }
         },
         {
+          "additionalProperties": false,
           "required": ["run"],
           "properties": {
             "label": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -189,6 +190,7 @@
           }
         },
         {
+          "additionalProperties": false,
           "required": ["script"],
           "properties": {
             "label": { "type": "string", "minLength": 1, "maxLength": 64 },

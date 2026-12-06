@@ -23,7 +23,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint shell scripts
-        run: bash -n install.sh examples/*.sh
+        run: |
+          bash -n install.sh examples/*.sh
+          shellcheck install.sh examples/*.sh
 
       - name: Run OwO Macros Swift unit tests
         env:

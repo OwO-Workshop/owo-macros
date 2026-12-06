@@ -26,7 +26,7 @@ This is an open-source solo-maintained project line, not a 24/7 enterprise SOC, 
 ## In Scope
 
 - **OwO Mux (`owo-mux`):** Local Unix socket (`control.sock`) permissions and auth, fail-closed MCP capability boundaries (`customize`/`read` vs `orchestrate`), terminal/PTY escape-sequence injection, SSH remote command handling, and local HTML/WASM artifact sandboxing.
-- **OwO Terminal (`owo-terminal`):** USB CDC / WebSerial protocol parsing, firmware update / factory-wipe safeguards, MCP server (`@owo-workshop/mcp`) input validation, Vial WebHID boundaries, and **OwO Helper** action execution (`~/.config/owo/actions.json`) or Accessibility/hotkey handling.
+- **OwO Terminal (`owo-terminal`):** USB CDC / WebSerial protocol parsing, firmware update / factory-wipe safeguards, MCP server (`@owo-workshop/mcp`) input validation, Vial WebHID boundaries, and **OwO Macros** action execution (`~/.config/owo/hardware.toml` / `~/.config/owo/actions.json`) or Accessibility/hotkey handling.
 - **OwO Harness (`owo-harness`):** Shell scripts, install/migration paths, status-line parsing of untrusted fields, and prompt-injection guardrails in bundled rules/skills.
 
 ## Out of Scope

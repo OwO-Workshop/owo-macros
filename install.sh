@@ -153,8 +153,7 @@ on run {volName}
 end run
 EOF
 
-    local tries
-    for tries in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
         [ -e "$volume/.DS_Store" ] && break
         sleep 1
     done

@@ -229,6 +229,7 @@ func migrateLegacyConfigIfNeeded() {
         }
     case .unusable(let reason):
         log("skipped migrating \(actionsDisplayPath): \(reason)")
+        return
     case .missing:
         break
     }
@@ -344,20 +345,26 @@ if SMAppService.mainApp.status != .enabled {
 
 migrateLegacyConfigIfNeeded()
 
-// Seed default macros.toml (0600) and examples/ into ~/.config/owo (0700) on first launch without overwriting edits.
+// Seed default macros.toml (0600) and examples/ into ~/.config/owo (0700) on first launch without overwriting edits
+// or overriding unmigrated legacy actions.json / hotkeys.json configs.
 do {
     try ensurePrivateDirectory(owoFolder)
-    if !FileManager.default.fileExists(atPath: macrosFile),
+    let fm = FileManager.default
+    let hasAnyConfig = fm.fileExists(atPath: macrosFile)
+        || isSymlink(macrosFile)
+        || fm.fileExists(atPath: legacyActionsFile)
+        || fm.fileExists(atPath: legacyHotkeysFile)
+    if !hasAnyConfig,
        let shippedMacros = Bundle.main.resourceURL?.appendingPathComponent("macros.toml").path {
         let content = try String(contentsOfFile: shippedMacros, encoding: .utf8)
         try writePrivateFile(content, to: macrosFile)
         log("installed default \(macrosDisplayPath) (0600)")
     }
     let examplesDst = owoFolder + "/examples"
-    if !FileManager.default.fileExists(atPath: examplesDst),
+    if !fm.fileExists(atPath: examplesDst),
        !isSymlink(examplesDst),
        let shippedExamples = Bundle.main.resourceURL?.appendingPathComponent("examples").path {
-        try FileManager.default.copyItem(atPath: shippedExamples, toPath: examplesDst)
+        try fm.copyItem(atPath: shippedExamples, toPath: examplesDst)
         log("installed default examples at ~/.config/owo/examples")
     }
 } catch {
@@ -368,10 +375,11 @@ do {
 var registeredKeys: [(code: UInt32, name: String, key: Key)] = []
 private var registeredHotKeyRefs: [EventHotKeyRef] = []
 private var lastHotkeyConfigState: ConfigFileRead = .missing
+private var lastAppliedHotkeys: HotkeyConfig? = nil
 
 /// Reads and validates hotkey bindings from `~/.config/owo/macros.toml` (falling back to legacy `hotkeys.json`).
-func loadHotkeyConfigFromDisk() -> (config: HotkeyConfig, warning: String?, fileState: ConfigFileRead) {
-    let tomlState = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
+func loadHotkeyConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: HotkeyConfig, warning: String?, fileState: ConfigFileRead) {
+    let tomlState = prefetchedToml ?? readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
     switch tomlState {
     case .loaded(let content):
         switch parseMacrosToml(content) {
@@ -415,6 +423,7 @@ func registerHotkeys(using config: HotkeyConfig) {
     }
     registeredHotKeyRefs.removeAll()
     registeredKeys = bindings
+    lastAppliedHotkeys = HotkeyConfig(hop: bindings[0].name, macros: Array(bindings.dropFirst().map(\.name)))
 
     for (index, entry) in registeredKeys.enumerated() {
         for modifiers in [0, controlKey, optionKey, shiftKey, cmdKey] {
@@ -430,15 +439,16 @@ func registerHotkeys(using config: HotkeyConfig) {
     }
 }
 
-/// Reloads hotkey bindings if `~/.config/owo/macros.toml` changed externally (e.g. via `owo ui macros` or MCP).
-func reloadHotkeysIfConfigChanged() {
-    let loaded = loadHotkeyConfigFromDisk()
+/// Reloads hotkey bindings if `~/.config/owo/macros.toml` changed externally and `[hotkeys]` actually changed.
+func reloadHotkeysIfConfigChanged(prefetchedToml: ConfigFileRead? = nil) {
+    let loaded = loadHotkeyConfigFromDisk(prefetchedToml: prefetchedToml)
     guard loaded.fileState != lastHotkeyConfigState else { return }
     lastHotkeyConfigState = loaded.fileState
     if let warning = loaded.warning {
         log("ignoring invalid config reload: \(warning)")
         return
     }
+    guard loaded.config != lastAppliedHotkeys else { return }
     registerHotkeys(using: loaded.config)
     log("reloaded hotkeys (hop=\(loaded.config.hop), macros=\(loaded.config.macros.joined(separator: ",")))")
 }
@@ -684,9 +694,10 @@ NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActiva
 }
 
 func pressed(_ key: Key) {
-    reloadHotkeysIfConfigChanged()
     if key != .cycle {
-        switch readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath) {
+        let tomlState = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
+        reloadHotkeysIfConfigChanged(prefetchedToml: tomlState)
+        switch tomlState {
         case .loaded(let toml):
             return act(decide(key, actionWorld(macrosToml: toml, actions: nil)), key)
         case .unusable(let reason):
@@ -702,6 +713,7 @@ func pressed(_ key: Key) {
             }
         }
     }
+    reloadHotkeysIfConfigChanged()
 
     var world = World()
     let mux = probeOwoMux()

@@ -57,7 +57,7 @@ Every product in The OwO Line is agent-first by construction — **anything a hu
 
 | Surface | Repositories / Artifacts | Supported Target | Explicitly Out of Scope |
 |---|---|---|---|
-| **Host apps & daemons** | `owo-control` (`owo`, `owo ui`, `owo mcp`, `owo-hw-broker`, `owo-fetch`), `owo-mux` (`OwO Mux.app`, `owo-mux`), `owo-speak` (`OwO Speak.app`, `owo-core.xpc`, `owo-speak`), `owo-hardware` (`OwO Helper.app`), `owo-print` (`owo-print`, `owo-printd`), `owo-harness` (`owo-monitor`, CLI tools) | `aarch64-apple-darwin` (Apple Silicon M1-M4+ macOS; `owo-speak` macOS 15/26+) | `x86_64-apple-darwin`, Universal `lipo` binaries, Linux/Windows host builds, separate SwiftUI settings apps, native settings windows, menu-bar status items |
+| **Host apps & daemons** | `owo-control` (`owo`, `owo ui`, `owo mcp`, `owo-hw-broker`, `owo-fetch`), `owo-mux` (`OwO Mux.app`, `owo-mux`), `owo-speak` (`OwO Speak.app`, `owo-core.xpc`, `owo-speak`), `owo-hardware` (`OwO Macros.app`), `owo-print` (`owo-print`, `owo-printd`), `owo-harness` (`owo-monitor`, CLI tools) | `aarch64-apple-darwin` (Apple Silicon M1-M4+ macOS; `owo-speak` macOS 15/26+) | `x86_64-apple-darwin`, Universal `lipo` binaries, Linux/Windows host builds, separate SwiftUI settings apps, native settings windows, menu-bar status items |
 | **Static web configurator** | `owo-hardware` (`OwO Studio` public demo / non-Mac recovery fallback) | Self-hosted static web app (Chromium WebSerial / WebHID) | Cloud backends, CDNs, third-party runtime fetches, GitHub API calls |
 | **Hardware CAD/ECAD toolchain (`ADR-0014`)** | `owo-hardware` (`hardware/`) | 100% local FOSS `arm64`: `build123d` + `KiCad 10` (`kicad-cli`) + `Blender 5.2.1 LTS` (+ optional `FreeCAD 1.1.4`) | Autodesk Fusion 360, EAGLE, proprietary cloud-tethered CAD/ECAD URNs |
 | **Desk companion MCU** | `owo-hardware` (`OwO Terminal` S1-Audio firmware) | `ESP32-S3` (AMOLED + I2S audio + SK6812MINI-E RGB + USB CDC) | Closed-source wireless/cloud stacks |
@@ -74,7 +74,7 @@ Every product in The OwO Line is agent-first by construction — **anything a hu
 | **Layer 1 (Control)** | `OwO-Workshop/owo-control` *(future target)* | **OwO Control**, **`owo` CLI**, **`owo ui`** local WebView server, standalone **`owo mcp`**, **`owo-hw-broker`**, **`owo-fetch`** | Apache-2.0 (`owo-config-core`: `MIT OR Apache-2.0`) |
 | **Layer 1** | `OwO-Workshop/owo-mux` | **OwO Mux**, **OwO Buddy** | Apache-2.0 |
 | **Layer 1** | `OwO-Workshop/owo-speak` | **OwO Speak** | Apache-2.0 |
-| **Layer 2** | `OwO-Workshop/owo-hardware` | **OwO Terminal**, **OwO Pad**, **OwO Studio**, **OwO Helper** | Apache-2.0 + CERN-OHL-P-2.0 (+ GPLv2 QMK notice) |
+| **Layer 2** | `OwO-Workshop/owo-hardware` | **OwO Terminal**, **OwO Pad**, **OwO Studio**, **OwO Macros** | Apache-2.0 + CERN-OHL-P-2.0 (+ GPLv2 QMK notice) |
 | **Layer 2** | `OwO-Workshop/owo-print` | **OwO Print** (`owo-print`, `owo-printd`, `owo ui print`, `owo_print_*` MCP — LAN-only 3D printer control & headless slicing) | Apache-2.0 |
 | **Distribution** | `OwO-Workshop/homebrew-tap` | Homebrew formulae & casks (`aarch64-apple-darwin` only) | MIT |
 | **Org Automation** | `OwO-Workshop/.github` | Org profile, community health defaults, reusable drift-check CI | MIT |

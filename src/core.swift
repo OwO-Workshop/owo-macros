@@ -107,12 +107,6 @@ func parseHotkeyConfig(_ text: String?) -> Result<HotkeyConfig, HotkeyConfigErro
     return validateHotkeyConfig(HotkeyConfig(hop: hop, macros: macros))
 }
 
-/// Formats a `HotkeyConfig` into deterministic JSON.
-func formatHotkeyConfig(_ config: HotkeyConfig) -> String {
-    let macroItems = config.macros.map { compact($0) }.joined(separator: ", ")
-    return "{\n  \"hop\": \(compact(config.hop)),\n  \"macros\": [\(macroItems)]\n}\n"
-}
-
 /// Resolves a `HotkeyConfig` into ordered Carbon hotkey registrations; returns `nil` if invalid.
 func resolveCarbonHotkeys(_ config: HotkeyConfig) -> [(code: UInt32, name: String, key: Key)]? {
     guard case .success(let valid) = validateHotkeyConfig(config),
@@ -182,13 +176,6 @@ enum Effect: Equatable {
 /// Built-in zero-network OwO Macros actions selectable under `action = "<id>"`.
 enum BuiltInAction: String, CaseIterable, Equatable {
     case focusNextAttention = "mux.focus_next_attention"
-
-    var title: String {
-        switch self {
-        case .focusNextAttention:
-            return "Focus Next Attention (OwO Mux)"
-        }
-    }
 }
 
 /// Parsed macro entry from `macros.toml` or legacy `actions.json`.
@@ -597,41 +584,10 @@ func entry(_ any: Any) -> Entry {
     return Entry(kind: .odd, text: compact(any))
 }
 
-/// Loads legacy `actions.json` into at least three entries; returns `nil` if the file isn't a JSON list.
-func entries(_ text: String?) -> [Entry]? {
-    let blank = Entry(kind: .type, text: "")
-    guard let text else { return [blank, blank, blank] }
-    guard let list = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else { return nil }
-    return list.map(entry) + Array(repeating: blank, count: max(0, 3 - list.count))
-}
-
-/// Formats entries into deterministic, diff-friendly JSON with one entry per line.
-func json(_ entries: [Entry]) -> String {
-    let lines = entries.map { $0.kind == .odd ? $0.text : "{\(compact($0.kind.rawValue)): \(compact($0.text))}" }
-    return "[\n  " + lines.joined(separator: ",\n  ") + "\n]\n"
-}
-
 /// Serializes one JSON value compactly with sorted keys and unescaped slashes.
 func compact(_ any: Any) -> String {
     (try? JSONSerialization.data(withJSONObject: any, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]))
         .flatMap { String(data: $0, encoding: .utf8) } ?? "null"
-}
-
-/// Rewrites unmodified legacy default example script paths during first-launch migration from ~/.config/uwu.
-func migrateLegacyActionsText(_ text: String) -> String {
-    guard let list = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else {
-        return text
-    }
-    var changed = false
-    let updated: [Entry] = list.map { raw in
-        let parsed = entry(raw)
-        if parsed.kind == .script, let replacement = legacyScriptMigrations[parsed.text] {
-            changed = true
-            return Entry(kind: .script, text: replacement)
-        }
-        return parsed
-    }
-    return changed ? json(updated) : text
 }
 
 /// Extracts a validated JSON-RPC 2.0 `result` object from an OwO Mux `control.sock` response.
@@ -673,13 +629,6 @@ func parseOwoMuxFocusResult(_ data: Data, expectedId: Int = 1) -> Bool {
         return false
     }
     return focused
-}
-
-/// Shortens an absolute script path to the shortest form `script(_:_:)` resolves back to the same file.
-func shorten(_ path: String, _ world: World) -> String {
-    if !world.folder.isEmpty, path.hasPrefix(world.folder + "/") { return String(path.dropFirst(world.folder.count + 1)) }
-    if !world.home.isEmpty, path.hasPrefix(world.home + "/") { return "~" + path.dropFirst(world.home.count) }
-    return path
 }
 
 /// Resolves a script macro path, rejecting empty paths, control characters, and `..` traversal components.

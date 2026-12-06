@@ -219,56 +219,24 @@ enum Tests {
         expect("empty list", decide(.action(1), World(actions: "[]")), nothing)
         expect("Action 0 does nothing", decide(.action(0), defaults), nothing)
 
-        // Legacy JSON serialization & odd entry preservation
-        func type(_ text: String) -> Entry { Entry(kind: .type, text: text) }
-        func run(_ command: String) -> Entry { Entry(kind: .run, text: command) }
-        func odd(_ json: String) -> Entry { Entry(kind: .odd, text: json) }
-        let blank = type("")
-
-        let quoted = #"""
-            [
-              {"run": "\"$HOME/code/owo-macros/scripts/one.sh\""},
-              {"run": "\"$HOME/code/owo-macros/scripts/two.sh\""},
-              {"run": "\"$HOME/code/owo-macros/scripts/three.sh\""}
-            ]
-
-            """#
-        expect("quoted run paths load as typed", entries(quoted),
-               [run(#""$HOME/code/owo-macros/scripts/one.sh""#), run(#""$HOME/code/owo-macros/scripts/two.sh""#),
-                run(#""$HOME/code/owo-macros/scripts/three.sh""#)])
-        expect("quoted run paths round-trip byte for byte", entries(quoted).map(json), quoted)
-
-        let kinds = [type("ünïcödé \"quotes\" back\\slash\ttab\nnew line"), run(#"say "owo" && echo 'hi' | tr a-z A-Z"#),
-                     Entry(kind: .script, text: "~/code/my scripts/x.applescript")]
-        expect("type, run and script round trip", entries(json(kinds)), kinds)
-        expect("pretty formatting keeps slashes unescaped", json([type("a/b"), run("ls"), Entry(kind: .script, text: "x.sh")]),
-               "[\n  {\"type\": \"a/b\"},\n  {\"run\": \"ls\"},\n  {\"script\": \"x.sh\"}\n]\n")
-
-        let odds = #"[{"say": "hi"}, {"type": "a", "run": "b"}, null, {"odd": "x"}, {"type": 1}, "yes", {"script": ["a.sh"]}]"#
-        let oddEntries = [odd(#"{"say":"hi"}"#), odd(#"{"run":"b","type":"a"}"#), odd("null"), odd(#"{"odd":"x"}"#),
-                          odd(#"{"type":1}"#), odd(#""yes""#), odd(#"{"script":["a.sh"]}"#)]
-        expect("odd entries load as odd", entries(odds), oddEntries)
-        expect("odd entries survive a save", entries(entries(odds).map(json)), oddEntries)
-        expect("one entry pads to three keys", entries(#"[{"type": "yes"}]"#), [type("yes"), blank, blank])
-        expect("no file gives three blank keys", entries(nil), [blank, blank, blank])
-
-        // shorten() matches script()
-        let picked = World(folder: "/h/.config/owo", home: "/h", file: { _ in .executable })
-        for (path, short) in [("/h/.config/owo/scripts/a.sh", "scripts/a.sh"), ("/h/code/b.sh", "~/code/b.sh"), ("/opt/c.sh", "/opt/c.sh"),
-                              ("/h/.config/owo-old/d.sh", "~/.config/owo-old/d.sh")] {
-            expect("picked \(path) shortens to \(short)", shorten(path, picked), short)
-            var world = picked
-            world.actions = json([Entry(kind: .script, text: shorten(path, picked))])
-            expect("picked \(path) runs from shortened form", decide(.action(1), world), .script(runner: nil, path: path))
-        }
-
-        // Non-destructive legacy actions.json text migration
-        let migratedDefault = migrateLegacyActionsText(legacyDefaultJSON)
-        expect("migration rewrites unmodified new-claude-session.sh", migratedDefault,
-               "[\n  {\"script\": \"examples/new-agent-session.sh\"},\n  {\"type\": \"yes\"},\n  {\"type\": \"no\"}\n]\n")
+        // Legacy JSON migration rewrites all shipped example script paths and preserves custom scripts
         let legacyMixed = "[\n  {\"script\": \"examples/scratch-claude.sh\"},\n  {\"script\": \"examples/new-claude-session.applescript\"},\n  {\"script\": \"scripts/custom.sh\"}\n]\n"
-        expect("migration rewrites shipped examples and keeps custom scripts", migrateLegacyActionsText(legacyMixed),
-               "[\n  {\"script\": \"examples/scratch-agent.sh\"},\n  {\"script\": \"examples/new-agent-session.applescript\"},\n  {\"script\": \"scripts/custom.sh\"}\n]\n")
+        if case .success(let mixedToml) = migrateLegacyJsonToToml(actionsText: legacyMixed, hotkeysText: nil) {
+            expect("migration rewrites shipped examples and keeps custom scripts",
+                   parseMacrosToml(mixedToml),
+                   .success(MacrosConfig(
+                       schemaVersion: 1,
+                       hotkeys: .default,
+                       macros: [
+                           Entry(kind: .script, text: "examples/scratch-agent.sh"),
+                           Entry(kind: .script, text: "examples/new-agent-session.applescript"),
+                           Entry(kind: .script, text: "scripts/custom.sh"),
+                       ]
+                   )))
+        } else {
+            failed += 1
+            print("FAIL  migration of legacyMixed failed")
+        }
 
         // OwO Mux JSON-RPC 2.0 response parsing
         let muxWithAttention = Data(#"{"jsonrpc":"2.0","id":1,"result":{"active_session_id":"s1","sessions":[{"session_id":"s1","status":"running"},{"session_id":"s2","status":"needs_attention"}]}}"#.utf8)
