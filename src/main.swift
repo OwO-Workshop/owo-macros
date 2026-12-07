@@ -365,12 +365,10 @@ func postMissingOwoNotification(synchronous: Bool = false) {
     }
     let center = UNUserNotificationCenter.current()
     center.requestAuthorization(options: [.alert]) { granted, error in
-        if let error {
-            log("notification authorization failed: \(error.localizedDescription); falling back to AppleScript notification")
-            DispatchQueue.main.async { _ = applescript(fallbackScript) }
-            return
-        }
-        guard granted else {
+        guard granted, error == nil else {
+            if let error {
+                log("notification authorization failed: \(error.localizedDescription); falling back to AppleScript notification")
+            }
             DispatchQueue.main.async { _ = applescript(fallbackScript) }
             return
         }
@@ -1106,12 +1104,14 @@ final class ConfigWatcher {
             queue: queue
         )
         source.setEventHandler { [weak self] in
-            guard let self, !self.stopped else { return }
-            let flags = source.data
+            guard let self, !self.stopped, let flags = self.dirSource?.data else { return }
             if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
-                log("kqueue watched directory \(self.directoryPath) was removed or replaced; stopping directory watcher")
+                log("kqueue watched directory \(self.directoryPath) was removed or replaced; stopping config watcher")
+                self.fileSource?.cancel()
+                self.fileSource = nil
                 self.dirSource?.cancel()
                 self.dirSource = nil
+                self.scheduleReload()
                 return
             }
             self.attachFileWatcher()
@@ -1135,8 +1135,7 @@ final class ConfigWatcher {
             queue: queue
         )
         source.setEventHandler { [weak self] in
-            guard let self, !self.stopped else { return }
-            let flags = source.data
+            guard let self, !self.stopped, let flags = self.fileSource?.data else { return }
             if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
                 self.attachFileWatcher()
             }
@@ -1187,9 +1186,7 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
             isLoginItemLaunch: isLaunchedAsLoginItem(),
             isRelaunch: false
         )
-        if surface != .none {
-            openMacrosConfigUI(surface: surface)
-        }
+        openMacrosConfigUI(surface: surface)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1199,6 +1196,7 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         configWatcher?.stop()
+        configWatcher = nil
         controlSocketServer?.stop()
     }
 }
@@ -1248,6 +1246,7 @@ _ = signal(SIGINT, SIG_IGN)
 let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 sigintSource.setEventHandler {
     configWatcher?.stop()
+    configWatcher = nil
     controlSocketServer?.stop()
     exit(0)
 }
@@ -1257,6 +1256,7 @@ _ = signal(SIGTERM, SIG_IGN)
 let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 sigtermSource.setEventHandler {
     configWatcher?.stop()
+    configWatcher = nil
     controlSocketServer?.stop()
     exit(0)
 }
