@@ -156,7 +156,10 @@ ln_tcc="$(line_of "tccutil reset All dev.constdecimalserrno.owo-macros" "$tier2_
 pass "Tier-2 --purge-data --dry-run enforces Keychain -> data/config -> tccutil order"
 
 # 7. Non-TTY invocation without --yes or --dry-run fails closed.
-assert_fails "non-TTY without --yes refuses to proceed" bash -c 'HOME="$1" "$2" </dev/null' _ "$FAKE_HOME" "$UNINSTALL"
+run_non_tty() {
+    HOME="$FAKE_HOME" "$UNINSTALL" </dev/null
+}
+assert_fails "non-TTY without --yes refuses to proceed" run_non_tty
 [ -d "$FAKE_HOME/Applications/OwO Macros.app" ] || fail "non-TTY refusal modified app bundle"
 
 # 8. HOME path validation & symlink refusal.
