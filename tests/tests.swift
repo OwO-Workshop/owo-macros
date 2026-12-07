@@ -350,7 +350,7 @@ enum Tests {
                        actions: [
                            .f16: MacroAction(label: "Start", kind: .script("examples/new-agent-session.sh")),
                            .f17: MacroAction(label: nil, kind: .type("yes")),
-                           .f18: MacroAction(label: nil, kind: .run(["/bin/sh", "-c", "say owo"])),
+                           .f18: MacroAction(label: nil, kind: .run(["say", "owo"])),
                        ]
                    )))
         } else {
@@ -391,7 +391,7 @@ enum Tests {
 
         // Legacy JSON fallback in decide(_:_:) when macrosToml is nil
         let mine = World(actions: #"[{"run": "say owo"}, {"type": "ünïcödé ok"}, {"type": "ok"}]"#)
-        expect("legacy fallback run", decide(.slot(.f16), mine), .run(["/bin/sh", "-c", "say owo"]))
+        expect("legacy fallback run", decide(.slot(.f16), mine), .run(["say", "owo"]))
         expect("legacy fallback type arrives exactly", decide(.slot(.f17), mine), .type("ünïcödé ok"))
         expect("legacy fallback f18", decide(.slot(.f18), mine), .type("ok"))
 
@@ -399,6 +399,8 @@ enum Tests {
         let files: [String: File] = [
             "/h/.config/owo/examples/new.sh": .executable,
             "/h/code/plain.sh": .plain,
+            "/h/code/exec.sh": .executable,
+            "/h/code/link.sh": .rejected("refusing symlink script at /h/code/link.sh"),
             "/opt/hi.applescript": .plain,
             "/h/.config/owo/hi.scpt": .plain,
             "/h/.config/owo/LOUD.SCPT": .plain,
@@ -409,9 +411,10 @@ enum Tests {
             decide(.slot(.f16), World(actions: #"[{"script": "\#(path)"}]"#, folder: "/h/.config/owo", home: "/h", file: { files[$0] ?? .missing }))
         }
         expect("script: relative from config folder", script("examples/new.sh"), .script(runner: nil, path: "/h/.config/owo/examples/new.sh"))
-        expect("script: ~/ resolves to home", script("~/code/plain.sh"), .script(runner: "/bin/sh", path: "/h/code/plain.sh"))
+        expect("script: ~/ resolves to home", script("~/code/exec.sh"), .script(runner: nil, path: "/h/code/exec.sh"))
         expect("script: absolute", script("/opt/hi.applescript"), .script(runner: "/usr/bin/osascript", path: "/opt/hi.applescript"))
-        expect("script: non-executable runs with sh", script("/h/code/plain.sh"), .script(runner: "/bin/sh", path: "/h/code/plain.sh"))
+        expect("script: non-executable shell script is rejected", script("/h/code/plain.sh"), nothing)
+        expect("script: rejected file state returns nothing", script("~/code/link.sh"), nothing)
         expect("script: executable runs directly", script("~/bin/tool"), .script(runner: nil, path: "/h/bin/tool"))
         expect("script: .scpt runs with osascript", script("hi.scpt"), .script(runner: "/usr/bin/osascript", path: "/h/.config/owo/hi.scpt"))
         expect("script: .SCPT runs with osascript", script("LOUD.SCPT"), .script(runner: "/usr/bin/osascript", path: "/h/.config/owo/LOUD.SCPT"))
@@ -662,6 +665,152 @@ enum Tests {
                planner.plan(next: frameFullscreen), .fallbackNativeFullscreen)
         expect("planner resumes normal positioning when native_fullscreen returns to false",
                planner.plan(next: frameA), .applyFrame(rectA, raise: true))
+
+        // Security: validateRunArgv, resolveRunProgram, parseLegacyRunArgv
+        expect("validateRunArgv accepts absolute path with args",
+               validateRunArgv(["/usr/bin/say", "hello"]) == nil, true)
+        expect("validateRunArgv accepts bare binary name",
+               validateRunArgv(["say", "owo"]) == nil, true)
+        expect("validateRunArgv rejects empty argv",
+               validateRunArgv([]) != nil, true)
+        expect("validateRunArgv rejects more than 32 args",
+               validateRunArgv(Array(repeating: "a", count: 33)) != nil, true)
+        expect("validateRunArgv rejects empty argument",
+               validateRunArgv(["say", ""]) != nil, true)
+        expect("validateRunArgv rejects argument over 512 chars",
+               validateRunArgv(["say", String(repeating: "x", count: 513)]) != nil, true)
+        expect("validateRunArgv rejects NUL byte in argument",
+               validateRunArgv(["say", "hi\0there"]) != nil, true)
+        expect("validateRunArgv rejects control char in program",
+               validateRunArgv(["say\n"]) != nil, true)
+        expect("validateRunArgv rejects DEL in program",
+               validateRunArgv(["say\u{7F}"]) != nil, true)
+        expect("validateRunArgv rejects .. in absolute program path",
+               validateRunArgv(["/usr/bin/../bin/say"]) != nil, true)
+        expect("validateRunArgv rejects relative path ./foo",
+               validateRunArgv(["./foo"]) != nil, true)
+        expect("validateRunArgv rejects relative path sub/foo",
+               validateRunArgv(["sub/foo"]) != nil, true)
+        expect("validateRunArgv rejects bare dot program",
+               validateRunArgv(["."]) != nil, true)
+        expect("validateRunArgv rejects bare dotdot program",
+               validateRunArgv([".."]) != nil, true)
+        expect("validateRunArgv rejects root slash program",
+               validateRunArgv(["/"]) != nil, true)
+        expect("validateRunArgv rejects trailing slash program",
+               validateRunArgv(["/usr/bin/"]) != nil, true)
+        expect("macros.toml rejects relative run program",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nrun = [\"./evil\"]\n") != .success(.default), true)
+        if case .failure(.invalidAction(.f16, _)) = parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nrun = [\"./evil\"]\n") {
+            print("ok    macros.toml returns invalidAction for relative run program")
+        } else {
+            failed += 1
+            print("FAIL  macros.toml should return invalidAction for relative run program")
+        }
+
+        let execBins: Set<String> = ["/usr/bin/say", "/opt/homebrew/bin/jq", "/bin/echo"]
+        expect("resolveRunProgram resolves bare binary via allowedRunSearchPaths",
+               resolveRunProgram("jq", isExecutable: { execBins.contains($0) }),
+               "/opt/homebrew/bin/jq")
+        expect("resolveRunProgram resolves /usr/bin binary via allowedRunSearchPaths",
+               resolveRunProgram("say", isExecutable: { execBins.contains($0) }),
+               "/usr/bin/say")
+        expect("resolveRunProgram prefers earlier allowedRunSearchPaths entry",
+               resolveRunProgram("say", isExecutable: { $0 == "/opt/homebrew/bin/say" || $0 == "/usr/bin/say" }),
+               "/opt/homebrew/bin/say")
+        expect("resolveRunProgram accepts executable absolute path",
+               resolveRunProgram("/bin/echo", isExecutable: { execBins.contains($0) }),
+               "/bin/echo")
+        expect("resolveRunProgram rejects non-executable absolute path",
+               resolveRunProgram("/bin/nope", isExecutable: { execBins.contains($0) }),
+               nil)
+        expect("resolveRunProgram rejects missing bare binary",
+               resolveRunProgram("missingbin", isExecutable: { execBins.contains($0) }),
+               nil)
+        expect("resolveRunProgram rejects relative path",
+               resolveRunProgram("./say", isExecutable: { _ in true }),
+               nil)
+        expect("resolveRunProgram rejects traversal path",
+               resolveRunProgram("/usr/bin/../bin/say", isExecutable: { _ in true }),
+               nil)
+
+        expect("parseLegacyRunArgv splits simple command on spaces and tabs",
+               parseLegacyRunArgv("say\towo  now"), ["say", "owo", "now"])
+        expect("parseLegacyRunArgv accepts absolute program",
+               parseLegacyRunArgv("/usr/bin/say hello"), ["/usr/bin/say", "hello"])
+        for (label, badCmd) in [
+            ("empty", ""),
+            ("whitespace only", "   \t  "),
+            ("semicolon", "say hi; rm -rf /"),
+            ("pipe", "say hi | cat"),
+            ("ampersand", "say hi &"),
+            ("dollar", "say $HOME"),
+            ("backtick", "say `id`"),
+            ("redirect out", "say hi > /tmp/x"),
+            ("redirect in", "cat < /etc/passwd"),
+            ("parens", "(say hi)"),
+            ("braces", "{say,hi}"),
+            ("backslash", #"say hi\n"#),
+            ("single quote", "say 'hi'"),
+            ("double quote", #"say "hi""#),
+            ("glob star", "ls *"),
+            ("glob question", "ls ?"),
+            ("brackets", "ls [a]"),
+            ("tilde", "ls ~"),
+            ("hash", "say hi # comment"),
+            ("newline", "say hi\nid"),
+            ("relative program", "./run.sh arg"),
+        ] {
+            expect("parseLegacyRunArgv rejects \(label)", parseLegacyRunArgv(badCmd), nil)
+        }
+        expect("migrateLegacyMacrosToml rejects shell metacharacters in legacy run",
+               migrateLegacyMacrosToml("schema_version = 1\n[[macros]]\nrun = \"say hi; id\"\n"),
+               .failure(.unsupportedEntry(1)))
+        expect("decide rejects shell metacharacters in legacy actions.json run",
+               decide(.slot(.f16), World(actions: #"[{"run": "say hi | cat"}]"#)),
+               nothing)
+
+        // Security: classifyScriptFile ownership, symlink, and mode checks
+        let uid: UInt32 = 501
+        let otherUid: UInt32 = 0
+        let safeParent = ScriptNodeMeta(isSymlink: false, isDirectory: true, isRegularFile: false, uid: uid, mode: 0o700)
+        let safeExec = ScriptNodeMeta(isSymlink: false, isDirectory: false, isRegularFile: true, uid: uid, mode: 0o700)
+        let safePlain = ScriptNodeMeta(isSymlink: false, isDirectory: false, isRegularFile: true, uid: uid, mode: 0o600)
+
+        expect("classifyScriptFile accepts 0700 owned regular file in 0700 owned dir",
+               classifyScriptFile(path: "/h/s.sh", parent: safeParent, file: safeExec, expectedUid: uid),
+               .executable)
+        expect("classifyScriptFile accepts 0600 owned regular file as .plain",
+               classifyScriptFile(path: "/h/s.applescript", parent: safeParent, file: safePlain, expectedUid: uid),
+               .plain)
+        expect("classifyScriptFile returns .missing when parent is nil",
+               classifyScriptFile(path: "/h/s.sh", parent: nil, file: safeExec, expectedUid: uid),
+               .missing)
+        expect("classifyScriptFile returns .missing when file is nil",
+               classifyScriptFile(path: "/h/s.sh", parent: safeParent, file: nil, expectedUid: uid),
+               .missing)
+
+        let rejectedCases: [(String, ScriptNodeMeta, ScriptNodeMeta)] = [
+            ("symlink script", safeParent, ScriptNodeMeta(isSymlink: true, isDirectory: false, isRegularFile: false, uid: uid, mode: 0o700)),
+            ("symlink parent", ScriptNodeMeta(isSymlink: true, isDirectory: false, isRegularFile: false, uid: uid, mode: 0o700), safeExec),
+            ("non-directory parent", ScriptNodeMeta(isSymlink: false, isDirectory: false, isRegularFile: true, uid: uid, mode: 0o700), safeExec),
+            ("non-regular file", safeParent, ScriptNodeMeta(isSymlink: false, isDirectory: true, isRegularFile: false, uid: uid, mode: 0o700)),
+            ("wrong uid on file", safeParent, ScriptNodeMeta(isSymlink: false, isDirectory: false, isRegularFile: true, uid: otherUid, mode: 0o700)),
+            ("wrong uid on parent", ScriptNodeMeta(isSymlink: false, isDirectory: true, isRegularFile: false, uid: otherUid, mode: 0o700), safeExec),
+            ("group-writable 0720 file", safeParent, ScriptNodeMeta(isSymlink: false, isDirectory: false, isRegularFile: true, uid: uid, mode: 0o720)),
+            ("world-writable 0702 file", safeParent, ScriptNodeMeta(isSymlink: false, isDirectory: false, isRegularFile: true, uid: uid, mode: 0o702)),
+            ("group-writable 0720 parent", ScriptNodeMeta(isSymlink: false, isDirectory: true, isRegularFile: false, uid: uid, mode: 0o720), safeExec),
+            ("world-writable 0702 parent", ScriptNodeMeta(isSymlink: false, isDirectory: true, isRegularFile: false, uid: uid, mode: 0o702), safeExec),
+        ]
+        for (name, parentMeta, fileMeta) in rejectedCases {
+            if case .rejected(let reason) = classifyScriptFile(path: "/h/s.sh", parent: parentMeta, file: fileMeta, expectedUid: uid),
+               !reason.isEmpty {
+                print("ok    classifyScriptFile rejects \(name)")
+            } else {
+                failed += 1
+                print("FAIL  classifyScriptFile should reject \(name)")
+            }
+        }
 
         print(failed == 0 ? "all good" : "\(failed) FAILED")
         exit(failed == 0 ? 0 : 1)

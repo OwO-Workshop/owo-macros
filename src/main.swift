@@ -871,12 +871,49 @@ func pressed(_ key: Key) {
     act(decide(key, world), key, timeoutMs: timeoutMs)
 }
 
-func actionWorld(macrosToml: String?, actions: String?) -> World {
-    World(macrosToml: macrosToml, actions: actions, folder: owoFolder, home: NSHomeDirectory()) { path in
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return .missing }
-        return FileManager.default.isExecutableFile(atPath: path) ? .executable : .plain
+private func scriptNodeMeta(from st: stat) -> ScriptNodeMeta {
+    let fileType = st.st_mode & S_IFMT
+    return ScriptNodeMeta(
+        isSymlink: fileType == S_IFLNK,
+        isDirectory: fileType == S_IFDIR,
+        isRegularFile: fileType == S_IFREG,
+        uid: st.st_uid,
+        mode: UInt16(st.st_mode & 0o7777)
+    )
+}
+
+/// Inspects a script and its parent directory via `lstat()` without following symlinks, delegating policy to `classifyScriptFile`.
+func inspectScriptFile(at path: String) -> File {
+    let parent = (path as NSString).deletingLastPathComponent
+    var parentStat = stat()
+    let parentMeta: ScriptNodeMeta?
+    if lstat(parent, &parentStat) == 0 {
+        parentMeta = scriptNodeMeta(from: parentStat)
+    } else if errno == ENOENT {
+        parentMeta = nil
+    } else {
+        return .rejected("couldn't inspect parent directory for \(path)")
     }
+
+    let fileMeta: ScriptNodeMeta?
+    if let parentMeta, parentMeta.isDirectory, !parentMeta.isSymlink {
+        var fileStat = stat()
+        if lstat(path, &fileStat) == 0 {
+            fileMeta = scriptNodeMeta(from: fileStat)
+        } else if errno == ENOENT {
+            fileMeta = nil
+        } else {
+            return .rejected("couldn't inspect script at \(path)")
+        }
+    } else {
+        fileMeta = nil
+    }
+
+    return classifyScriptFile(path: path, parent: parentMeta, file: fileMeta, expectedUid: getuid())
+}
+
+func actionWorld(macrosToml: String?, actions: String?) -> World {
+    World(macrosToml: macrosToml, actions: actions, folder: owoFolder, home: NSHomeDirectory(), file: inspectScriptFile(at:))
 }
 
 func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.muxProbeTimeoutMs)) {
@@ -885,16 +922,17 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
         log("\(key): typing \(text.count) characters")
         typeText(text)
     case .run(let argv):
-        guard let program = argv.first else {
-            log("\(key): refusing empty run argv")
+        if let reason = validateRunArgv(argv) {
+            log("\(key): refusing invalid run argv: \(reason)")
+            return
+        }
+        guard let program = argv.first,
+              let resolved = resolveRunProgram(program, isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            log("\(key): refusing unresolved or non-executable run program")
             return
         }
         log("\(key): running configured argv")
-        if program.hasPrefix("/") {
-            launch(program, Array(argv.dropFirst()))
-        } else {
-            launch("/usr/bin/env", ["--"] + argv)
-        }
+        launch(resolved, Array(argv.dropFirst()))
     case .script(let runner, let path):
         log("\(key): running \(path)" + (runner.map { " with \($0)" } ?? ""))
         if let runner { launch(runner, [path]) } else { launch(path, []) }
