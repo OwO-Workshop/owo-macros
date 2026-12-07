@@ -4,7 +4,7 @@ Headless, zero-network Apple Silicon (`arm64-apple-macos15`) macOS global-hotkey
 
 ## Ticket runbook
 
-- **Deploy:** none (desktop macOS app built locally via `./install.sh` or released via `./install.sh release <tag>`)
+- **Deploy:** none (desktop macOS app built locally via `./install.sh`; GitHub Releases are published exclusively by CI on annotated `v*` tags)
 - **Deploy window & freeze:** none
 - **Shared code:** `src/core.swift`
 - **Merge level:** Free rein (`RULE-013`)

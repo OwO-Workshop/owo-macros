@@ -1,6 +1,6 @@
 # The OwO Line - Master Charter
 
-This charter is the single enforceable specification for every repository under [`OwO-Workshop`](https://github.com/OwO-Workshop) (**The OwO Line**). All product definitions, system design documents ([`products/`](products/README.md)), canonical JSON config schemas ([`schemas/v1/`](schemas/v1/)), security and Apple Silicon policies ([`policies/`](policies/)), design tokens ([`tokens/`](tokens/)), shared themes ([`themes/`](themes/)), zero-network local WebView UI kit ([`ui-kit/`](ui-kit/)), and governance templates ([`templates/`](templates/)) live here in `OwO-Workshop/owo-spec` as the master guiding principles. Product repos inherit these files into `.owo-spec/` via `scripts/sync-spec.sh` and verify zero drift in CI, while we dogfood `OwO-Workshop/owo-harness` to build every repository.
+This charter is the single enforceable specification for every repository under [`OwO-Workshop`](https://github.com/OwO-Workshop) (**The OwO Line**). All product definitions, system design documents ([`products/`](products/README.md)), canonical JSON config schemas ([`schemas/v1/`](schemas/v1/)), security, release/versioning, and Apple Silicon policies ([`policies/`](policies/)), design tokens ([`tokens/`](tokens/)), shared themes ([`themes/`](themes/)), zero-network local WebView UI kit ([`ui-kit/`](ui-kit/)), and governance templates ([`templates/`](templates/)) live here in `OwO-Workshop/owo-spec` as the master guiding principles. Product repos inherit these files into `.owo-spec/` via `scripts/sync-spec.sh` and verify zero drift in CI, while we dogfood `OwO-Workshop/owo-harness` to build every repository.
 
 If a local repo doc or convenience shortcut conflicts with this charter, this charter wins.
 
@@ -28,7 +28,7 @@ Every default fails closed. Convenience never overrides isolation or input valid
 - **Memory & error safety:** Handle every error with context. Zero `.unwrap()` or `.expect()` on untrusted input in Rust (`RULE-025`), zero force unwraps in Swift, strict TypeScript + schema validation, and zero bare `except:` in Python.
 - **Supply-chain, web & privacy gates:** Lockfiles committed, CodeQL + dependency audits in CI, strict Content-Security-Policy with zero third-party runtime fetches on static web fallback surfaces (`owo-hardware` `host/web/`), and `ADR-0002` zero personal/machine leaks (strictly `constdecimalserrno` / `OwO-Workshop` public identity).
 
-See [policies/security.md](policies/security.md) for the concrete checklist and CI gate rules.
+See [policies/security.md](policies/security.md) for the concrete checklist and CI gate rules, and [policies/release-and-versioning.md](policies/release-and-versioning.md) for SemVer tags, `SHA256SUMS.txt`, keyless SLSA Sigstore build provenance, and CI self-verification gates.
 
 ### Pillar 3 - Apple Silicon M-Series Macs Only (`aarch64-apple-darwin`) + Max Performance
 We trade broad OS portability for native speed, battery life, and zero abstraction tax.
@@ -78,7 +78,7 @@ Every product in The OwO Line is agent-first by construction — **anything a hu
 | **Layer 2 (Dev)** | `OwO-Workshop/owo-macros` | **OwO Macros** (`OwO Macros.app`, `owo ui macros`, `owo_macros_*` MCP — headless global-hotkey & macro daemon) | Apache-2.0 |
 | **Layer 2 (Maker)** | `OwO-Workshop/owo-maker` *(future target)* | **OwO Maker** (`owo-maker`, `owo ui maker`, `owo_maker_*` MCP — local-only `ADR-0014` `build123d` MCAD, `KiCad 10` ECAD, `Blender` & offline PCBWay/DFM) | Apache-2.0 |
 | **Layer 2 (Maker)** | `OwO-Workshop/owo-print` | **OwO Print** (`owo-print`, `owo-printd`, `owo ui print`, `owo_print_*` MCP — lean standalone LAN-only 3D printer control & headless slicing) | Apache-2.0 |
-| **Distribution** | `OwO-Workshop/homebrew-tap` | À-la-carte formulae & casks (`depends_on "owo"` Mandatory Shared Runtime Core Rule; zero forced sibling installs) + 3 Persona Suite meta-formulae (**OwO Dev**, **OwO Maker**, **OwO Hardware**) (`aarch64-apple-darwin` only) | MIT |
+| **Distribution** | `OwO-Workshop/homebrew-owo` | À-la-carte formulae & casks (`depends_on "owo"` Mandatory Shared Runtime Core Rule; zero forced sibling installs) + 3 Persona Suite meta-formulae (**OwO Dev**, **OwO Maker**, **OwO Hardware**) (`aarch64-apple-darwin` only) | MIT |
 | **Org Automation** | `OwO-Workshop/.github` | Org profile, community health defaults, reusable drift-check CI | MIT |
 
 ---

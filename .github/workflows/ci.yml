@@ -14,6 +14,12 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  verify-version-sync:
+    name: Verify Version Sync
+    uses: OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+    with:
+      info_plist: Info.plist
+
   macos-ci:
     name: OwO Macros macOS (arm64) Tests & Build
     runs-on: macos-15

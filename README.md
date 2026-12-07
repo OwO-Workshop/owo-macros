@@ -77,7 +77,7 @@ type = "no"
 # Build and install into ~/Applications/OwO Macros.app (starts at login)
 ./install.sh
 
-# Build Apple Silicon OwOMacros.dmg without installing
+# Build Apple Silicon OwO-Macros-<version>-arm64.dmg without installing
 ./install.sh dmg
 
 # Uninstall app bundles and login item (keeps ~/.config/owo/)
