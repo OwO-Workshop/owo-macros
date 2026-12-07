@@ -1,5 +1,5 @@
 // OwO Macros headless macOS daemon: registers Carbon global hotkeys, probes OwO Mux over its local
-// Unix socket, falls back to iTerm2/Ghostty AppleScript, and runs user-configured local macros.
+// Unix socket, falls back to Ghostty/iTerm2/Terminal AppleScript, and runs user-configured local macros.
 // Zero native settings windows, zero menu-bar status items, zero network calls.
 import AppKit
 import Carbon.HIToolbox
@@ -212,7 +212,8 @@ func migrateLegacyConfigIfNeeded() {
         if case .success = parseMacrosToml(existingRaw) {
             return
         }
-        if case .success(let migrated) = migrateLegacyMacrosToml(existingRaw) {
+        switch migrateLegacyMacrosToml(existingRaw) {
+        case .success(let migrated):
             do {
                 if !fm.fileExists(atPath: legacyMacrosBackupFile), !isSymlink(legacyMacrosBackupFile) {
                     try writePrivateFile(existingRaw, to: legacyMacrosBackupFile)
@@ -222,6 +223,8 @@ func migrateLegacyConfigIfNeeded() {
             } catch {
                 log("couldn't migrate legacy \(macrosDisplayPath): \(error.localizedDescription)")
             }
+        case .failure(let reason):
+            log("skipped migrating legacy \(macrosDisplayPath): \(reason)")
         }
         return
     }
@@ -280,7 +283,7 @@ func migrateLegacyConfigIfNeeded() {
         break
     }
 
-    // 2. Fall back to legacy ~/.config/uwu/actions.json (+ custom scripts/).
+    // 3. Fall back to legacy ~/.config/uwu/actions.json (+ custom scripts/).
     guard !isSymlink(legacyUwuFolder) else { return }
     let legacyUwuActions = legacyUwuFolder + "/actions.json"
     switch readBoundedFile(at: legacyUwuActions, displayPath: "~/.config/uwu/actions.json") {
@@ -422,7 +425,6 @@ var registeredKeys: [(code: UInt32, name: String, key: Key)] = []
 private var registeredHotKeyRefs: [EventHotKeyRef] = []
 private var lastConfigFileState: ConfigFileRead = .missing
 private var activeConfig: MacrosConfig = .default
-private var lastAppliedBindings: [(code: UInt32, name: String, key: Key)]? = nil
 
 /// Reads and validates `~/.config/owo/macros.toml` (falling back to legacy `hotkeys.json` or defaults).
 func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
@@ -449,7 +451,12 @@ func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: Macro
             case .success(let hk):
                 var cfg = MacrosConfig.default
                 cfg.hopHotkey = hk.hop
-                return (cfg, nil, hkState)
+                switch validateMacrosConfig(cfg) {
+                case .success(let valid):
+                    return (valid, nil, hkState)
+                case .failure(let error):
+                    return (.default, error.description, hkState)
+                }
             case .failure(let error):
                 return (.default, error.description, hkState)
             }
@@ -472,7 +479,6 @@ func registerHotkeys(using config: MacrosConfig) {
     }
     registeredHotKeyRefs.removeAll()
     registeredKeys = bindings
-    lastAppliedBindings = bindings
     activeConfig = config
 
     if bindings.isEmpty {
@@ -496,10 +502,10 @@ func registerHotkeys(using config: MacrosConfig) {
 
 /// Compares two resolved Carbon binding arrays for equality.
 private func bindingsEqual(
-    _ lhs: [(code: UInt32, name: String, key: Key)]?,
+    _ lhs: [(code: UInt32, name: String, key: Key)],
     _ rhs: [(code: UInt32, name: String, key: Key)]
 ) -> Bool {
-    guard let lhs, lhs.count == rhs.count else { return false }
+    guard lhs.count == rhs.count else { return false }
     for (a, b) in zip(lhs, rhs) {
         if a.code != b.code || a.name != b.name || a.key != b.key { return false }
     }
@@ -508,6 +514,9 @@ private func bindingsEqual(
 
 /// Reloads active config and Carbon hotkeys if `~/.config/owo/macros.toml` changed externally.
 func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
+    if let prefetchedToml, prefetchedToml != .missing, prefetchedToml == lastConfigFileState {
+        return
+    }
     let loaded = loadConfigFromDisk(prefetchedToml: prefetchedToml)
     guard loaded.fileState != lastConfigFileState else { return }
     lastConfigFileState = loaded.fileState
@@ -517,7 +526,7 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     }
     activeConfig = loaded.config
     guard let nextBindings = resolveCarbonHotkeys(loaded.config),
-          !bindingsEqual(lastAppliedBindings, nextBindings) else { return }
+          !bindingsEqual(registeredKeys, nextBindings) else { return }
     registerHotkeys(using: loaded.config)
     let boundNames = nextBindings.map(\.name).joined(separator: ",")
     log("reloaded config (profile=\(loaded.config.keypadProfile.rawValue), enabled=\(loaded.config.enabled), keys=\(boundNames))")
@@ -685,7 +694,7 @@ func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
     }
 }
 
-// Fallback AppleScripts for iTerm2 and Ghostty when OwO Mux is not running.
+// Fallback AppleScripts for Ghostty, iTerm2, and Apple Terminal when OwO Mux is not running.
 let scripts: [String: (list: String, focus: (String) -> String)] = [
     "com.googlecode.iterm2": (list: """
         set sep to character id 9
@@ -830,7 +839,6 @@ func pressed(_ key: Key) {
     var world = World()
     var effectiveConfig = activeConfig
     if case .loaded(let toml) = tomlState {
-        world.macrosToml = toml
         switch parseMacrosToml(toml) {
         case .failure(let error):
             return act(.nothing(error.description), key)
@@ -885,7 +893,7 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
         if program.hasPrefix("/") {
             launch(program, Array(argv.dropFirst()))
         } else {
-            launch("/usr/bin/env", argv)
+            launch("/usr/bin/env", ["--"] + argv)
         }
     case .script(let runner, let path):
         log("\(key): running \(path)" + (runner.map { " with \($0)" } ?? ""))

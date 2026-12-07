@@ -263,11 +263,14 @@ enum Tests {
         [macros.actions.macro_2]
         type = "yes"
 
+        [[layers]]
+        name = "base"
+
         [serial]
         port = "/dev/cu.usbmodem1"
         """
         if case .success(let hwMigrated) = migrateLegacyHardwareToml(legacyHardwareToml) {
-            expect("migrateLegacyHardwareToml produces schema-valid MacrosConfig",
+            expect("migrateLegacyHardwareToml produces schema-valid MacrosConfig (stopping at [[layers]])",
                    parseMacrosToml(hwMigrated),
                    .success(MacrosConfig(
                        schemaVersion: 1,
@@ -288,6 +291,33 @@ enum Tests {
         expect("migrateLegacyHardwareToml returns .noMacrosSection when hardware.toml has no [macros]",
                migrateLegacyHardwareToml("schema_version = 1\n[pad]\nlayer_count = 4\n"),
                .failure(.noMacrosSection))
+
+        // Legacy migration with 4-6 entries maps to macro_1..macro_N with wooting-uwu profile (no F17/F18 collision)
+        let legacyFourJSON = #"[{"type": "a"}, {"type": "b"}, {"type": "c"}, {"type": "d"}]"#
+        if case .success(let fourToml) = migrateLegacyJsonToToml(actionsText: legacyFourJSON, hotkeysText: nil) {
+            expect("migrateLegacyJsonToToml migrates 4 entries to macro_1..macro_4 on wooting-uwu",
+                   parseMacrosToml(fourToml),
+                   .success(MacrosConfig(
+                       schemaVersion: 1,
+                       enabled: true,
+                       keypadProfile: .wootingUwu,
+                       hopHotkey: "F13",
+                       muxProbeTimeoutMs: 500,
+                       fallbackTerminals: [.ghostty, .iterm2],
+                       actions: [
+                           .macro_1: MacroAction(label: nil, kind: .type("a")),
+                           .macro_2: MacroAction(label: nil, kind: .type("b")),
+                           .macro_3: MacroAction(label: nil, kind: .type("c")),
+                           .macro_4: MacroAction(label: nil, kind: .type("d")),
+                       ]
+                   )))
+        } else {
+            failed += 1
+            print("FAIL  migrateLegacyJsonToToml failed on 4 entries")
+        }
+        expect("migrateLegacyMacrosToml rejects entry with both type and run",
+               migrateLegacyMacrosToml("schema_version = 1\n[[macros]]\ntype = \"a\"\nrun = \"b\"\n"),
+               .failure(.unsupportedEntry(1)))
 
         // Legacy migration: old [hotkeys] + [[macros]] macros.toml -> canonical schema
         let oldMacrosToml = """

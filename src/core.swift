@@ -19,8 +19,7 @@ enum FallbackTerminal: String, CaseIterable, Equatable {
     static let defaultOrder: [FallbackTerminal] = [.ghostty, .iterm2]
 }
 
-/// Supported fallback terminal bundle identifiers in default cycle order.
-let terminals = FallbackTerminal.defaultOrder.map(\.bundleID)
+/// All supported fallback terminal bundle identifiers for focus tracking.
 let allFallbackTerminalBundleIDs = FallbackTerminal.allCases.map(\.bundleID)
 
 /// Canonical user-facing config paths used in error diagnostics.
@@ -78,11 +77,19 @@ enum MacroSlot: String, CaseIterable, Equatable, Hashable {
         }
     }
 
-    static func fromLegacyZeroIndex(_ index: Int) -> MacroSlot? {
+    static func fromLegacyZeroIndex(_ index: Int, totalCount: Int) -> MacroSlot? {
+        if totalCount <= 3 {
+            switch index {
+            case 0: return .f16
+            case 1: return .f17
+            case 2: return .f18
+            default: return nil
+            }
+        }
         switch index {
-        case 0: return .f16
-        case 1: return .f17
-        case 2: return .f18
+        case 0: return .macro_1
+        case 1: return .macro_2
+        case 2: return .macro_3
         case 3: return .macro_4
         case 4: return .macro_5
         case 5: return .macro_6
@@ -324,20 +331,12 @@ enum MacrosTomlError: Equatable, Error, CustomStringConvertible {
 
 /// Computes the ordered active slots for `config` based on `keypadProfile` and configured `actions`.
 private func activeSlots(for config: MacrosConfig) -> [MacroSlot] {
-    var slots: [MacroSlot] = []
-    if config.keypadProfile == .custom && !config.actions.isEmpty {
-        for slot in MacroSlot.allCases where config.actions[slot] != nil {
-            slots.append(slot)
+    var slots = Set(config.actions.keys)
+    if config.keypadProfile != .custom || slots.isEmpty {
+        let usedKeys = Set(slots.map(\.defaultKeyName))
+        for slot in config.keypadProfile.defaultSlots where !usedKeys.contains(slot.defaultKeyName) {
+            slots.insert(slot)
         }
-        return slots
-    }
-    var usedKeys = Set<String>()
-    for slot in MacroSlot.allCases where config.actions[slot] != nil {
-        slots.append(slot)
-        usedKeys.insert(slot.defaultKeyName)
-    }
-    for slot in config.keypadProfile.defaultSlots where !slots.contains(slot) && !usedKeys.contains(slot.defaultKeyName) {
-        slots.append(slot)
     }
     return MacroSlot.allCases.filter { slots.contains($0) }
 }
@@ -540,15 +539,6 @@ private func parseTomlStringArray(_ raw: String) -> [String]? {
     return items
 }
 
-/// Parses a TOML boolean literal (`true` or `false`).
-private func parseTomlBool(_ raw: String) -> Bool? {
-    switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
-    case "true": return true
-    case "false": return false
-    default: return nil
-    }
-}
-
 /// Escapes a string as a TOML basic string (`"..."`).
 private func escapeTomlString(_ value: String) -> String {
     var out = "\""
@@ -642,7 +632,7 @@ func parseMacrosToml(_ text: String) -> Result<MacrosConfig, MacrosTomlError> {
             }
             switch key {
             case "enabled":
-                guard let parsed = parseTomlBool(val) else { return .failure(.invalidBool(lineNo)) }
+                guard let parsed = Bool(val) else { return .failure(.invalidBool(lineNo)) }
                 config.enabled = parsed
             case "keypad_profile":
                 guard let raw = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
@@ -789,7 +779,11 @@ func migrateLegacyHardwareToml(_ text: String) -> Result<String, LegacyMigration
     for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
         let stripped = stripTomlComment(String(rawLine))
         if stripped.isEmpty { continue }
-        if stripped.hasPrefix("[") && stripped.hasSuffix("]") && !stripped.hasPrefix("[[") {
+        if stripped.hasPrefix("[[") && stripped.hasSuffix("]]") {
+            inMacrosScope = false
+            continue
+        }
+        if stripped.hasPrefix("[") && stripped.hasSuffix("]") {
             let header = String(stripped.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
             if header == "macros" || header == "macros.actions" || header.hasPrefix("macros.actions.") {
                 inMacrosScope = true
@@ -880,9 +874,17 @@ func migrateLegacyMacrosToml(_ text: String) -> Result<String, LegacyMigrationEr
 
     var config = MacrosConfig.default
     config.hopHotkey = hopKey
+    let migratedCount = min(rawMacros.count, 8)
+    if migratedCount > 3 {
+        config.keypadProfile = migratedCount <= 6 ? .wootingUwu : .custom
+    }
     for (idx, table) in rawMacros.enumerated() {
-        guard let slot = MacroSlot.fromLegacyZeroIndex(idx) else { break }
+        guard let slot = MacroSlot.fromLegacyZeroIndex(idx, totalCount: migratedCount) else { break }
         let label = table["label"].flatMap { !$0.isEmpty && $0.count <= 64 ? $0 : nil }
+        let actionKeys = ["type", "run", "script"].filter { table[$0] != nil }
+        guard actionKeys.count == 1 else {
+            return .failure(.unsupportedEntry(idx + 1))
+        }
         if let text = table["type"], !text.isEmpty {
             config.actions[slot] = MacroAction(label: label, kind: .type(text))
         } else if let cmd = table["run"], !cmd.isEmpty {
@@ -915,8 +917,12 @@ func migrateLegacyJsonToToml(actionsText: String, hotkeysText: String? = nil) ->
 
     var config = MacrosConfig.default
     config.hopHotkey = hopKey
+    let migratedCount = min(list.count, 8)
+    if migratedCount > 3 {
+        config.keypadProfile = migratedCount <= 6 ? .wootingUwu : .custom
+    }
     for (index, raw) in list.enumerated() {
-        guard let slot = MacroSlot.fromLegacyZeroIndex(index) else { break }
+        guard let slot = MacroSlot.fromLegacyZeroIndex(index, totalCount: migratedCount) else { break }
         guard let action = legacyJsonAction(raw) else {
             return .failure(.unsupportedEntry(index + 1))
         }
