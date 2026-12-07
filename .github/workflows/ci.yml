@@ -58,7 +58,7 @@ jobs:
           ent_xml="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
           test -n "$ent_xml"
           plutil -lint - >/dev/null <<< "$ent_xml"
-          test "$(plutil -extract com.apple.security.automation.apple-events raw - <<< "$ent_xml")" = "true"
+          test "$(plutil -extract 'com\.apple\.security\.automation\.apple-events' raw - <<< "$ent_xml")" = "true"
           ! grep -E "com\.apple\.security\.(network\.|get-task-allow|cs\.(disable-library-validation|allow-dyld-environment-variables|allow-unsigned-executable-memory))" <<< "$ent_xml"
 
       - name: Verify headless, zero-network, legacy-reference, and privacy gates
