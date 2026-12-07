@@ -58,17 +58,8 @@ jobs:
           ent_xml="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
           test -n "$ent_xml"
           plutil -lint - >/dev/null <<< "$ent_xml"
-          for forbidden in \
-            "com.apple.security.network." \
-            "com.apple.security.get-task-allow" \
-            "com.apple.security.cs.disable-library-validation" \
-            "com.apple.security.cs.allow-dyld-environment-variables" \
-            "com.apple.security.cs.allow-unsigned-executable-memory"; do
-            if grep -qF "$forbidden" <<< "$ent_xml"; then
-              echo "Forbidden entitlement found: $forbidden" >&2
-              exit 1
-            fi
-          done
+          test "$(plutil -extract com.apple.security.automation.apple-events raw - <<< "$ent_xml")" = "true"
+          ! grep -E "com\.apple\.security\.(network\.|get-task-allow|cs\.(disable-library-validation|allow-dyld-environment-variables|allow-unsigned-executable-memory))" <<< "$ent_xml"
 
       - name: Verify headless, zero-network, legacy-reference, and privacy gates
         run: |

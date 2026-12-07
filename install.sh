@@ -104,12 +104,6 @@ build() {
         src/core.swift src/stage_docker.swift src/main.swift \
         -o "$BUILT/Contents/MacOS/$EXE"
 
-    if [ ! -f "$ENTITLEMENTS" ]; then
-        say "missing entitlements plist: $ENTITLEMENTS"
-        exit 1
-    fi
-    plutil -lint "$ENTITLEMENTS" >/dev/null
-
     xattr -cr -- "$BUILT"
     if [ "$SIGN_IDENTITY" = "-" ]; then
         codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - -- "$BUILT"
@@ -216,7 +210,13 @@ EOF
     fi
     if [ -n "$NOTARY_PROFILE" ]; then
         say "notarizing $EXE.dmg via xcrun notarytool"
-        xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+        local notary_out
+        notary_out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)"
+        printf '%s\n' "$notary_out"
+        if ! grep -q "status: Accepted" <<< "$notary_out"; then
+            say "notarization did not succeed (expected status: Accepted); inspect the submission id above with xcrun notarytool log"
+            exit 1
+        fi
         say "stapling notarization ticket to $EXE.dmg"
         xcrun stapler staple "$DMG"
     fi
