@@ -30,11 +30,19 @@ jobs:
 
       - name: Lint shell scripts
         run: |
-          bash -n install.sh examples/*.sh
+          /bin/bash -n install.sh scripts/uninstall.sh examples/*.sh tests/test_uninstall.sh
           if ! command -v shellcheck >/dev/null 2>&1; then
             brew install --quiet shellcheck
           fi
-          shellcheck install.sh examples/*.sh
+          shellcheck install.sh scripts/uninstall.sh examples/*.sh tests/test_uninstall.sh
+
+      - name: Run uninstall.sh automated tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          ./tests/test_uninstall.sh
+          ./scripts/uninstall.sh --dry-run
+          ./scripts/uninstall.sh --purge-data --dry-run
 
       - name: Run OwO Macros Swift unit tests
         env:
@@ -52,6 +60,7 @@ jobs:
           test -s "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns"
           file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns" | grep -q "Mac OS X icon"
           test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
+          test -x "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/uninstall.sh"
 
       - name: Verify Hardened Runtime and zero-network entitlements
         env:
@@ -70,7 +79,7 @@ jobs:
       - name: Verify headless, zero-network, legacy-reference, and privacy gates
         run: |
           ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
-          ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh examples/
-          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml examples/ | grep -v -E "migrate|legacy|retire"
+          ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh scripts/ examples/
+          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml scripts/ examples/ | grep -v -E "migrate|legacy|retire"
           ! grep -rnE '"/bin/sh"|"/usr/bin/env"' src/
-          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ examples/ install.sh README.md
+          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ install.sh README.md

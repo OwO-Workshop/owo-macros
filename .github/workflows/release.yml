@@ -149,6 +149,7 @@ jobs:
           ./install.sh build
 
           APP="${RUNNER_TEMP}/owo-macros-build/OwO Macros.app"
+          test -x "${APP}/Contents/Resources/uninstall.sh"
           codesign --verify --deep --strict --verbose=2 "$APP"
           cs_info="$(codesign -dv "$APP" 2>&1)"
           grep -q "flags=.*runtime" <<< "$cs_info"
