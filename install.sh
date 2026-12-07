@@ -7,6 +7,10 @@
 #   ./install.sh dmg             build OwOMacros.dmg for Apple Silicon Macs, install nothing
 #   ./install.sh test            run the Swift core unit tests
 #   ./install.sh release <tag>   maintainer only: build OwOMacros.dmg and publish a GitHub release
+#
+# Optional release signing & notarization environment variables:
+#   CODESIGN_IDENTITY   Developer ID Application identity (default: "-" ad-hoc)
+#   NOTARY_PROFILE      xcrun notarytool keychain profile name (dmg/release only; requires CODESIGN_IDENTITY)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
@@ -17,6 +21,9 @@ LEGACY_IDS=("dev.constdecimalserrno.owo-helper" "dev.constdecimalserrno.uwu")
 NAME="OwO Macros"
 EXE="OwOMacros"
 ICON_PNG="$SCRIPT_DIR/.owo-spec/assets/product-icons/png/owo-macros.png"
+ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
 # Build outside the git checkout so iCloud/sync extended attributes never break codesign.
 TMP_ROOT="${TMPDIR:-/tmp}"
@@ -98,7 +105,12 @@ build() {
         -o "$BUILT/Contents/MacOS/$EXE"
 
     xattr -cr -- "$BUILT"
-    codesign --force --sign - -- "$BUILT"
+    if [ "$SIGN_IDENTITY" = "-" ]; then
+        codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - -- "$BUILT"
+    else
+        say "signing $NAME.app with configured identity"
+        codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" -- "$BUILT"
+    fi
 }
 
 cleanup_dmg() {
@@ -124,6 +136,10 @@ cleanup_tests() {
 }
 
 dmg() {
+    if [ -n "$NOTARY_PROFILE" ] && [ "$SIGN_IDENTITY" = "-" ]; then
+        say "NOTARY_PROFILE requires CODESIGN_IDENTITY (cannot notarize an ad-hoc signed bundle)"
+        exit 1
+    fi
     build
     local volume="/Volumes/$NAME"
     if [ -e "$volume" ]; then
@@ -187,6 +203,23 @@ EOF
     hdiutil convert -quiet "$CLEANUP_DMG_RW" -format UDZO -imagekey zlib-level=9 -o "$DMG"
     cleanup_dmg
     trap - EXIT INT TERM
+
+    if [ "$SIGN_IDENTITY" != "-" ]; then
+        say "signing $EXE.dmg"
+        codesign --force --timestamp --sign "$SIGN_IDENTITY" -- "$DMG"
+    fi
+    if [ -n "$NOTARY_PROFILE" ]; then
+        say "notarizing $EXE.dmg via xcrun notarytool"
+        local notary_out
+        notary_out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)"
+        printf '%s\n' "$notary_out"
+        if ! grep -q "status: Accepted" <<< "$notary_out"; then
+            say "notarization did not succeed (expected status: Accepted); inspect the submission id above with xcrun notarytool log"
+            exit 1
+        fi
+        say "stapling notarization ticket to $EXE.dmg"
+        xcrun stapler staple "$DMG"
+    fi
 }
 
 stop() {
@@ -278,7 +311,10 @@ install)
     mkdir -p -- "$HOME/Applications"
     rm -rf -- "$APP"
     ditto -- "$BUILT" "$APP"
-    reset_grants || say "couldn't reset old permission grants (fine on a first install); if $NAME is already listed under Accessibility, remove it with - first"
+    # Ad-hoc signing changes the CDHash each build; Developer ID keeps TCC grants intact across updates.
+    if [ "$SIGN_IDENTITY" = "-" ]; then
+        reset_grants || say "couldn't reset old permission grants (fine on a first install); if $NAME is already listed under Accessibility, remove it with - first"
+    fi
     [ -e "$CONFIG" ] || say "first launch populates ~/.config/owo/macros.toml (migrating legacy actions.json / ~/.config/uwu/ automatically if present)"
     open -- "$APP"
     say "$NAME is running headlessly and starts at login"
