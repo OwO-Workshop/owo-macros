@@ -31,13 +31,13 @@ pass() {
 line_of() {
     local pattern="$1"
     local text="$2"
-    printf '%s\n' "$text" | grep -nF -- "$pattern" | head -n 1 | cut -d: -f1
+    awk -v pat="$pattern" 'index($0, pat) { print NR; exit }' <<< "$text"
 }
 
 line_of_exact() {
     local exact="$1"
     local text="$2"
-    printf '%s\n' "$text" | grep -nxF -- "$exact" | head -n 1 | cut -d: -f1
+    awk -v pat="$exact" '$0 == pat { print NR; exit }' <<< "$text"
 }
 
 assert_contains() {
@@ -163,11 +163,14 @@ assert_fails "non-TTY without --yes refuses to proceed" bash -c 'HOME="$1" "$2" 
 assert_fails "empty HOME rejected" env HOME="" "$UNINSTALL" --dry-run
 assert_fails "relative HOME rejected" env HOME="relative/home" "$UNINSTALL" --dry-run
 assert_fails "root HOME rejected" env HOME="/" "$UNINSTALL" --dry-run
+assert_fails "multi-slash root HOME rejected" env HOME="///" "$UNINSTALL" --dry-run
+assert_fails "dot-root HOME rejected" env HOME="/." "$UNINSTALL" --dry-run
 assert_fails "traversal HOME rejected" env HOME="$TEST_ROOT/a/../home-tier1" "$UNINSTALL" --dry-run
 
 SYM_HOME="$TEST_ROOT/symlink-home"
 ln -s "$FAKE_HOME" "$SYM_HOME"
 assert_fails "symlinked HOME rejected" env HOME="$SYM_HOME" "$UNINSTALL" --dry-run
+assert_fails "symlinked HOME with trailing slashes rejected" env HOME="$SYM_HOME//" "$UNINSTALL" --dry-run
 
 # 9. Target and parent symlink refusal.
 DECOY="$TEST_ROOT/decoy"
@@ -208,6 +211,16 @@ H_SYM_DATA="$TEST_ROOT/home-sym-data"
 mkdir -p -- "$H_SYM_DATA/Library/Application Support/owo"
 ln -s "$DECOY" "$H_SYM_DATA/Library/Application Support/owo/macros"
 assert_fails "symlinked Application Support/owo/macros rejected" env HOME="$H_SYM_DATA" "$UNINSTALL" --purge-data --dry-run
+
+H_SYM_BIN="$TEST_ROOT/home-sym-bin"
+mkdir -p -- "$H_SYM_BIN/Applications/OwO Macros.app/Contents/MacOS"
+ln -s "/bin/echo" "$H_SYM_BIN/Applications/OwO Macros.app/Contents/MacOS/OwOMacros"
+assert_fails "symlinked app executable rejected" env HOME="$H_SYM_BIN" "$UNINSTALL" --dry-run
+
+H_BROKEN_SYM="$TEST_ROOT/home-broken-sym"
+mkdir -p -- "$H_BROKEN_SYM/.config/owo"
+ln -s "$TEST_ROOT/does-not-exist" "$H_BROKEN_SYM/.config/owo/macros.toml"
+assert_fails "broken symlink macros.toml rejected" env HOME="$H_BROKEN_SYM" "$UNINSTALL" --purge-data --dry-run
 
 [ -f "$DECOY/secret.txt" ] || fail "decoy file was modified during symlink tests"
 printf 'All %d uninstall tests passed.\n' "$PASS_COUNT"

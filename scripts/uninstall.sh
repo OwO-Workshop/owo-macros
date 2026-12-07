@@ -80,9 +80,12 @@ validate_home() {
         die "HOME contains control characters"
     fi
     case "/$HOME/" in
-        */../*) die "HOME must not contain traversal components: $HOME" ;;
+        */../*|*/./*) die "HOME must not contain dot/traversal components: $HOME" ;;
     esac
-    local normalized="${HOME%/}"
+    local normalized="$HOME"
+    while [ "$normalized" != "/" ] && [ "${normalized%/}" != "$normalized" ]; do
+        normalized="${normalized%/}"
+    done
     if [ -z "$normalized" ] || [ "$normalized" = "/" ]; then
         die "refusing root directory as HOME"
     fi
@@ -92,7 +95,12 @@ validate_home() {
     if [ ! -d "$normalized" ]; then
         die "HOME directory does not exist: $normalized"
     fi
-    HOME_DIR="$normalized"
+    local canonical
+    canonical="$(cd -- "$normalized" && pwd -P)"
+    if [ -z "$canonical" ] || [ "$canonical" = "/" ]; then
+        die "refusing root directory as HOME"
+    fi
+    HOME_DIR="$canonical"
 }
 
 # Walks every component of a relative path under HOME_DIR and refuses symlinks.
@@ -142,12 +150,11 @@ check_safe_app_binary() {
     done
 }
 
-remove_path() {
-    local path="$1"
+remove_home_path() {
+    local rel="$1"
     local kind="$2"
-    if [ -L "$path" ]; then
-        die "refusing symlink at $path"
-    fi
+    check_safe_home_rel "$rel"
+    local path="$HOME_DIR/$rel"
     if [ ! -e "$path" ]; then
         if [ "$DRY_RUN" -eq 1 ]; then
             say "[dry-run] skip $path (not present)"
@@ -163,6 +170,24 @@ remove_path() {
         rm -rf -- "$path"
     else
         rm -f -- "$path"
+    fi
+}
+
+remove_system_app() {
+    check_safe_system_app
+    if [ ! -e "$SYSTEM_APP" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            say "[dry-run] skip $SYSTEM_APP (not present)"
+        fi
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "[dry-run] remove $SYSTEM_APP"
+        return 0
+    fi
+    say "removing $SYSTEM_APP"
+    if ! rm -rf -- "$SYSTEM_APP"; then
+        say "WARNING: could not remove $SYSTEM_APP (permissions); remove it with sudo or drag it to Trash" >&2
     fi
 }
 
@@ -189,21 +214,26 @@ delete_keychain_items() {
 
 validate_home
 
-USER_APP="$HOME_DIR/Applications/$APP_NAME"
+USER_APP_REL="Applications/$APP_NAME"
+LAUNCH_AGENT_REL="Library/LaunchAgents/$BUNDLE_ID.plist"
+APP_SUPPORT_REL="Library/Application Support/owo/macros"
+CONTROL_SOCK_REL="$APP_SUPPORT_REL/control.sock"
+CACHE_REL="Library/Caches/$BUNDLE_ID"
+CONFIG_REL=".config/owo/macros.toml"
+PREFS_REL="Library/Preferences/$BUNDLE_ID.plist"
+
+USER_APP="$HOME_DIR/$USER_APP_REL"
 SYSTEM_APP="/Applications/$APP_NAME"
-LAUNCH_AGENT="$HOME_DIR/Library/LaunchAgents/$BUNDLE_ID.plist"
-APP_SUPPORT_DIR="$HOME_DIR/Library/Application Support/owo/macros"
-CONTROL_SOCK="$APP_SUPPORT_DIR/control.sock"
-CACHE_DIR="$HOME_DIR/Library/Caches/$BUNDLE_ID"
-CONFIG_FILE="$HOME_DIR/.config/owo/macros.toml"
-PREFS_PLIST="$HOME_DIR/Library/Preferences/$BUNDLE_ID.plist"
+LAUNCH_AGENT="$HOME_DIR/$LAUNCH_AGENT_REL"
+APP_SUPPORT_DIR="$HOME_DIR/$APP_SUPPORT_REL"
+CONFIG_FILE="$HOME_DIR/$CONFIG_REL"
 
 # Fail-closed symlink/path validation before prompting or touching anything.
-check_safe_home_rel "Applications/$APP_NAME"
+check_safe_home_rel "$USER_APP_REL"
 check_safe_system_app
-check_safe_home_rel "Library/LaunchAgents/$BUNDLE_ID.plist"
-check_safe_home_rel "Library/Application Support/owo/macros/control.sock"
-check_safe_home_rel "Library/Caches/$BUNDLE_ID"
+check_safe_home_rel "$LAUNCH_AGENT_REL"
+check_safe_home_rel "$CONTROL_SOCK_REL"
+check_safe_home_rel "$CACHE_REL"
 if [ -e "$USER_APP" ]; then
     check_safe_app_binary "$USER_APP"
 fi
@@ -211,9 +241,8 @@ if [ -e "$SYSTEM_APP" ]; then
     check_safe_app_binary "$SYSTEM_APP"
 fi
 if [ "$PURGE_DATA" -eq 1 ]; then
-    check_safe_home_rel "Library/Application Support/owo/macros"
-    check_safe_home_rel ".config/owo/macros.toml"
-    check_safe_home_rel "Library/Preferences/$BUNDLE_ID.plist"
+    check_safe_home_rel "$CONFIG_REL"
+    check_safe_home_rel "$PREFS_REL"
 fi
 
 if [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
@@ -236,9 +265,10 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
     esac
 fi
 
-# Tier-1: stop daemon, unregister login item & LaunchAgent, remove app bundles, socket, and caches.
+# Tier-1: unregister login item & LaunchAgent first (prevents respawn), then stop daemon and remove app/runtime files.
 for app in "$USER_APP" "$SYSTEM_APP"; do
     if [ -x "$app/Contents/MacOS/$EXE_NAME" ]; then
+        check_safe_app_binary "$app"
         if [ "$DRY_RUN" -eq 1 ]; then
             say "[dry-run] $app/Contents/MacOS/$EXE_NAME --uninstall"
         else
@@ -247,25 +277,26 @@ for app in "$USER_APP" "$SYSTEM_APP"; do
     fi
 done
 
-if [ "$DRY_RUN" -eq 1 ]; then
-    say "[dry-run] pkill -x $EXE_NAME"
-else
-    pkill -x "$EXE_NAME" >/dev/null 2>&1 || true
-fi
-
+UID_NUM="$(id -u)"
 if [ -e "$LAUNCH_AGENT" ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
-        say "[dry-run] launchctl bootout gui/$(id -u) $LAUNCH_AGENT"
+        say "[dry-run] launchctl bootout gui/$UID_NUM $LAUNCH_AGENT"
     else
-        launchctl bootout "gui/$(id -u)" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
+        launchctl bootout "gui/$UID_NUM" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
     fi
 fi
-remove_path "$LAUNCH_AGENT" "file"
+remove_home_path "$LAUNCH_AGENT_REL" "file"
 
-remove_path "$USER_APP" "dir"
-remove_path "$SYSTEM_APP" "dir"
-remove_path "$CONTROL_SOCK" "file"
-remove_path "$CACHE_DIR" "dir"
+if [ "$DRY_RUN" -eq 1 ]; then
+    say "[dry-run] pkill -u $UID_NUM -x $EXE_NAME"
+else
+    pkill -u "$UID_NUM" -x "$EXE_NAME" >/dev/null 2>&1 || true
+fi
+
+remove_home_path "$USER_APP_REL" "dir"
+remove_system_app
+remove_home_path "$CONTROL_SOCK_REL" "file"
+remove_home_path "$CACHE_REL" "dir"
 
 if [ "$PURGE_DATA" -eq 0 ]; then
     say "Tier-1 uninstall complete; user config ($CONFIG_FILE) and data ($APP_SUPPORT_DIR) kept"
@@ -277,20 +308,22 @@ fi
 delete_keychain_items
 
 # 2. Remove Application Support data, config overlay, and preferences.
-remove_path "$APP_SUPPORT_DIR" "dir"
-remove_path "$CONFIG_FILE" "file"
+remove_home_path "$APP_SUPPORT_REL" "dir"
+remove_home_path "$CONFIG_REL" "file"
 if [ "$DRY_RUN" -eq 1 ]; then
     say "[dry-run] defaults delete $BUNDLE_ID"
 else
     defaults delete "$BUNDLE_ID" >/dev/null 2>&1 || true
 fi
-remove_path "$PREFS_PLIST" "file"
+remove_home_path "$PREFS_REL" "file"
 
 # 3. Reset TCC permissions last.
 if [ "$DRY_RUN" -eq 1 ]; then
     say "[dry-run] tccutil reset All $BUNDLE_ID"
 else
-    tccutil reset All "$BUNDLE_ID" >/dev/null 2>&1 || true
+    if ! tccutil reset All "$BUNDLE_ID" >/dev/null 2>&1; then
+        say "WARNING: tccutil reset All $BUNDLE_ID failed; remove $BUNDLE_ID manually in System Settings > Privacy & Security" >&2
+    fi
 fi
 
 say "Tier-2 purge complete for $BUNDLE_ID"
