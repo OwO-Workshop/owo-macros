@@ -47,6 +47,29 @@ jobs:
           file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns" | grep -q "Mac OS X icon"
           test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
 
+      - name: Verify Hardened Runtime and zero-network entitlements
+        env:
+          APP: ${{ runner.temp }}/owo-macros-build/OwO Macros.app
+        run: |
+          plutil -lint entitlements.plist
+          codesign --verify --deep --strict "$APP"
+          cs_info="$(codesign -dv "$APP" 2>&1)"
+          grep -q "flags=.*runtime" <<< "$cs_info"
+          ent_xml="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
+          test -n "$ent_xml"
+          plutil -lint - >/dev/null <<< "$ent_xml"
+          for forbidden in \
+            "com.apple.security.network." \
+            "com.apple.security.get-task-allow" \
+            "com.apple.security.cs.disable-library-validation" \
+            "com.apple.security.cs.allow-dyld-environment-variables" \
+            "com.apple.security.cs.allow-unsigned-executable-memory"; do
+            if grep -qF "$forbidden" <<< "$ent_xml"; then
+              echo "Forbidden entitlement found: $forbidden" >&2
+              exit 1
+            fi
+          done
+
       - name: Verify headless, zero-network, legacy-reference, and privacy gates
         run: |
           ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
