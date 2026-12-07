@@ -60,9 +60,16 @@ jobs:
       - name: Build OwO Macros for CodeQL tracing
         run: |
           set -euo pipefail
-          swiftc -Onone -swift-version 5 -target arm64-apple-macos15.0 \
-            src/core.swift src/rpc_core.swift src/stage_docker.swift src/rpc_server.swift src/main.swift \
-            -o "${RUNNER_TEMP}/OwOMacros"
+          OBJ_DIR="${RUNNER_TEMP}/codeql-swift-obj"
+          mkdir -p -- "$OBJ_DIR"
+          cd "$OBJ_DIR"
+          "$(xcrun --find swiftc)" -Onone -c -swift-version 5 -target arm64-apple-macos15.0 \
+            -sdk "$(xcrun --show-sdk-path)" \
+            "${GITHUB_WORKSPACE}/src/core.swift" \
+            "${GITHUB_WORKSPACE}/src/rpc_core.swift" \
+            "${GITHUB_WORKSPACE}/src/stage_docker.swift" \
+            "${GITHUB_WORKSPACE}/src/rpc_server.swift" \
+            "${GITHUB_WORKSPACE}/src/main.swift"
 
       - name: Perform CodeQL Analysis (Swift)
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
