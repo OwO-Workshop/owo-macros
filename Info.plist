@@ -24,5 +24,21 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>The Hop key targets OwO Mux first and falls back to iTerm2 and Ghostty sessions, and your local script macros can launch or automate coding agents and other Mac apps.</string>
+	<key>OwOComponent</key>
+	<dict>
+		<key>product_id</key>
+		<string>macros</string>
+		<key>schema_version</key>
+		<integer>1</integer>
+		<key>socket_path</key>
+		<string>~/Library/Application Support/owo/macros/control.sock</string>
+		<key>capabilities</key>
+		<array>
+			<string>global-hotkeys</string>
+			<string>mux-hop</string>
+			<string>macros</string>
+			<string>mcp-rpc</string>
+		</array>
+	</dict>
 </dict>
 </plist>

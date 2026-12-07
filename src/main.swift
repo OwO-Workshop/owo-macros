@@ -5,6 +5,7 @@ import AppKit
 import Carbon.HIToolbox
 import Darwin
 import ServiceManagement
+import UserNotifications
 
 let owoFolder = NSString(string: "~/.config/owo").expandingTildeInPath
 let legacyUwuFolder = NSString(string: "~/.config/uwu").expandingTildeInPath
@@ -354,14 +355,53 @@ func findOwoCLI() -> String? {
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
-/// Opens the headless config surface (`owo ui macros --detach`) when `owo` is installed.
-func openMacrosConfigUI() {
-    guard let owoBin = findOwoCLI() else {
-        log("owo CLI not found; install with `brew install OwO-Workshop/tap/owo` and run `owo ui macros`")
+/// Posts a macOS notification instructing the user to install `owo` via Homebrew (zero native windows).
+func postMissingOwoNotification(synchronous: Bool = false) {
+    let title = "OwO Macros"
+    let fallbackScript = "display notification \(quoted(missingOwoNotificationBody)) with title \(quoted(title))"
+    if synchronous || Bundle.main.bundleIdentifier == nil {
+        _ = applescript(fallbackScript)
         return
     }
-    log("opening owo ui macros --detach")
-    launch(owoBin, ["ui", "macros", "--detach"])
+    let center = UNUserNotificationCenter.current()
+    center.requestAuthorization(options: [.alert]) { granted, error in
+        if let error {
+            log("notification authorization failed: \(error.localizedDescription); falling back to AppleScript notification")
+            DispatchQueue.main.async { _ = applescript(fallbackScript) }
+            return
+        }
+        guard granted else {
+            DispatchQueue.main.async { _ = applescript(fallbackScript) }
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = missingOwoNotificationBody
+        let request = UNNotificationRequest(
+            identifier: "dev.constdecimalserrno.owo-macros.missing-owo",
+            content: content,
+            trigger: nil
+        )
+        center.add(request) { addError in
+            if let addError {
+                log("failed to deliver notification: \(addError.localizedDescription); falling back to AppleScript notification")
+                DispatchQueue.main.async { _ = applescript(fallbackScript) }
+            }
+        }
+    }
+}
+
+/// Opens the headless config surface (`owo ui macros --detach` or `macros/setup`) when `owo` is installed,
+/// or posts a macOS notification with `brew install OwO-Workshop/tap/owo` when absent.
+func openMacrosConfigUI(surface: LaunchSurface = .macros, synchronousNotification: Bool = false) {
+    guard let args = owoUILaunchArguments(for: surface) else { return }
+    guard let owoBin = findOwoCLI() else {
+        log("owo CLI not found; install with `\(missingOwoInstallCommand)` and run `owo \(args.joined(separator: " "))`")
+        postMissingOwoNotification(synchronous: synchronousNotification)
+        return
+    }
+    log("opening owo \(args.joined(separator: " "))")
+    launch(owoBin, args)
 }
 
 // `--uninstall` removes only the login item; install.sh uninstall handles app bundles and defaults.
@@ -383,7 +423,7 @@ retireLegacyHelperInstances()
 if let bundleID = Bundle.main.bundleIdentifier,
    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: { $0.processIdentifier != getpid() }) {
     log("already running; opening owo ui macros and exiting")
-    openMacrosConfigUI()
+    openMacrosConfigUI(surface: decideLaunchSurface(isFirstRun: false, isLoginItemLaunch: false, isRelaunch: true), synchronousNotification: true)
     exit(0)
 }
 
@@ -396,6 +436,7 @@ migrateLegacyConfigIfNeeded()
 
 // Seed default macros.toml (0600) and examples/ into ~/.config/owo (0700) on first launch without overwriting edits
 // or overriding unmigrated legacy actions.json / hotkeys.json configs.
+var didSeedDefaultConfig = false
 do {
     try ensurePrivateDirectory(owoFolder)
     let fm = FileManager.default
@@ -407,6 +448,7 @@ do {
        let shippedMacros = Bundle.main.resourceURL?.appendingPathComponent("macros.toml").path {
         let content = try String(contentsOfFile: shippedMacros, encoding: .utf8)
         try writePrivateFile(content, to: macrosFile)
+        didSeedDefaultConfig = true
         log("installed default \(macrosDisplayPath) (0600)")
     }
     let examplesDst = owoFolder + "/examples"
@@ -1011,19 +1053,158 @@ func launch(_ program: String, _ arguments: [String]) {
     catch { log("couldn't run \(program): \(error)") }
 }
 
-/// Strictly headless application delegate: zero windows, zero status items; relaunch opens `owo ui macros`.
+/// Event-driven kqueue (`EVFILT_VNODE`) watcher on `~/.config/owo` and `macros.toml` for 0% idle CPU hot-reload.
+final class ConfigWatcher {
+    private let directoryPath: String
+    private let filePath: String
+    private let queue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.config-watcher", qos: .utility)
+    private let onChange: () -> Void
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var pendingReload: DispatchWorkItem?
+    private var stopped = false
+
+    init(directoryPath: String, filePath: String, onChange: @escaping () -> Void) {
+        self.directoryPath = directoryPath
+        self.filePath = filePath
+        self.onChange = onChange
+    }
+
+    /// Starts watching the config directory (atomic rewrites) and file (in-place edits).
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.attachDirectoryWatcher()
+            self.attachFileWatcher()
+        }
+    }
+
+    /// Cancels all kqueue sources and closes watched file descriptors cleanly.
+    func stop() {
+        queue.sync {
+            stopped = true
+            pendingReload?.cancel()
+            pendingReload = nil
+            fileSource?.cancel()
+            fileSource = nil
+            dirSource?.cancel()
+            dirSource = nil
+        }
+    }
+
+    private func attachDirectoryWatcher() {
+        dirSource?.cancel()
+        dirSource = nil
+        let fd = Darwin.open(directoryPath, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            log("kqueue watcher couldn't open \(directoryPath) (errno \(errno)); falling back to SIGHUP/lazy reload")
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .attrib, .revoke],
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
+            let flags = source.data
+            if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
+                log("kqueue watched directory \(self.directoryPath) was removed or replaced; stopping directory watcher")
+                self.dirSource?.cancel()
+                self.dirSource = nil
+                return
+            }
+            self.attachFileWatcher()
+            self.scheduleReload()
+        }
+        source.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
+        dirSource = source
+        source.resume()
+    }
+
+    private func attachFileWatcher() {
+        fileSource?.cancel()
+        fileSource = nil
+        let fd = Darwin.open(filePath, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename, .delete, .attrib, .revoke],
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
+            let flags = source.data
+            if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
+                self.attachFileWatcher()
+            }
+            self.scheduleReload()
+        }
+        source.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
+        fileSource = source
+        source.resume()
+    }
+
+    private func scheduleReload() {
+        pendingReload?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.onChange()
+            }
+        }
+        pendingReload = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(20), execute: work)
+    }
+}
+
+/// Returns true when macOS launched this process as an `SMAppService` login item (`keyAELaunchedAsLogInItem`).
+func isLaunchedAsLoginItem() -> Bool {
+    guard let event = NSAppleEventManager.shared().currentAppleEvent,
+          event.eventID == AEEventID(kAEOpenApplication),
+          let prop = event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData)) else {
+        return false
+    }
+    return prop.enumCodeValue == DescType(keyAELaunchedAsLogInItem)
+}
+
+/// Strictly headless application delegate: zero windows, zero status items; first interactive run opens
+/// `owo ui macros/setup --detach`, login-item autostart stays silent, and relaunch opens `owo ui macros --detach`.
 final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
+    private let isFirstRun: Bool
+
+    init(isFirstRun: Bool) {
+        self.isFirstRun = isFirstRun
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let surface = decideLaunchSurface(
+            isFirstRun: isFirstRun,
+            isLoginItemLaunch: isLaunchedAsLoginItem(),
+            isRelaunch: false
+        )
+        if surface != .none {
+            openMacrosConfigUI(surface: surface)
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openMacrosConfigUI()
+        openMacrosConfigUI(surface: decideLaunchSurface(isFirstRun: false, isLoginItemLaunch: false, isRelaunch: true))
         return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        configWatcher?.stop()
         controlSocketServer?.stop()
     }
 }
 
 private var controlSocketServer: ControlSocketServer?
+private var configWatcher: ConfigWatcher?
 
 // Register Carbon global hotkeys (zero Accessibility required for detection).
 var pressedSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -1062,10 +1243,11 @@ if let warning = initialConfig.warning {
 }
 registerHotkeys(using: initialConfig.config)
 
-// Clean up control.sock on SIGINT / SIGTERM before exiting.
+// Clean up config watcher and control.sock on SIGINT / SIGTERM before exiting.
 _ = signal(SIGINT, SIG_IGN)
 let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 sigintSource.setEventHandler {
+    configWatcher?.stop()
     controlSocketServer?.stop()
     exit(0)
 }
@@ -1074,10 +1256,17 @@ sigintSource.resume()
 _ = signal(SIGTERM, SIG_IGN)
 let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 sigtermSource.setEventHandler {
+    configWatcher?.stop()
     controlSocketServer?.stop()
     exit(0)
 }
 sigtermSource.resume()
+
+let watcher = ConfigWatcher(directoryPath: owoFolder, filePath: macrosFile) {
+    reloadConfigIfChanged()
+}
+watcher.start()
+configWatcher = watcher
 
 let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
 let rpcServer = ControlSocketServer(version: appVersion)
@@ -1091,6 +1280,6 @@ if !AXIsProcessTrusted() {
     log("no Accessibility permission yet; enable OwO Macros in System Settings so Macro keys can type")
 }
 log("up and listening (headless)")
-let delegate = HeadlessAppDelegate()
+let delegate = HeadlessAppDelegate(isFirstRun: didSeedDefaultConfig)
 NSApplication.shared.delegate = delegate
 NSApplication.shared.run()

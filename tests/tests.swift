@@ -1203,5 +1203,25 @@ enum Tests {
                                        snapshot: baseSnapshot, nextApprovalId: fixedId)
         expect("unknown tool returns -32602",
                ((decodeRpcJSON(badTool.responseData)?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, -32602)
+
+        // 11. Headless daemon lifecycle launch-surface decisions & missing-owo notification text
+        expect("interactive first run opens macros/setup",
+               decideLaunchSurface(isFirstRun: true, isLoginItemLaunch: false, isRelaunch: false), .macrosSetup)
+        expect("login-item first run stays silent",
+               decideLaunchSurface(isFirstRun: true, isLoginItemLaunch: true, isRelaunch: false), .none)
+        expect("login-item subsequent launch stays silent",
+               decideLaunchSurface(isFirstRun: false, isLoginItemLaunch: true, isRelaunch: false), .none)
+        expect("interactive subsequent launch stays silent",
+               decideLaunchSurface(isFirstRun: false, isLoginItemLaunch: false, isRelaunch: false), .none)
+        expect("relaunch opens macros",
+               decideLaunchSurface(isFirstRun: false, isLoginItemLaunch: false, isRelaunch: true), .macros)
+        expect("relaunch overrides login-item flag",
+               decideLaunchSurface(isFirstRun: true, isLoginItemLaunch: true, isRelaunch: true), .macros)
+
+        expect("owo ui args for .none is nil", owoUILaunchArguments(for: .none), nil)
+        expect("owo ui args for .macros", owoUILaunchArguments(for: .macros), ["ui", "macros", "--detach"])
+        expect("owo ui args for .macrosSetup", owoUILaunchArguments(for: .macrosSetup), ["ui", "macros/setup", "--detach"])
+        expect("missing owo notification contains brew install command",
+               missingOwoNotificationBody.contains("brew install OwO-Workshop/tap/owo"), true)
     }
 }
