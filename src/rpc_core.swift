@@ -101,32 +101,96 @@ private func parsePolicyTomlString(_ raw: String) -> String? {
     return nil
 }
 
+/// Returns whether a TOML table header belongs to the `mcp-policy.schema.json` root surface.
+private func isAllowedPolicySection(_ section: String) -> Bool {
+    if section == "services" || section == "profiles" || section == "audit" { return true }
+    if section.hasPrefix("services.") {
+        let name = String(section.dropFirst("services.".count))
+        return ["control", "mux", "speak", "hardware", "macros", "print", "maker", "config", "harness"].contains(name)
+    }
+    if section.hasPrefix("profiles.") {
+        let rest = String(section.dropFirst("profiles.".count))
+        let parts = rest.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.count <= 2 else { return false }
+        let profile = String(parts[0])
+        guard !profile.isEmpty, profile.count <= 32,
+              profile.unicodeScalars.allSatisfy({
+                  ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_"
+              }) else {
+            return false
+        }
+        return parts.count == 1 || parts[1] == "services"
+    }
+    return false
+}
+
+/// Counts net unquoted `[` / `]` bracket balance on one TOML line (for multi-line arrays in non-macros sections).
+private func policyLineBracketDelta(_ line: String) -> Int {
+    var delta = 0
+    var inDouble = false
+    var inSingle = false
+    var escaped = false
+    for ch in line {
+        if inDouble {
+            if escaped { escaped = false }
+            else if ch == "\\" { escaped = true }
+            else if ch == "\"" { inDouble = false }
+            continue
+        }
+        if inSingle {
+            if ch == "'" { inSingle = false }
+            continue
+        }
+        if ch == "\"" { inDouble = true }
+        else if ch == "'" { inSingle = true }
+        else if ch == "[" { delta += 1 }
+        else if ch == "]" { delta -= 1 }
+    }
+    return delta
+}
+
 /// Evaluates `~/.config/owo/mcp-policy.toml` for `services.macros` (fail-closed to `.off` on any error or violated const).
 func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
     switch source {
     case .missing:
-        // Standalone default per products/owo-macros.md §3; mutating/exec tools still always require prompt-user.
+        // Standalone default per products/owo-macros.md §3; read-only queries run directly, mutations/exec denied until opted in.
         return MacrosMcpPolicy(tier: .readOnly, reason: nil)
     case .unusable(let why):
         return MacrosMcpPolicy(tier: .off, reason: why)
     case .loaded(let text):
         var section = ""
+        var seenSections: Set<String> = []
+        var seenRootKeys: Set<String> = []
+        var seenMacrosKeys: Set<String> = []
         var schemaVersion: Int?
         var defaultAction: McpPolicyTier?
         var sawMacrosSection = false
         var macrosMode: McpPolicyTier?
+        var arrayDepth = 0
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }) {
             let line = stripPolicyTomlComment(String(rawLine))
             if line.isEmpty { continue }
+
+            // Continue skipping multi-line array elements in other valid sections (e.g. [profiles.dev].tool_allowlist).
+            if arrayDepth > 0 {
+                arrayDepth += policyLineBracketDelta(line)
+                if arrayDepth < 0 {
+                    return MacrosMcpPolicy(tier: .off, reason: "unbalanced array brackets in \(mcpPolicyDisplayPath)")
+                }
+                continue
+            }
 
             if line.hasPrefix("[") {
                 guard line.hasSuffix("]"), !line.hasPrefix("[[") else {
                     return MacrosMcpPolicy(tier: .off, reason: "invalid TOML table header in \(mcpPolicyDisplayPath)")
                 }
                 let header = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !header.isEmpty, !header.contains("[") else {
-                    return MacrosMcpPolicy(tier: .off, reason: "malformed TOML section header in \(mcpPolicyDisplayPath)")
+                guard !header.isEmpty, !header.contains("["), isAllowedPolicySection(header) else {
+                    return MacrosMcpPolicy(tier: .off, reason: "unknown or malformed TOML section '[\(header)]' in \(mcpPolicyDisplayPath)")
+                }
+                guard seenSections.insert(header).inserted else {
+                    return MacrosMcpPolicy(tier: .off, reason: "duplicate TOML section '[\(header)]' in \(mcpPolicyDisplayPath)")
                 }
                 section = header
                 if section == "services.macros" { sawMacrosSection = true }
@@ -143,6 +207,9 @@ func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
             }
 
             if section.isEmpty {
+                guard seenRootKeys.insert(key).inserted else {
+                    return MacrosMcpPolicy(tier: .off, reason: "duplicate top-level key '\(key)' in \(mcpPolicyDisplayPath)")
+                }
                 switch key {
                 case "schema_version":
                     guard let v = Int(val), v == 1 else {
@@ -166,6 +233,9 @@ func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
                     return MacrosMcpPolicy(tier: .off, reason: "unknown top-level key '\(key)' in \(mcpPolicyDisplayPath)")
                 }
             } else if section == "services.macros" {
+                guard seenMacrosKeys.insert(key).inserted else {
+                    return MacrosMcpPolicy(tier: .off, reason: "duplicate services.macros key '\(key)'")
+                }
                 switch key {
                 case "mode":
                     guard let s = parsePolicyTomlString(val), let tier = McpPolicyTier(rawValue: s) else {
@@ -183,9 +253,18 @@ func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
                 default:
                     return MacrosMcpPolicy(tier: .off, reason: "unknown services.macros key '\(key)'")
                 }
+            } else {
+                let delta = policyLineBracketDelta(val)
+                if delta < 0 {
+                    return MacrosMcpPolicy(tier: .off, reason: "unbalanced array brackets in \(mcpPolicyDisplayPath)")
+                }
+                arrayDepth = delta
             }
         }
 
+        guard arrayDepth == 0 else {
+            return MacrosMcpPolicy(tier: .off, reason: "unterminated array in \(mcpPolicyDisplayPath)")
+        }
         guard schemaVersion == 1, let fallbackTier = defaultAction else {
             return MacrosMcpPolicy(tier: .off, reason: "missing required schema_version or default_action in \(mcpPolicyDisplayPath)")
         }
@@ -307,7 +386,12 @@ func parseRpcRequestFrame(_ data: Data) -> Result<RpcRequest, RpcFrameError> {
     } else if let str = rawId as? String {
         id = .string(str)
     } else if let num = rawId as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
-        id = .int(num.int64Value)
+        let dbl = num.doubleValue
+        let i64 = num.int64Value
+        guard dbl.isFinite, Double(i64) == dbl else {
+            return .failure(.invalidRequest("invalid request: id must be an integer, string, or null"))
+        }
+        id = .int(i64)
     } else {
         return .failure(.invalidRequest("invalid request: id must be string, number, or null"))
     }
@@ -779,27 +863,40 @@ func dispatchRpcFrame(
     }
 }
 
+/// Returns an error message if `args` contains any key outside `allowed` (`additionalProperties: false`).
+private func rejectUnknownArgs(_ args: [String: Any], allowed: Set<String>, tool: MacrosTool) -> String? {
+    for key in args.keys.sorted() where !allowed.contains(key) {
+        return "unknown argument '\(key)' for \(tool.rawValue)"
+    }
+    return nil
+}
+
+/// Computes saturating `now + approvalCardTtlSecs` so extreme timestamps never trap.
+private func approvalExpiryEpochSecs(now: UInt64) -> UInt64 {
+    let (sum, overflow) = now.addingReportingOverflow(approvalCardTtlSecs)
+    return overflow ? UInt64.max : sum
+}
+
 /// Dispatches `tools/call` for the 11 `owo_macros_*` tools under fail-closed `mcp-policy.toml` gating.
 private func dispatchToolCall(
     request: RpcRequest,
     snapshot: RpcRuntimeSnapshot,
     nextApprovalId: () -> String
 ) -> RpcDispatchOutcome {
+    func rpcErr(_ code: Int, _ message: String) -> RpcDispatchOutcome {
+        RpcDispatchOutcome(id: request.id, responseData: encodeRpcError(id: request.id, code: code, message: message), sideEffect: .none)
+    }
+    func rpcOk(_ payload: [String: Any], sideEffect: RpcSideEffect = .none) -> RpcDispatchOutcome {
+        RpcDispatchOutcome(id: request.id, responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)), sideEffect: sideEffect)
+    }
+
     guard let rawToolName = request.params["name"] as? String, !rawToolName.isEmpty else {
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcError(id: request.id, code: -32602, message: "tools/call requires string 'name'"),
-            sideEffect: .none
-        )
+        return rpcErr(-32602, "tools/call requires string 'name'")
     }
     let arguments: [String: Any]
     if let rawArgs = request.params["arguments"], !(rawArgs is NSNull) {
         guard let dict = rawArgs as? [String: Any] else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "tools/call 'arguments' must be a JSON object"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "tools/call 'arguments' must be a JSON object")
         }
         arguments = dict
     } else {
@@ -808,23 +905,23 @@ private func dispatchToolCall(
 
     guard snapshot.policy.tier.isEnabled else {
         let why = snapshot.policy.reason ?? "services.macros is disabled in \(mcpPolicyDisplayPath)"
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcError(id: request.id, code: -32003, message: "tool '\(rawToolName)' denied by mcp-policy: \(why)"),
-            sideEffect: .none
-        )
+        return rpcErr(-32003, "tool '\(rawToolName)' denied by mcp-policy: \(why)")
     }
 
     guard let tool = MacrosTool.resolve(rawToolName) else {
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcError(id: request.id, code: -32602, message: "unknown tool: \(rawToolName)"),
-            sideEffect: .none
-        )
+        return rpcErr(-32602, "unknown tool: \(rawToolName)")
     }
+
+    // Fail-closed read-only enforcement: non-read-only tools require `prompt-user` or `allow` in mcp-policy.toml.
+    if snapshot.policy.tier == .readOnly && !tool.isReadOnly {
+        return rpcErr(-32003, "tool '\(tool.rawValue)' denied by mcp-policy: services.macros is read-only")
+    }
+
+    let expiresAt = approvalExpiryEpochSecs(now: snapshot.nowEpochSecs)
 
     switch tool {
     case .getStatus:
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
         var payload: [String: Any] = [
             "service": macrosServiceName,
             "bundle_id": macrosBundleIdentifier,
@@ -846,116 +943,83 @@ private func dispatchToolCall(
         if let warning = snapshot.configWarning {
             payload["config_warning"] = warning
         }
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-            sideEffect: .none
-        )
+        return rpcOk(payload)
 
     case .listActions:
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
         var actionsMap: [String: Any] = [:]
         for slot in MacroSlot.allCases {
             if let action = snapshot.config.actions[slot] {
                 actionsMap[slot.rawValue] = serializeMacroActionJSON(action)
             }
         }
-        let payload: [String: Any] = [
+        return rpcOk([
             "keypad_profile": snapshot.config.keypadProfile.rawValue,
             "actions": actionsMap,
-        ]
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-            sideEffect: .none
-        )
+        ])
 
     case .getProfile:
-        let payload: [String: Any] = [
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
+        return rpcOk([
             "keypad_profile": snapshot.config.keypadProfile.rawValue,
             "default_slots": snapshot.config.keypadProfile.defaultSlots.map(\.rawValue),
             "hop_hotkey": snapshot.config.hopHotkey,
             "enabled": snapshot.config.enabled,
             "mux_probe_timeout_ms": snapshot.config.muxProbeTimeoutMs,
             "fallback_terminals": snapshot.config.fallbackTerminals.map(\.rawValue),
-        ]
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-            sideEffect: .none
-        )
+        ])
 
     case .permissionStatus:
-        let payload: [String: Any] = [
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
+        return rpcOk([
             "bundle_id": macrosBundleIdentifier,
             "accessibility": snapshot.accessibilityGranted ? "granted" : "not_granted",
             "automation": snapshot.automationPermissions,
-        ]
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-            sideEffect: .none
-        )
+        ])
 
     case .requestPermission:
+        if let err = rejectUnknownArgs(arguments, allowed: ["permission", "target_bundle_id"], tool: tool) {
+            return rpcErr(-32602, err)
+        }
         guard let perm = arguments["permission"] as? String else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "permission must be 'accessibility' or 'automation'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "permission must be 'accessibility' or 'automation'")
         }
         switch perm {
         case "accessibility":
-            let payload: [String: Any] = [
+            if arguments["target_bundle_id"] != nil {
+                return rpcErr(-32602, "target_bundle_id is only valid when permission is 'automation'")
+            }
+            return rpcOk([
                 "permission": "accessibility",
                 "prompted": true,
                 "status": snapshot.accessibilityGranted ? "granted" : "prompted",
-            ]
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-                sideEffect: .requestAccessibilityPermission
-            )
+            ], sideEffect: .requestAccessibilityPermission)
         case "automation":
             let targetBundle: String
-            if let explicit = arguments["target_bundle_id"] as? String {
-                guard allFallbackTerminalBundleIDs.contains(explicit) else {
-                    return RpcDispatchOutcome(
-                        id: request.id,
-                        responseData: encodeRpcError(id: request.id, code: -32602, message: "target_bundle_id is not in allowed fallback terminals"),
-                        sideEffect: .none
-                    )
+            if let rawTarget = arguments["target_bundle_id"] {
+                guard let explicit = rawTarget as? String, allFallbackTerminalBundleIDs.contains(explicit) else {
+                    return rpcErr(-32602, "target_bundle_id must be a string in allowed fallback terminals")
                 }
                 targetBundle = explicit
             } else {
                 targetBundle = snapshot.config.fallbackTerminals.first?.bundleID ?? FallbackTerminal.ghostty.bundleID
             }
-            let payload: [String: Any] = [
+            return rpcOk([
                 "permission": "automation",
                 "target_bundle_id": targetBundle,
                 "prompted": true,
                 "status": snapshot.automationPermissions[targetBundle] ?? "not_determined",
-            ]
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-                sideEffect: .requestAutomationPermission(bundleID: targetBundle)
-            )
+            ], sideEffect: .requestAutomationPermission(bundleID: targetBundle))
         default:
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "permission must be 'accessibility' or 'automation'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "permission must be 'accessibility' or 'automation'")
         }
 
     case .openPermissionSettings:
+        if let err = rejectUnknownArgs(arguments, allowed: ["permission"], tool: tool) {
+            return rpcErr(-32602, err)
+        }
         guard let perm = arguments["permission"] as? String else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "permission must be 'accessibility' or 'automation'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "permission must be 'accessibility' or 'automation'")
         }
         let settingsURL: String
         switch perm {
@@ -964,44 +1028,29 @@ private func dispatchToolCall(
         case "automation":
             settingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         default:
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "permission must be 'accessibility' or 'automation'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "permission must be 'accessibility' or 'automation'")
         }
-        let payload: [String: Any] = [
+        return rpcOk([
             "permission": perm,
             "opened": true,
             "url": settingsURL,
-        ]
-        return RpcDispatchOutcome(
-            id: request.id,
-            responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)),
-            sideEffect: .openSystemSettings(url: settingsURL)
-        )
+        ], sideEffect: .openSystemSettings(url: settingsURL))
 
     case .setAction:
+        if let warning = snapshot.configWarning {
+            return rpcErr(-32000, "refusing to stage config mutation while \(macrosDisplayPath) has a load error: \(warning)")
+        }
         let parsed: (MacroSlot, MacroAction)
         switch parseSetActionArgs(arguments) {
         case .success(let pair): parsed = pair
-        case .failure(let err):
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: err.message),
-                sideEffect: .none
-            )
+        case .failure(let err): return rpcErr(-32602, err.message)
         }
         var candidate = snapshot.config
         let previous = candidate.actions[parsed.0]
         candidate.actions[parsed.0] = parsed.1
         switch validateMacrosConfig(candidate) {
         case .failure(let err):
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: err.description),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, err.description)
         case .success(let valid):
             var diff: [String] = []
             if let previous {
@@ -1018,7 +1067,7 @@ private func dispatchToolCall(
                 diffLines: diff,
                 danger: false,
                 createdAtSecs: snapshot.nowEpochSecs,
-                expiresAtSecs: snapshot.nowEpochSecs + approvalCardTtlSecs,
+                expiresAtSecs: expiresAt,
                 proposedToml: formatMacrosToml(valid),
                 slot: parsed.0.rawValue
             )
@@ -1026,19 +1075,15 @@ private func dispatchToolCall(
         }
 
     case .removeAction:
+        if let err = rejectUnknownArgs(arguments, allowed: ["slot"], tool: tool) { return rpcErr(-32602, err) }
+        if let warning = snapshot.configWarning {
+            return rpcErr(-32000, "refusing to stage config mutation while \(macrosDisplayPath) has a load error: \(warning)")
+        }
         guard let slotName = arguments["slot"] as? String, let slot = MacroSlot(rawValue: slotName) else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "slot must be one of f16..f18 or macro_1..macro_8"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "slot must be one of f16..f18 or macro_1..macro_8")
         }
         guard let existing = snapshot.config.actions[slot] else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "no action configured for slot '\(slot.rawValue)'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "no action configured for slot '\(slot.rawValue)'")
         }
         var candidate = snapshot.config
         candidate.actions.removeValue(forKey: slot)
@@ -1052,30 +1097,26 @@ private func dispatchToolCall(
             diffLines: ["- [macros.actions.\(slot.rawValue)] \(describeActionForDiff(existing))"],
             danger: false,
             createdAtSecs: snapshot.nowEpochSecs,
-            expiresAtSecs: snapshot.nowEpochSecs + approvalCardTtlSecs,
+            expiresAtSecs: expiresAt,
             proposedToml: formatMacrosToml(candidate),
             slot: slot.rawValue
         )
         return buildApprovalRequiredOutcome(id: request.id, card: card)
 
     case .setProfile:
+        if let err = rejectUnknownArgs(arguments, allowed: ["keypad_profile"], tool: tool) { return rpcErr(-32602, err) }
+        if let warning = snapshot.configWarning {
+            return rpcErr(-32000, "refusing to stage config mutation while \(macrosDisplayPath) has a load error: \(warning)")
+        }
         guard let rawProfile = arguments["keypad_profile"] as? String,
               let profile = KeypadProfile(rawValue: rawProfile) else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "keypad_profile must be 'owo-pad', 'wooting-uwu', or 'custom'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "keypad_profile must be 'owo-pad', 'wooting-uwu', or 'custom'")
         }
         var candidate = snapshot.config
         candidate.keypadProfile = profile
         switch validateMacrosConfig(candidate) {
         case .failure(let err):
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: err.description),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, err.description)
         case .success(let valid):
             let card = StagedApprovalCard(
                 id: nextApprovalId(),
@@ -1090,7 +1131,7 @@ private func dispatchToolCall(
                 ],
                 danger: false,
                 createdAtSecs: snapshot.nowEpochSecs,
-                expiresAtSecs: snapshot.nowEpochSecs + approvalCardTtlSecs,
+                expiresAtSecs: expiresAt,
                 proposedToml: formatMacrosToml(valid),
                 slot: nil
             )
@@ -1098,22 +1139,18 @@ private func dispatchToolCall(
         }
 
     case .setHopHotkey:
+        if let err = rejectUnknownArgs(arguments, allowed: ["hop_hotkey"], tool: tool) { return rpcErr(-32602, err) }
+        if let warning = snapshot.configWarning {
+            return rpcErr(-32000, "refusing to stage config mutation while \(macrosDisplayPath) has a load error: \(warning)")
+        }
         guard let rawKey = arguments["hop_hotkey"] as? String else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "hop_hotkey must be a string (F1-F20)"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "hop_hotkey must be a string (F1-F20)")
         }
         var candidate = snapshot.config
         candidate.hopHotkey = rawKey
         switch validateMacrosConfig(candidate) {
         case .failure(let err):
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: err.description),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, err.description)
         case .success(let valid):
             let card = StagedApprovalCard(
                 id: nextApprovalId(),
@@ -1128,7 +1165,7 @@ private func dispatchToolCall(
                 ],
                 danger: false,
                 createdAtSecs: snapshot.nowEpochSecs,
-                expiresAtSecs: snapshot.nowEpochSecs + approvalCardTtlSecs,
+                expiresAtSecs: expiresAt,
                 proposedToml: formatMacrosToml(valid),
                 slot: nil
             )
@@ -1136,19 +1173,12 @@ private func dispatchToolCall(
         }
 
     case .runAction:
+        if let err = rejectUnknownArgs(arguments, allowed: ["slot"], tool: tool) { return rpcErr(-32602, err) }
         guard let slotName = arguments["slot"] as? String, let slot = MacroSlot(rawValue: slotName) else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "slot must be one of f16..f18 or macro_1..macro_8"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "slot must be one of f16..f18 or macro_1..macro_8")
         }
         guard let action = snapshot.config.actions[slot] else {
-            return RpcDispatchOutcome(
-                id: request.id,
-                responseData: encodeRpcError(id: request.id, code: -32602, message: "no action configured for slot '\(slot.rawValue)'"),
-                sideEffect: .none
-            )
+            return rpcErr(-32602, "no action configured for slot '\(slot.rawValue)'")
         }
         let card = StagedApprovalCard(
             id: nextApprovalId(),
@@ -1160,7 +1190,7 @@ private func dispatchToolCall(
             diffLines: ["! execute \(slot.rawValue): \(describeActionForDiff(action))"],
             danger: true,
             createdAtSecs: snapshot.nowEpochSecs,
-            expiresAtSecs: snapshot.nowEpochSecs + approvalCardTtlSecs,
+            expiresAtSecs: expiresAt,
             proposedToml: nil,
             slot: slot.rawValue
         )

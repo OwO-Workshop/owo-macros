@@ -20,13 +20,14 @@ let mcpPolicyFile = owoFolder + "/mcp-policy.toml"
 
 /// Verified peer credentials from a connected macOS `AF_UNIX` stream socket.
 private struct VerifiedRpcPeer {
-    let uid: uid_t
-    let gid: gid_t
     let pid: pid_t?
 }
 
 /// Process-wide lock guarding `umask(0o077)` around `bind()`.
 private let umaskBindLock = NSLock()
+
+/// Process-wide lock serializing Micro-Approval Card pruning, cap checks, and writes.
+private let approvalsLock = NSLock()
 
 /// Generates a CSPRNG Concept C approval card identifier (`apr_<32 hex>`).
 private func generateApprovalCardId() -> String {
@@ -180,14 +181,16 @@ private func verifyAcceptedPeer(_ fd: Int32) -> VerifiedRpcPeer? {
         getsockopt(fd, SOL_LOCAL, localPeerPidOption, ptr, &pidLen)
     }
     let verifiedPid: pid_t? = (pidRc == 0 && Int(pidLen) == MemoryLayout<pid_t>.size && peerPid > 0) ? peerPid : nil
-    return VerifiedRpcPeer(uid: peerUid, gid: peerGid, pid: verifiedPid)
+    return VerifiedRpcPeer(pid: verifiedPid)
 }
 
-/// Checks if an existing socket path is actively listened on (so we only unlink genuinely stale sockets).
+/// Checks if an existing socket path is actively listened on (non-blocking so a wedged listener never stalls startup).
 private func isSocketActivelyListening(_ path: String) -> Bool {
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return false }
     defer { _ = Darwin.close(fd) }
+    let flags = fcntl(fd, F_GETFL, 0)
+    if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
@@ -202,7 +205,7 @@ private func isSocketActivelyListening(_ path: String) -> Bool {
             Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
         }
     }
-    return rc == 0
+    return rc == 0 || errno == EINPROGRESS
 }
 
 /// Writes all bytes of `data` to `fd`, retrying on `EINTR`.
@@ -224,17 +227,45 @@ private func writeAllBytes(fd: Int32, data: Data) -> Bool {
     return true
 }
 
+/// Returns whether a regular non-symlink staged approval card file has expired (`expires_at_secs <= nowEpochSecs`).
+private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_size >= 0,
+          st.st_size <= maxPolicyFileBytes else {
+        return false
+    }
+    guard let data = FileManager.default.contents(atPath: path),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let expNum = obj["expires_at_secs"] as? NSNumber else {
+        return false
+    }
+    return expNum.uint64Value <= nowEpochSecs
+}
+
 /// Persists a staged Concept C Micro-Approval Card at mode `0600` inside `0700` `macrosApprovalsFolder`.
-private func persistStagedApprovalCard(_ card: StagedApprovalCard) throws {
+private func persistStagedApprovalCard(_ card: StagedApprovalCard, nowEpochSecs: UInt64) throws {
+    approvalsLock.lock()
+    defer { approvalsLock.unlock() }
+
     try ensureMacrosRuntimeDirectory()
     try ensurePrivateDirectory(macrosApprovalsFolder)
     guard verifyPrivateDirectory(macrosApprovalsFolder) else {
         throw LocalFileError.permissionFailed(macrosApprovalsFolder)
     }
 
-    let existingFiles = (try? FileManager.default.contentsOfDirectory(atPath: macrosApprovalsFolder)) ?? []
-    let pendingCount = existingFiles.filter { $0.hasPrefix("apr_") && $0.hasSuffix(".json") }.count
-    if pendingCount >= maxPendingApprovalCards {
+    let existingFiles = try FileManager.default.contentsOfDirectory(atPath: macrosApprovalsFolder)
+    var activeCount = 0
+    for name in existingFiles where name.hasPrefix("apr_") && name.hasSuffix(".json") {
+        let fullPath = macrosApprovalsFolder + "/" + name
+        if isApprovalCardExpired(at: fullPath, nowEpochSecs: nowEpochSecs) {
+            _ = unlink(fullPath)
+        } else {
+            activeCount += 1
+        }
+    }
+    if activeCount >= maxPendingApprovalCards {
         throw LocalFileError.writeFailed("approval queue full (max \(maxPendingApprovalCards) pending cards)")
     }
 
@@ -379,11 +410,10 @@ final class ControlSocketServer {
         if fd >= 0 {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             _ = Darwin.close(fd)
-        }
-
-        var st = stat()
-        if lstat(socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
-            _ = unlink(socketPath)
+            var st = stat()
+            if lstat(socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                _ = unlink(socketPath)
+            }
         }
     }
 
@@ -470,26 +500,31 @@ final class ControlSocketServer {
         }
     }
 
-    private func captureSnapshot() -> RpcRuntimeSnapshot {
+    private func captureSnapshot(includeConfig: Bool, includeAutomation: Bool) -> RpcRuntimeSnapshot {
         let nowUptime = DispatchTime.now().uptimeNanoseconds
         let uptimeSecs = nowUptime >= startTimeUptimeNs ? (nowUptime - startTimeUptimeNs) / 1_000_000_000 : 0
         let nowEpochSecs = UInt64(max(0, Int64(Date().timeIntervalSince1970)))
-        let policy = evaluateMacrosMcpPolicy(readStrictMcpPolicySource())
 
         var config = MacrosConfig.default
         var configWarning: String? = nil
         var hotkeyCount = 0
-        DispatchQueue.main.sync {
+        var policy = MacrosMcpPolicy(tier: .readOnly, reason: nil)
+        if includeConfig {
+            policy = evaluateMacrosMcpPolicy(readStrictMcpPolicySource())
             let loaded = loadConfigFromDisk()
             config = loaded.config
             configWarning = loaded.warning
-            hotkeyCount = registeredKeys.count
+            DispatchQueue.main.sync {
+                hotkeyCount = registeredKeys.count
+            }
         }
 
-        let axGranted = AXIsProcessTrusted()
+        let axGranted = includeConfig ? AXIsProcessTrusted() : false
         var automation: [String: String] = [:]
-        for bundleID in allFallbackTerminalBundleIDs {
-            automation[bundleID] = checkAutomationPermission(bundleID: bundleID, askUser: false)
+        if includeAutomation {
+            for bundleID in allFallbackTerminalBundleIDs {
+                automation[bundleID] = checkAutomationPermission(bundleID: bundleID, askUser: false)
+            }
         }
 
         return RpcRuntimeSnapshot(
@@ -507,7 +542,30 @@ final class ControlSocketServer {
     }
 
     private func processFrame(_ lineData: Data, fd: Int32, peer: VerifiedRpcPeer) -> Bool {
-        let snapshot = captureSnapshot()
+        let includeConfig: Bool
+        let includeAutomation: Bool
+        switch parseRpcRequestFrame(lineData) {
+        case .failure:
+            includeConfig = false
+            includeAutomation = false
+        case .success(let req):
+            switch req.method {
+            case "ping", "service/describe":
+                includeConfig = false
+                includeAutomation = false
+            case "tools/call":
+                includeConfig = true
+                if let name = req.params["name"] as? String, let tool = MacrosTool.resolve(name) {
+                    includeAutomation = (tool == .permissionStatus || tool == .requestPermission)
+                } else {
+                    includeAutomation = false
+                }
+            default:
+                includeConfig = true
+                includeAutomation = false
+            }
+        }
+        let snapshot = captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
         let outcome = dispatchRpcFrame(lineData, snapshot: snapshot, nextApprovalId: generateApprovalCardId)
 
         switch outcome.sideEffect {
@@ -537,7 +595,7 @@ final class ControlSocketServer {
 
         case .stageApproval(let card):
             do {
-                try persistStagedApprovalCard(card)
+                try persistStagedApprovalCard(card, nowEpochSecs: snapshot.nowEpochSecs)
                 log("control.sock staged prompt-user Micro-Approval Card \(card.id) for \(card.tool) (peer pid=\(peer.pid.map(String.init) ?? "unknown"))")
                 DispatchQueue.main.async {
                     openMacrosConfigUI()

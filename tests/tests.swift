@@ -900,6 +900,42 @@ enum Tests {
                """)).tier, .readOnly)
         expect("valid mcp-policy.toml without services.macros falls back to default_action off",
                evaluateMacrosMcpPolicy(.loaded("schema_version = 1\ndefault_action = \"off\"\n")).tier, .off)
+        expect("valid mcp-policy.toml with multiline array in [profiles.dev] succeeds",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "off"
+               [services.macros]
+               mode = "prompt-user"
+               [profiles.dev]
+               tool_allowlist = [
+                 "owo_macros_get_status",
+                 "owo_macros_list_actions",
+               ]
+               """)).tier, .promptUser)
+        expect("unknown top-level section in mcp-policy.toml fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [evil]
+               mode = "allow"
+               """)).tier, .off)
+        expect("duplicate section in mcp-policy.toml fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "off"
+               [services.macros]
+               mode = "read-only"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("duplicate key in services.macros fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "off"
+               [services.macros]
+               mode = "read-only"
+               mode = "allow"
+               """)).tier, .off)
 
         // 3. Framing & malformed payload handling
         func expectFrameErr(_ label: String, _ data: Data, _ want: RpcFrameError) {
@@ -1004,7 +1040,7 @@ enum Tests {
             expect("\(toolName) has no side effect", out.sideEffect, .none)
         }
 
-        // 6. Policy off denies tools/call fail-closed (-32003)
+        // 6. Policy off & read-only gating (-32003)
         var offSnap = baseSnapshot
         offSnap.policy = MacrosMcpPolicy(tier: .off, reason: "policy disabled")
         let offOut = dispatchRpcFrame(
@@ -1014,36 +1050,66 @@ enum Tests {
         let offErr = decodeRpcJSON(offOut.responseData)?["error"] as? [String: Any]
         expect("policy off rejects tools/call with -32003", (offErr?["code"] as? NSNumber)?.intValue, -32003)
 
-        // 7. In-process TCC permission tools
+        for deniedUnderReadOnly in [
+            #"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"accessibility"}}}"#,
+            #"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"owo_macros_open_permission_settings","arguments":{"permission":"accessibility"}}}"#,
+            #"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#,
+            #"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#,
+        ] {
+            let out = dispatchRpcFrame(Data(deniedUnderReadOnly.utf8), snapshot: baseSnapshot, nextApprovalId: fixedId)
+            let err = decodeRpcJSON(out.responseData)?["error"] as? [String: Any]
+            expect("read-only policy rejects non-read-only tool with -32003", (err?["code"] as? NSNumber)?.intValue, -32003)
+            expect("read-only policy emits no side effect", out.sideEffect, .none)
+        }
+
+        // 7. In-process TCC permission tools (requires prompt-user or allow)
+        var promptSnap = baseSnapshot
+        promptSnap.policy = MacrosMcpPolicy(tier: .promptUser, reason: nil)
+
         let reqAccOut = dispatchRpcFrame(
             Data(#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"accessibility"}}}"#.utf8),
-            snapshot: baseSnapshot, nextApprovalId: fixedId
+            snapshot: promptSnap, nextApprovalId: fixedId
         )
         expect("request_permission(accessibility) emits .requestAccessibilityPermission",
                reqAccOut.sideEffect, .requestAccessibilityPermission)
 
         let reqAutoOut = dispatchRpcFrame(
             Data(#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"automation","target_bundle_id":"com.mitchellh.ghostty"}}}"#.utf8),
-            snapshot: baseSnapshot, nextApprovalId: fixedId
+            snapshot: promptSnap, nextApprovalId: fixedId
         )
         expect("request_permission(automation, ghostty) emits .requestAutomationPermission",
                reqAutoOut.sideEffect, .requestAutomationPermission(bundleID: "com.mitchellh.ghostty"))
 
         let badAutoOut = dispatchRpcFrame(
             Data(#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"automation","target_bundle_id":"com.evil.app"}}}"#.utf8),
-            snapshot: baseSnapshot, nextApprovalId: fixedId
+            snapshot: promptSnap, nextApprovalId: fixedId
         )
         let badAutoErr = decodeRpcJSON(badAutoOut.responseData)?["error"] as? [String: Any]
         expect("request_permission rejects non-allowlisted bundle id with -32602",
                (badAutoErr?["code"] as? NSNumber)?.intValue, -32602)
 
+        let badAutoTypeOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":221,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"automation","target_bundle_id":123}}}"#.utf8),
+            snapshot: promptSnap, nextApprovalId: fixedId
+        )
+        expect("request_permission rejects non-string target_bundle_id with -32602",
+               ((decodeRpcJSON(badAutoTypeOut.responseData)?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, -32602)
+
         let openSetOut = dispatchRpcFrame(
             Data(#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"owo_macros_open_permission_settings","arguments":{"permission":"accessibility"}}}"#.utf8),
-            snapshot: baseSnapshot, nextApprovalId: fixedId
+            snapshot: promptSnap, nextApprovalId: fixedId
         )
         expect("open_permission_settings(accessibility) emits Privacy_Accessibility URL",
                openSetOut.sideEffect,
                .openSystemSettings(url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))
+
+        let openAutoSetOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"owo_macros_open_permission_settings","arguments":{"permission":"automation"}}}"#.utf8),
+            snapshot: promptSnap, nextApprovalId: fixedId
+        )
+        expect("open_permission_settings(automation) emits Privacy_Automation URL",
+               openAutoSetOut.sideEffect,
+               .openSystemSettings(url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"))
 
         // 8. Mutating/exec tools ALWAYS resolve to prompt-user Micro-Approval Card (even under policy tier = .allow)
         var allowSnap = baseSnapshot
@@ -1083,7 +1149,10 @@ enum Tests {
             ("set_action invalid slot", "owo_macros_set_action", #"{"slot":"f99","type":"hi"}"#),
             ("set_profile unknown", "owo_macros_set_profile", #"{"keypad_profile":"magic"}"#),
             ("set_hop_hotkey collision", "owo_macros_set_hop_hotkey", #"{"hop_hotkey":"F16"}"#),
+            ("remove_action unbound slot", "owo_macros_remove_action", #"{"slot":"macro_8"}"#),
             ("run_action unbound slot", "owo_macros_run_action", #"{"slot":"macro_8"}"#),
+            ("get_status extra arg", "owo_macros_get_status", #"{"extra":1}"#),
+            ("set_profile extra arg", "owo_macros_set_profile", #"{"keypad_profile":"wooting-uwu","extra":true}"#),
         ]
         for (label, tool, argsJson) in invalidMutatingCalls {
             let req = #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(argsJson)}}"#
@@ -1091,6 +1160,37 @@ enum Tests {
             let err = decodeRpcJSON(out.responseData)?["error"] as? [String: Any]
             expect("\(label) rejects with -32602", (err?["code"] as? NSNumber)?.intValue, -32602)
             expect("\(label) stages no approval card", out.sideEffect, .none)
+        }
+
+        // 9b. Config-mutating tools refuse to stage when macros.toml has a load error (prevents clobbering)
+        var brokenConfigSnap = allowSnap
+        brokenConfigSnap.configWarning = "syntax error on line 4"
+        let brokenMut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#.utf8),
+            snapshot: brokenConfigSnap, nextApprovalId: fixedId
+        )
+        expect("config mutation refused when configWarning is set (-32000)",
+               ((decodeRpcJSON(brokenMut.responseData)?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, -32000)
+        expect("config mutation stages no card when configWarning is set", brokenMut.sideEffect, .none)
+
+        // 9c. Non-integer float id rejected & saturating expiry timestamp
+        if case .failure(.invalidRequest) = parseRpcRequestFrame(Data(#"{"jsonrpc":"2.0","id":1.5,"method":"ping","params":{}}"#.utf8)) {
+            expect("float JSON-RPC id rejected", true, true)
+        } else {
+            failed += 1
+            print("FAIL  float JSON-RPC id should be rejected")
+        }
+        var maxTimeSnap = allowSnap
+        maxTimeSnap.nowEpochSecs = UInt64.max - 10
+        let satOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#.utf8),
+            snapshot: maxTimeSnap, nextApprovalId: fixedId
+        )
+        if case .stageApproval(let card) = satOut.sideEffect {
+            expect("saturating expiry caps at UInt64.max", card.expiresAtSecs, UInt64.max)
+        } else {
+            failed += 1
+            print("FAIL  saturating expiry should still stage approval card")
         }
 
         // 10. Unknown method & unknown tool
