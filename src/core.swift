@@ -2,13 +2,96 @@
 // Kept free of disk, socket, clock, and AppKit dependencies so tests.swift can exercise every branch directly.
 import Foundation
 
-/// Supported fallback terminal bundle identifiers in deterministic cycle order.
-let terminals = ["com.googlecode.iterm2", "com.mitchellh.ghostty"]
+/// Supported fallback terminal apps per `schemas/v1/macros.schema.json`.
+enum FallbackTerminal: String, CaseIterable, Equatable {
+    case ghostty = "ghostty"
+    case iterm2 = "iterm2"
+    case terminal = "terminal"
+
+    var bundleID: String {
+        switch self {
+        case .ghostty: return "com.mitchellh.ghostty"
+        case .iterm2: return "com.googlecode.iterm2"
+        case .terminal: return "com.apple.Terminal"
+        }
+    }
+
+    static let defaultOrder: [FallbackTerminal] = [.ghostty, .iterm2]
+}
+
+/// Supported fallback terminal bundle identifiers in default cycle order.
+let terminals = FallbackTerminal.defaultOrder.map(\.bundleID)
+let allFallbackTerminalBundleIDs = FallbackTerminal.allCases.map(\.bundleID)
 
 /// Canonical user-facing config paths used in error diagnostics.
 let macrosDisplayPath = "~/.config/owo/macros.toml"
+let legacyHardwareDisplayPath = "~/.config/owo/hardware.toml"
 let actionsDisplayPath = "~/.config/owo/actions.json"
 let hotkeysDisplayPath = "~/.config/owo/hotkeys.json"
+
+/// Supported keypad presets per `schemas/v1/macros.schema.json`.
+enum KeypadProfile: String, CaseIterable, Equatable {
+    case owoPad = "owo-pad"
+    case wootingUwu = "wooting-uwu"
+    case custom = "custom"
+
+    var defaultSlots: [MacroSlot] {
+        switch self {
+        case .owoPad: return [.f16, .f17, .f18]
+        case .wootingUwu: return [.macro_1, .macro_2, .macro_3, .macro_4, .macro_5, .macro_6]
+        case .custom: return [.f16, .f17, .f18]
+        }
+    }
+}
+
+/// Valid macro action slots matching `^(f1[6-8]|macro_[1-8])$` in `schemas/v1/macros.schema.json`.
+enum MacroSlot: String, CaseIterable, Equatable, Hashable {
+    case f16, f17, f18
+    case macro_1, macro_2, macro_3, macro_4, macro_5, macro_6, macro_7, macro_8
+
+    var defaultKeyName: String {
+        switch self {
+        case .f16: return "F16"
+        case .f17: return "F17"
+        case .f18: return "F18"
+        case .macro_1: return "F14"
+        case .macro_2: return "F15"
+        case .macro_3: return "F16"
+        case .macro_4: return "F17"
+        case .macro_5: return "F18"
+        case .macro_6: return "F19"
+        case .macro_7: return "F20"
+        case .macro_8: return "F12"
+        }
+    }
+
+    var legacyActionIndex: Int {
+        switch self {
+        case .f16, .macro_1: return 0
+        case .f17, .macro_2: return 1
+        case .f18, .macro_3: return 2
+        case .macro_4: return 3
+        case .macro_5: return 4
+        case .macro_6: return 5
+        case .macro_7: return 6
+        case .macro_8: return 7
+        }
+    }
+
+    static func fromLegacyZeroIndex(_ index: Int) -> MacroSlot? {
+        switch index {
+        case 0: return .f16
+        case 1: return .f17
+        case 2: return .f18
+        case 3: return .macro_4
+        case 4: return .macro_5
+        case 5: return .macro_6
+        case 6: return .macro_7
+        case 7: return .macro_8
+        default: return nil
+        }
+    }
+}
 
 /// macOS Carbon HIToolbox virtual keycodes (`kVK_F1`..`kVK_F20`) kept in Foundation-only core for unit testing.
 private let supportedVirtualKeyCodes: [String: UInt32] = [
@@ -25,7 +108,7 @@ func virtualKeyCode(for keyName: String) -> UInt32? {
     return supportedVirtualKeyCodes[normalized]
 }
 
-/// Configurable global hotkeys loaded from `~/.config/owo/macros.toml` (or legacy `hotkeys.json`).
+/// Legacy global hotkey config loaded from `~/.config/owo/hotkeys.json` during migration.
 struct HotkeyConfig: Equatable {
     var hop: String
     var macros: [String]
@@ -41,7 +124,7 @@ private func sanitizeDiagnosticToken(_ text: String, maxChars: Int = 24) -> Stri
     return String(cleaned.prefix(maxChars)) + "…"
 }
 
-/// Typed validation errors for hotkey configuration.
+/// Typed validation errors for legacy `hotkeys.json` configuration.
 enum HotkeyConfigError: Equatable, Error, CustomStringConvertible {
     case invalidJSON
     case missingOrInvalidHop
@@ -65,7 +148,7 @@ enum HotkeyConfigError: Equatable, Error, CustomStringConvertible {
     }
 }
 
-/// Validates and normalizes a `HotkeyConfig`, rejecting unknown keys and collisions across Hop and Macro 1-3.
+/// Validates and normalizes a legacy `HotkeyConfig`, rejecting unknown keys and collisions across Hop and Macro 1-3.
 func validateHotkeyConfig(_ config: HotkeyConfig) -> Result<HotkeyConfig, HotkeyConfigError> {
     let hop = config.hop.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     guard !hop.isEmpty else { return .failure(.missingOrInvalidHop) }
@@ -107,22 +190,13 @@ func parseHotkeyConfig(_ text: String?) -> Result<HotkeyConfig, HotkeyConfigErro
     return validateHotkeyConfig(HotkeyConfig(hop: hop, macros: macros))
 }
 
-/// Resolves a `HotkeyConfig` into ordered Carbon hotkey registrations; returns `nil` if invalid.
-func resolveCarbonHotkeys(_ config: HotkeyConfig) -> [(code: UInt32, name: String, key: Key)]? {
-    guard case .success(let valid) = validateHotkeyConfig(config),
-          let hopCode = virtualKeyCode(for: valid.hop) else {
-        return nil
-    }
-    var bindings: [(code: UInt32, name: String, key: Key)] = [(hopCode, valid.hop, .cycle)]
-    for (index, macroName) in valid.macros.enumerated() {
-        guard let macroCode = virtualKeyCode(for: macroName) else { return nil }
-        bindings.append((macroCode, macroName, .action(index + 1)))
-    }
-    return bindings
-}
-
 /// Maximum accepted size for a single JSON-RPC response payload from OwO Mux (1 MiB).
 let maxOwoMuxResponseBytes = 1_048_576
+
+/// Bounds for `mux_probe_timeout_ms` per `schemas/v1/macros.schema.json`.
+let minMuxProbeTimeoutMs = 50
+let maxMuxProbeTimeoutMs = 2000
+let defaultMuxProbeTimeoutMs = 500
 
 /// Unmodified legacy example script paths rewritten during ~/.config/uwu -> ~/.config/owo migration.
 private let legacyScriptMigrations: [String: String] = [
@@ -131,15 +205,15 @@ private let legacyScriptMigrations: [String: String] = [
     "examples/new-claude-session.applescript": "examples/new-agent-session.applescript", // legacy migrate
 ]
 
-/// Hotkeys handled by OwO Macros: `.cycle` is the Hop key (F13), `.action(1..3)` are the Macro keys (F16-F18).
+/// Hotkeys handled by OwO Macros: `.cycle` is the Hop key (default `F13`), `.slot` is one of `f16..f18` / `macro_1..macro_8`.
 enum Key: Equatable, CustomStringConvertible {
     case cycle
-    case action(Int)
+    case slot(MacroSlot)
 
     var description: String {
         switch self {
         case .cycle: return "Hop key"
-        case .action(let n): return "Macro key \(n)"
+        case .slot(let slot): return "Macro \(slot.rawValue)"
         }
     }
 }
@@ -153,6 +227,7 @@ struct World {
     var actions: String? = nil
     var owoMuxLive: Bool = false
     var owoMuxHasAttention: Bool = false
+    var fallbackTerminals: [FallbackTerminal] = FallbackTerminal.defaultOrder
     var listings: [String: String] = [:]
     var frontmost: String? = nil
     var lastTerminal: String? = nil
@@ -164,7 +239,7 @@ struct World {
 /// Single side effect returned by `decide(_:_:)` for the headless shell to execute.
 enum Effect: Equatable {
     case type(String)
-    case run(String)
+    case run([String])
     case script(runner: String?, path: String)
     case owoMuxNextAttention
     case owoMuxCycleNext
@@ -173,36 +248,52 @@ enum Effect: Equatable {
     case nothing(String)
 }
 
-/// Built-in zero-network OwO Macros actions selectable under `action = "<id>"`.
-enum BuiltInAction: String, CaseIterable, Equatable {
-    case focusNextAttention = "mux.focus_next_attention"
+/// Exactly one macro action variant per `schemas/v1/macros.schema.json` `$defs/macroAction`.
+enum MacroActionKind: Equatable {
+    case type(String)
+    case run([String])
+    case script(String)
 }
 
-/// Parsed macro entry from `macros.toml` or legacy `actions.json`.
-struct Entry: Equatable {
-    enum Kind: String { case type, run, script, action, odd }
-    var kind: Kind
-    var text: String
+/// Validated macro action table under `[macros.actions.<slot>]`.
+struct MacroAction: Equatable {
+    var label: String? = nil
+    var kind: MacroActionKind
 }
 
-/// Parsed `~/.config/owo/macros.toml` document.
+/// Parsed and validated `~/.config/owo/macros.toml` document matching `schemas/v1/macros.schema.json`.
 struct MacrosConfig: Equatable {
     var schemaVersion: Int = 1
-    var hotkeys: HotkeyConfig = .default
-    var macros: [Entry] = []
+    var enabled: Bool = true
+    var keypadProfile: KeypadProfile = .owoPad
+    var hopHotkey: String = "F13"
+    var muxProbeTimeoutMs: Int = defaultMuxProbeTimeoutMs
+    var fallbackTerminals: [FallbackTerminal] = FallbackTerminal.defaultOrder
+    var actions: [MacroSlot: MacroAction] = [:]
+
+    static let `default` = MacrosConfig()
 }
 
 /// Typed parse and validation errors for `~/.config/owo/macros.toml`.
 enum MacrosTomlError: Equatable, Error, CustomStringConvertible {
+    case missingSchemaVersion
     case unsupportedSchemaVersion(Int)
     case invalidLine(Int)
     case invalidString(Int)
     case invalidArray(Int)
-    case invalidHotkeys(HotkeyConfigError)
-    case invalidMacroEntry(Int, String)
+    case invalidBool(Int)
+    case invalidInteger(Int)
+    case duplicateKey(Int, String)
+    case duplicateSection(Int, String)
+    case invalidField(String)
+    case invalidSlot(Int, String)
+    case invalidAction(MacroSlot, String)
+    case duplicateBindings([String])
 
     var description: String {
         switch self {
+        case .missingSchemaVersion:
+            return "macros.toml is missing required schema_version = 1"
         case .unsupportedSchemaVersion(let v):
             return "macros.toml unsupported schema_version \(v) (expected 1)"
         case .invalidLine(let line):
@@ -211,12 +302,125 @@ enum MacrosTomlError: Equatable, Error, CustomStringConvertible {
             return "macros.toml invalid string literal on line \(line)"
         case .invalidArray(let line):
             return "macros.toml invalid string array on line \(line)"
-        case .invalidHotkeys(let err):
-            return "macros.toml [hotkeys] error: \(err.description)"
-        case .invalidMacroEntry(let index, let reason):
-            return "macros.toml [[macros]] entry \(index): \(reason)"
+        case .invalidBool(let line):
+            return "macros.toml invalid boolean on line \(line)"
+        case .invalidInteger(let line):
+            return "macros.toml invalid integer on line \(line)"
+        case .duplicateKey(let line, let key):
+            return "macros.toml duplicate key \"\(sanitizeDiagnosticToken(key))\" on line \(line)"
+        case .duplicateSection(let line, let section):
+            return "macros.toml duplicate section \(sanitizeDiagnosticToken(section)) on line \(line)"
+        case .invalidField(let reason):
+            return "macros.toml [macros] error: \(reason)"
+        case .invalidSlot(let line, let slot):
+            return "macros.toml invalid action slot \"\(sanitizeDiagnosticToken(slot))\" on line \(line) (expected f16-f18 or macro_1-macro_8)"
+        case .invalidAction(let slot, let reason):
+            return "macros.toml [macros.actions.\(slot.rawValue)]: \(reason)"
+        case .duplicateBindings(let keys):
+            return "macros.toml duplicate hotkey binding: \(keys.joined(separator: ", "))"
         }
     }
+}
+
+/// Computes the ordered active slots for `config` based on `keypadProfile` and configured `actions`.
+private func activeSlots(for config: MacrosConfig) -> [MacroSlot] {
+    var slots: [MacroSlot] = []
+    if config.keypadProfile == .custom && !config.actions.isEmpty {
+        for slot in MacroSlot.allCases where config.actions[slot] != nil {
+            slots.append(slot)
+        }
+        return slots
+    }
+    var usedKeys = Set<String>()
+    for slot in MacroSlot.allCases where config.actions[slot] != nil {
+        slots.append(slot)
+        usedKeys.insert(slot.defaultKeyName)
+    }
+    for slot in config.keypadProfile.defaultSlots where !slots.contains(slot) && !usedKeys.contains(slot.defaultKeyName) {
+        slots.append(slot)
+    }
+    return MacroSlot.allCases.filter { slots.contains($0) }
+}
+
+/// Validates a `MacrosConfig` against `schemas/v1/macros.schema.json` constraints and hotkey collisions.
+func validateMacrosConfig(_ config: MacrosConfig) -> Result<MacrosConfig, MacrosTomlError> {
+    guard config.schemaVersion == 1 else {
+        return .failure(.unsupportedSchemaVersion(config.schemaVersion))
+    }
+    let normalizedHop = config.hopHotkey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    guard !normalizedHop.isEmpty, normalizedHop.count <= 64 else {
+        return .failure(.invalidField("hop_hotkey must be 1..64 characters"))
+    }
+    guard virtualKeyCode(for: normalizedHop) != nil else {
+        return .failure(.invalidField("unsupported hop_hotkey \"\(sanitizeDiagnosticToken(normalizedHop))\" (use F1-F20)"))
+    }
+    guard config.muxProbeTimeoutMs >= minMuxProbeTimeoutMs && config.muxProbeTimeoutMs <= maxMuxProbeTimeoutMs else {
+        return .failure(.invalidField("mux_probe_timeout_ms must be between \(minMuxProbeTimeoutMs) and \(maxMuxProbeTimeoutMs)"))
+    }
+    guard config.fallbackTerminals.count <= 4 else {
+        return .failure(.invalidField("fallback_terminals may contain at most 4 items"))
+    }
+    var seenTerminals = Set<FallbackTerminal>()
+    for term in config.fallbackTerminals {
+        if !seenTerminals.insert(term).inserted {
+            return .failure(.invalidField("fallback_terminals must not contain duplicates"))
+        }
+    }
+
+    for slot in MacroSlot.allCases {
+        guard let action = config.actions[slot] else { continue }
+        if let label = action.label, label.isEmpty || label.count > 64 {
+            return .failure(.invalidAction(slot, "label must be 1..64 characters"))
+        }
+        switch action.kind {
+        case .type(let text):
+            guard !text.isEmpty && text.count <= 1024 else {
+                return .failure(.invalidAction(slot, "type must be 1..1024 characters"))
+            }
+        case .run(let argv):
+            guard !argv.isEmpty && argv.count <= 32,
+                  argv.allSatisfy({ !$0.isEmpty && $0.count <= 512 }) else {
+                return .failure(.invalidAction(slot, "run must contain 1..32 non-empty strings (max 512 chars each)"))
+            }
+        case .script(let path):
+            guard !path.isEmpty && path.count <= 512 else {
+                return .failure(.invalidAction(slot, "script must be 1..512 characters"))
+            }
+        }
+    }
+
+    var normalized = config
+    normalized.hopHotkey = normalizedHop
+
+    var seenKeys: Set<String> = [normalizedHop]
+    var duplicates: [String] = []
+    for slot in activeSlots(for: normalized) {
+        let keyName = slot.defaultKeyName
+        if !seenKeys.insert(keyName).inserted, !duplicates.contains(keyName) {
+            duplicates.append(keyName)
+        }
+    }
+    if !duplicates.isEmpty {
+        return .failure(.duplicateBindings(duplicates))
+    }
+
+    return .success(normalized)
+}
+
+/// Resolves a `MacrosConfig` into ordered Carbon hotkey registrations; returns `[]` when disabled, `nil` if invalid.
+func resolveCarbonHotkeys(_ config: MacrosConfig) -> [(code: UInt32, name: String, key: Key)]? {
+    guard case .success(let valid) = validateMacrosConfig(config) else {
+        return nil
+    }
+    if !valid.enabled { return [] }
+    guard let hopCode = virtualKeyCode(for: valid.hopHotkey) else { return nil }
+    var bindings: [(code: UInt32, name: String, key: Key)] = [(hopCode, valid.hopHotkey, .cycle)]
+    for slot in activeSlots(for: valid) {
+        let keyName = slot.defaultKeyName
+        guard let code = virtualKeyCode(for: keyName) else { return nil }
+        bindings.append((code, keyName, .slot(slot)))
+    }
+    return bindings
 }
 
 /// Strips a `# ...` comment outside single- or double-quoted TOML strings.
@@ -295,7 +499,7 @@ private func parseTomlString(_ raw: String) -> String? {
     return out
 }
 
-/// Parses a single-line TOML array of strings such as `["F16", "F17", "F18"]`.
+/// Parses a single-line TOML array of strings such as `["ghostty", "iterm2"]`.
 private func parseTomlStringArray(_ raw: String) -> [String]? {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard s.hasPrefix("[") && s.hasSuffix("]") else { return nil }
@@ -336,6 +540,15 @@ private func parseTomlStringArray(_ raw: String) -> [String]? {
     return items
 }
 
+/// Parses a TOML boolean literal (`true` or `false`).
+private func parseTomlBool(_ raw: String) -> Bool? {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+    case "true": return true
+    case "false": return false
+    default: return nil
+    }
+}
+
 /// Escapes a string as a TOML basic string (`"..."`).
 private func escapeTomlString(_ value: String) -> String {
     var out = "\""
@@ -358,16 +571,16 @@ private func escapeTomlString(_ value: String) -> String {
     return out
 }
 
-/// Parses `~/.config/owo/macros.toml` into a validated `MacrosConfig`.
+/// Parses `~/.config/owo/macros.toml` strictly per `schemas/v1/macros.schema.json`.
 func parseMacrosToml(_ text: String) -> Result<MacrosConfig, MacrosTomlError> {
-    enum Section { case root, hotkeys, macro }
+    enum Section { case root, macros, actionsHeader, action(MacroSlot) }
 
     var section: Section = .root
-    var schemaVersion = 1
-    var hopKey = HotkeyConfig.default.hop
-    var macroHotkeys = HotkeyConfig.default.macros
-    var sawHotkeysSection = false
-    var rawMacros: [[String: String]] = []
+    var sawSchemaVersion = false
+    var seenSections = Set<String>()
+    var seenMacrosKeys = Set<String>()
+    var config = MacrosConfig.default
+    var rawActions: [MacroSlot: (label: String?, kind: MacroActionKind?, seenKeys: Set<String>)] = [:]
 
     let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     for (zeroIdx, rawLine) in lines.enumerated() {
@@ -375,17 +588,31 @@ func parseMacrosToml(_ text: String) -> Result<MacrosConfig, MacrosTomlError> {
         let line = stripTomlComment(String(rawLine))
         if line.isEmpty { continue }
 
-        if line == "[hotkeys]" {
-            section = .hotkeys
-            sawHotkeysSection = true
-            continue
-        }
-        if line == "[[macros]]" {
-            section = .macro
-            rawMacros.append([:])
-            continue
-        }
         if line.hasPrefix("[") {
+            guard line.hasSuffix("]"), !line.hasPrefix("[[") else {
+                return .failure(.invalidLine(lineNo))
+            }
+            let header = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !seenSections.insert(header).inserted {
+                return .failure(.duplicateSection(lineNo, "[\(header)]"))
+            }
+            if header == "macros" {
+                section = .macros
+                continue
+            }
+            if header == "macros.actions" {
+                section = .actionsHeader
+                continue
+            }
+            if header.hasPrefix("macros.actions.") {
+                let slotName = String(header.dropFirst("macros.actions.".count))
+                guard let slot = MacroSlot(rawValue: slotName) else {
+                    return .failure(.invalidSlot(lineNo, slotName))
+                }
+                rawActions[slot] = (label: nil, kind: nil, seenKeys: [])
+                section = .action(slot)
+                continue
+            }
             return .failure(.invalidLine(lineNo))
         }
 
@@ -401,92 +628,138 @@ func parseMacrosToml(_ text: String) -> Result<MacrosConfig, MacrosTomlError> {
         switch section {
         case .root:
             if key == "schema_version" {
-                guard let parsed = Int(val) else { return .failure(.invalidLine(lineNo)) }
+                if sawSchemaVersion { return .failure(.duplicateKey(lineNo, key)) }
+                guard let parsed = Int(val) else { return .failure(.invalidInteger(lineNo)) }
                 guard parsed == 1 else { return .failure(.unsupportedSchemaVersion(parsed)) }
-                schemaVersion = parsed
+                config.schemaVersion = parsed
+                sawSchemaVersion = true
             } else {
                 return .failure(.invalidLine(lineNo))
             }
-        case .hotkeys:
+        case .macros:
+            if !seenMacrosKeys.insert(key).inserted {
+                return .failure(.duplicateKey(lineNo, key))
+            }
             switch key {
-            case "hop":
+            case "enabled":
+                guard let parsed = parseTomlBool(val) else { return .failure(.invalidBool(lineNo)) }
+                config.enabled = parsed
+            case "keypad_profile":
+                guard let raw = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
+                guard let profile = KeypadProfile(rawValue: raw) else {
+                    return .failure(.invalidField("keypad_profile must be one of owo-pad, wooting-uwu, custom"))
+                }
+                config.keypadProfile = profile
+            case "hop_hotkey":
                 guard let parsed = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
-                hopKey = parsed
-            case "macros":
-                guard let parsed = parseTomlStringArray(val) else { return .failure(.invalidArray(lineNo)) }
-                macroHotkeys = parsed
+                config.hopHotkey = parsed
+            case "mux_probe_timeout_ms":
+                guard let parsed = Int(val) else { return .failure(.invalidInteger(lineNo)) }
+                config.muxProbeTimeoutMs = parsed
+            case "fallback_terminals":
+                guard let rawList = parseTomlStringArray(val) else { return .failure(.invalidArray(lineNo)) }
+                var parsedList: [FallbackTerminal] = []
+                for item in rawList {
+                    guard let term = FallbackTerminal(rawValue: item) else {
+                        return .failure(.invalidField("fallback_terminals entries must be iterm2, ghostty, or terminal"))
+                    }
+                    parsedList.append(term)
+                }
+                config.fallbackTerminals = parsedList
             default:
                 return .failure(.invalidLine(lineNo))
             }
-        case .macro:
-            guard !rawMacros.isEmpty else { return .failure(.invalidLine(lineNo)) }
-            guard let parsed = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
-            let currentIdx = rawMacros.count - 1
-            if rawMacros[currentIdx][key] != nil {
-                return .failure(.invalidMacroEntry(currentIdx + 1, "duplicate key \"\(sanitizeDiagnosticToken(key))\""))
+        case .actionsHeader:
+            return .failure(.invalidLine(lineNo))
+        case .action(let slot):
+            guard var entry = rawActions[slot] else { return .failure(.invalidLine(lineNo)) }
+            if !entry.seenKeys.insert(key).inserted {
+                return .failure(.duplicateKey(lineNo, key))
             }
-            rawMacros[currentIdx][key] = parsed
+            switch key {
+            case "label":
+                guard let parsed = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
+                entry.label = parsed
+            case "type":
+                guard let parsed = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
+                if entry.kind != nil {
+                    return .failure(.invalidAction(slot, "must define exactly one of type, run, or script"))
+                }
+                entry.kind = .type(parsed)
+            case "run":
+                guard let parsed = parseTomlStringArray(val) else { return .failure(.invalidArray(lineNo)) }
+                if entry.kind != nil {
+                    return .failure(.invalidAction(slot, "must define exactly one of type, run, or script"))
+                }
+                entry.kind = .run(parsed)
+            case "script":
+                guard let parsed = parseTomlString(val) else { return .failure(.invalidString(lineNo)) }
+                if entry.kind != nil {
+                    return .failure(.invalidAction(slot, "must define exactly one of type, run, or script"))
+                }
+                entry.kind = .script(parsed)
+            default:
+                return .failure(.invalidAction(slot, "unknown key \"\(sanitizeDiagnosticToken(key))\""))
+            }
+            rawActions[slot] = entry
         }
     }
 
-    let hotkeys: HotkeyConfig
-    if sawHotkeysSection {
-        switch validateHotkeyConfig(HotkeyConfig(hop: hopKey, macros: macroHotkeys)) {
-        case .success(let valid): hotkeys = valid
-        case .failure(let err): return .failure(.invalidHotkeys(err))
-        }
-    } else {
-        hotkeys = .default
+    guard sawSchemaVersion else {
+        return .failure(.missingSchemaVersion)
     }
 
-    var parsedEntries: [Entry] = []
-    for (idx, table) in rawMacros.enumerated() {
-        let entryNo = idx + 1
-        var actionPair: (Entry.Kind, String)?
-        for (k, v) in table {
-            if k == "label" { continue }
-            guard let kind = Entry.Kind(rawValue: k), kind != .odd else {
-                return .failure(.invalidMacroEntry(entryNo, "unknown key \"\(sanitizeDiagnosticToken(k))\""))
-            }
-            if actionPair != nil {
-                return .failure(.invalidMacroEntry(entryNo, "must define exactly one of type, run, script, or action"))
-            }
-            if kind == .action, BuiltInAction(rawValue: v) == nil {
-                return .failure(.invalidMacroEntry(entryNo, "unknown built-in action \"\(sanitizeDiagnosticToken(v))\""))
-            }
-            actionPair = (kind, v)
+    for slot in MacroSlot.allCases {
+        guard let raw = rawActions[slot] else { continue }
+        guard let kind = raw.kind else {
+            return .failure(.invalidAction(slot, "must define one of type, run, or script"))
         }
-        guard let (kind, text) = actionPair else {
-            return .failure(.invalidMacroEntry(entryNo, "must define one of type, run, script, or action"))
-        }
-        parsedEntries.append(Entry(kind: kind, text: text))
+        config.actions[slot] = MacroAction(label: raw.label, kind: kind)
     }
 
-    return .success(MacrosConfig(schemaVersion: schemaVersion, hotkeys: hotkeys, macros: parsedEntries))
+    return validateMacrosConfig(config)
 }
 
-/// Formats a `MacrosConfig` into deterministic, diff-friendly `~/.config/owo/macros.toml`.
+/// Formats a `MacrosConfig` into deterministic, schema-compliant `~/.config/owo/macros.toml`.
 func formatMacrosToml(_ config: MacrosConfig) -> String {
+    let terms = config.fallbackTerminals.map { escapeTomlString($0.rawValue) }.joined(separator: ", ")
     var lines: [String] = [
         "# OwO Macros configuration (~/.config/owo/macros.toml)",
         "schema_version = \(config.schemaVersion)",
         "",
-        "[hotkeys]",
-        "hop = \(escapeTomlString(config.hotkeys.hop))",
-        "macros = [\(config.hotkeys.macros.map(escapeTomlString).joined(separator: ", "))]",
+        "[macros]",
+        "enabled = \(config.enabled ? "true" : "false")",
+        "keypad_profile = \(escapeTomlString(config.keypadProfile.rawValue))",
+        "hop_hotkey = \(escapeTomlString(config.hopHotkey))",
+        "mux_probe_timeout_ms = \(config.muxProbeTimeoutMs)",
+        "fallback_terminals = [\(terms)]",
     ]
-    for entry in config.macros {
+    for slot in MacroSlot.allCases {
+        guard let action = config.actions[slot] else { continue }
         lines.append("")
-        lines.append("[[macros]]")
-        lines.append("\(entry.kind.rawValue) = \(escapeTomlString(entry.text))")
+        lines.append("[macros.actions.\(slot.rawValue)]")
+        if let label = action.label {
+            lines.append("label = \(escapeTomlString(label))")
+        }
+        switch action.kind {
+        case .type(let text):
+            lines.append("type = \(escapeTomlString(text))")
+        case .run(let argv):
+            let formatted = argv.map(escapeTomlString).joined(separator: ", ")
+            lines.append("run = [\(formatted)]")
+        case .script(let path):
+            lines.append("script = \(escapeTomlString(path))")
+        }
     }
     return lines.joined(separator: "\n") + "\n"
 }
 
-/// Typed errors for legacy JSON -> `macros.toml` migration.
+/// Typed errors for legacy config -> canonical `macros.toml` migration.
 enum LegacyMigrationError: Equatable, Error, CustomStringConvertible {
     case invalidActionsJSON
     case unsupportedEntry(Int)
+    case noMacrosSection
+    case invalidLegacyToml(String)
 
     var description: String {
         switch self {
@@ -494,7 +767,138 @@ enum LegacyMigrationError: Equatable, Error, CustomStringConvertible {
             return "legacy actions.json is not a JSON list"
         case .unsupportedEntry(let index):
             return "legacy actions.json entry \(index) has unsupported shape"
+        case .noMacrosSection:
+            return "legacy config contains no [macros] section"
+        case .invalidLegacyToml(let reason):
+            return "legacy TOML migration failed: \(reason)"
         }
+    }
+}
+
+/// Rewrites unmodified legacy example script paths (`new-claude-session.sh` -> `new-agent-session.sh`).
+private func rewriteLegacyScriptPath(_ path: String) -> String {
+    legacyScriptMigrations[path] ?? path
+}
+
+/// Migrates legacy `~/.config/owo/hardware.toml` `[macros]` / `[macros.actions.*]` into canonical `macros.toml`.
+func migrateLegacyHardwareToml(_ text: String) -> Result<String, LegacyMigrationError> {
+    var extracted: [String] = ["schema_version = 1"]
+    var inMacrosScope = false
+    var sawMacrosSection = false
+
+    for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+        let stripped = stripTomlComment(String(rawLine))
+        if stripped.isEmpty { continue }
+        if stripped.hasPrefix("[") && stripped.hasSuffix("]") && !stripped.hasPrefix("[[") {
+            let header = String(stripped.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if header == "macros" || header == "macros.actions" || header.hasPrefix("macros.actions.") {
+                inMacrosScope = true
+                sawMacrosSection = true
+                extracted.append("")
+                extracted.append(stripped)
+            } else {
+                inMacrosScope = false
+            }
+            continue
+        }
+        if inMacrosScope {
+            extracted.append(stripped)
+        }
+    }
+
+    guard sawMacrosSection else {
+        return .failure(.noMacrosSection)
+    }
+
+    switch parseMacrosToml(extracted.joined(separator: "\n") + "\n") {
+    case .failure(let err):
+        return .failure(.invalidLegacyToml(err.description))
+    case .success(var config):
+        for (slot, action) in config.actions {
+            if case .script(let path) = action.kind {
+                config.actions[slot] = MacroAction(label: action.label, kind: .script(rewriteLegacyScriptPath(path)))
+            }
+        }
+        return .success(formatMacrosToml(config))
+    }
+}
+
+/// Migrates legacy `[hotkeys]` + `[[macros]]` `macros.toml` into canonical `schemas/v1/macros.schema.json` TOML.
+func migrateLegacyMacrosToml(_ text: String) -> Result<String, LegacyMigrationError> {
+    enum Section { case root, hotkeys, macro }
+
+    var section: Section = .root
+    var hopKey = "F13"
+    var sawLegacySection = false
+    var rawMacros: [[String: String]] = []
+
+    for (zeroIdx, rawLine) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+        let lineNo = zeroIdx + 1
+        let line = stripTomlComment(String(rawLine))
+        if line.isEmpty { continue }
+
+        if line == "[hotkeys]" {
+            section = .hotkeys
+            sawLegacySection = true
+            continue
+        }
+        if line == "[[macros]]" {
+            section = .macro
+            sawLegacySection = true
+            rawMacros.append([:])
+            continue
+        }
+        if line.hasPrefix("[") {
+            return .failure(.invalidLegacyToml("unexpected section on line \(lineNo)"))
+        }
+        guard let eqIdx = line.firstIndex(of: "=") else {
+            return .failure(.invalidLegacyToml("syntax error on line \(lineNo)"))
+        }
+        let key = line[..<eqIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        let val = line[line.index(after: eqIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch section {
+        case .root:
+            if key != "schema_version" {
+                return .failure(.invalidLegacyToml("unexpected root key on line \(lineNo)"))
+            }
+        case .hotkeys:
+            if key == "hop", let parsed = parseTomlString(val) {
+                hopKey = parsed
+            }
+        case .macro:
+            guard !rawMacros.isEmpty, let parsed = parseTomlString(val) else {
+                return .failure(.invalidLegacyToml("invalid macro entry on line \(lineNo)"))
+            }
+            rawMacros[rawMacros.count - 1][key] = parsed
+        }
+    }
+
+    guard sawLegacySection else {
+        return .failure(.noMacrosSection)
+    }
+
+    var config = MacrosConfig.default
+    config.hopHotkey = hopKey
+    for (idx, table) in rawMacros.enumerated() {
+        guard let slot = MacroSlot.fromLegacyZeroIndex(idx) else { break }
+        let label = table["label"].flatMap { !$0.isEmpty && $0.count <= 64 ? $0 : nil }
+        if let text = table["type"], !text.isEmpty {
+            config.actions[slot] = MacroAction(label: label, kind: .type(text))
+        } else if let cmd = table["run"], !cmd.isEmpty {
+            config.actions[slot] = MacroAction(label: label, kind: .run(["/bin/sh", "-c", cmd]))
+        } else if let path = table["script"], !path.isEmpty {
+            config.actions[slot] = MacroAction(label: label, kind: .script(rewriteLegacyScriptPath(path)))
+        } else {
+            return .failure(.unsupportedEntry(idx + 1))
+        }
+    }
+
+    switch validateMacrosConfig(config) {
+    case .failure(let err):
+        return .failure(.invalidLegacyToml(err.description))
+    case .success(let valid):
+        return .success(formatMacrosToml(valid))
     }
 }
 
@@ -503,42 +907,84 @@ func migrateLegacyJsonToToml(actionsText: String, hotkeysText: String? = nil) ->
     guard let list = (try? JSONSerialization.jsonObject(with: Data(actionsText.utf8))) as? [Any] else {
         return .failure(.invalidActionsJSON)
     }
-    let hotkeys: HotkeyConfig
+    let hopKey: String
     switch parseHotkeyConfig(hotkeysText) {
-    case .success(let valid): hotkeys = valid
-    case .failure: hotkeys = .default
+    case .success(let valid): hopKey = valid.hop
+    case .failure: hopKey = "F13"
     }
 
-    var migrated: [Entry] = []
+    var config = MacrosConfig.default
+    config.hopHotkey = hopKey
     for (index, raw) in list.enumerated() {
-        let parsed = entry(raw)
-        guard parsed.kind != .odd else {
+        guard let slot = MacroSlot.fromLegacyZeroIndex(index) else { break }
+        guard let action = legacyJsonAction(raw) else {
             return .failure(.unsupportedEntry(index + 1))
         }
-        if parsed.kind == .script, let replacement = legacyScriptMigrations[parsed.text] {
-            migrated.append(Entry(kind: .script, text: replacement))
+        if case .script(let path) = action.kind {
+            config.actions[slot] = MacroAction(label: action.label, kind: .script(rewriteLegacyScriptPath(path)))
         } else {
-            migrated.append(parsed)
+            config.actions[slot] = action
         }
     }
-    return .success(formatMacrosToml(MacrosConfig(schemaVersion: 1, hotkeys: hotkeys, macros: migrated)))
+    switch validateMacrosConfig(config) {
+    case .failure(let err):
+        return .failure(.invalidLegacyToml(err.description))
+    case .success(let valid):
+        return .success(formatMacrosToml(valid))
+    }
+}
+
+/// Parses one legacy JSON action entry strictly: objects must hold exactly one valid key (`type`, `run`, or `script`).
+private func legacyJsonAction(_ any: Any) -> MacroAction? {
+    guard let dict = any as? [String: Any], dict.count == 1, let only = dict.first else {
+        return nil
+    }
+    switch only.key {
+    case "type":
+        guard let text = only.value as? String, !text.isEmpty else { return nil }
+        return MacroAction(kind: .type(text))
+    case "run":
+        if let cmd = only.value as? String, !cmd.isEmpty {
+            return MacroAction(kind: .run(["/bin/sh", "-c", cmd]))
+        }
+        if let argv = only.value as? [String], !argv.isEmpty, argv.allSatisfy({ !$0.isEmpty }) {
+            return MacroAction(kind: .run(argv))
+        }
+        return nil
+    case "script":
+        guard let path = only.value as? String, !path.isEmpty else { return nil }
+        return MacroAction(kind: .script(path))
+    default:
+        return nil
+    }
 }
 
 /// Decides the single effect to run for `key` given `world`.
 func decide(_ key: Key, _ world: World) -> Effect {
     switch key {
     case .cycle:
-        return cycle(world)
-    case .action(let n):
+        var terminalsToUse = world.fallbackTerminals
         if let toml = world.macrosToml {
             switch parseMacrosToml(toml) {
             case .failure(let error):
                 return .nothing(error.description)
             case .success(let config):
-                guard n >= 1, config.macros.indices.contains(n - 1) else {
-                    return .nothing("macros.toml has no entry \(n)")
+                guard config.enabled else { return .nothing("macros are disabled in macros.toml") }
+                terminalsToUse = config.fallbackTerminals
+            }
+        }
+        return cycle(world, fallbackTerminals: terminalsToUse)
+    case .slot(let slot):
+        if let toml = world.macrosToml {
+            switch parseMacrosToml(toml) {
+            case .failure(let error):
+                return .nothing(error.description)
+            case .success(let config):
+                guard config.enabled else { return .nothing("macros are disabled in macros.toml") }
+                guard let action = config.actions[slot] else {
+                    return .nothing("macros.toml has no action for \(slot.rawValue)")
                 }
-                return effectForEntry(config.macros[n - 1], index: n, source: "macros.toml", world: world)
+                return effectForAction(action, world: world)
             }
         }
         guard let text = world.actions else {
@@ -547,41 +993,23 @@ func decide(_ key: Key, _ world: World) -> Effect {
         guard let list = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else {
             return .nothing("actions.json isn't a JSON list, look for a typo")
         }
-        guard n >= 1, list.indices.contains(n - 1) else {
-            return .nothing("actions.json has no entry \(n)")
+        let idx = slot.legacyActionIndex
+        guard list.indices.contains(idx) else {
+            return .nothing("actions.json has no entry \(idx + 1)")
         }
-        return effectForEntry(entry(list[n - 1]), index: n, source: "actions.json", world: world)
+        guard let action = legacyJsonAction(list[idx]) else {
+            return .nothing(#"entry \#(idx + 1) in actions.json must be {"type": "..."}, {"run": "..."}, or {"script": "..."}"#)
+        }
+        return effectForAction(action, world: world)
     }
 }
 
-private func effectForEntry(_ item: Entry, index n: Int, source: String, world: World) -> Effect {
-    switch item.kind {
-    case .type: return .type(item.text)
-    case .run: return .run(item.text)
-    case .script: return script(item.text, world)
-    case .action:
-        guard let builtIn = BuiltInAction(rawValue: item.text) else {
-            return .nothing("unknown built-in action \"\(sanitizeDiagnosticToken(item.text))\"")
-        }
-        switch builtIn {
-        case .focusNextAttention:
-            return .owoMuxNextAttention
-        }
-    case .odd:
-        return .nothing(#"entry \#(n) in \#(source) must be {"type": "..."}, {"run": "..."}, {"script": "..."} or {"action": "..."}"#)
+private func effectForAction(_ action: MacroAction, world: World) -> Effect {
+    switch action.kind {
+    case .type(let text): return .type(text)
+    case .run(let argv): return .run(argv)
+    case .script(let path): return script(path, world)
     }
-}
-
-/// Parses one legacy JSON entry strictly: objects must hold exactly one valid key (`type`, `run`, `script`, or a known `action`).
-func entry(_ any: Any) -> Entry {
-    if let pair = any as? [String: String], pair.count == 1, let only = pair.first,
-       let kind = Entry.Kind(rawValue: only.key), kind != .odd {
-        if kind == .action, BuiltInAction(rawValue: only.value) == nil {
-            return Entry(kind: .odd, text: compact(any))
-        }
-        return Entry(kind: kind, text: only.value)
-    }
-    return Entry(kind: .odd, text: compact(any))
 }
 
 /// Serializes one JSON value compactly with sorted keys and unescaped slashes.
@@ -649,14 +1077,15 @@ func script(_ path: String, _ world: World) -> Effect {
     return file == .executable ? .script(runner: nil, path: full) : .script(runner: "/bin/sh", path: full)
 }
 
-/// Routes Hop to OwO Mux first when live (`next-attention` -> `cycle next`), else falls back to iTerm2 / Ghostty.
-func cycle(_ world: World) -> Effect {
+/// Routes Hop to OwO Mux first when live (`next-attention` -> `cycle next`), else falls back across configured `fallbackTerminals`.
+func cycle(_ world: World, fallbackTerminals: [FallbackTerminal] = FallbackTerminal.defaultOrder) -> Effect {
     if world.owoMuxLive {
         return world.owoMuxHasAttention ? .owoMuxNextAttention : .owoMuxCycleNext
     }
+    let orderedBundleIDs = fallbackTerminals.map(\.bundleID)
     var sessions: [(app: String, id: String)] = []
     var current: String?
-    for app in terminals {
+    for app in orderedBundleIDs {
         var mine: [(window: String, tab: Int, pane: Int, id: String)] = []
         for line in (world.listings[app] ?? "").split(whereSeparator: \.isNewline) {
             let field = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
@@ -673,7 +1102,7 @@ func cycle(_ world: World) -> Effect {
         sessions += mine.map { (app, $0.id) }
     }
     guard let first = sessions.first else { return .nothing("no Sessions to cycle through") }
-    if let frontmost = world.frontmost, terminals.contains(frontmost) {
+    if let frontmost = world.frontmost, orderedBundleIDs.contains(frontmost) {
         guard let i = sessions.firstIndex(where: { $0.app == frontmost && $0.id == current }) else {
             return .focus(app: first.app, session: first.id)
         }

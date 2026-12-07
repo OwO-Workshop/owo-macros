@@ -13,9 +13,9 @@ Per [`.owo-spec/CHARTER.md`](.owo-spec/CHARTER.md), **OwO Macros** is a strictly
 | Hotkey | Default Role | Behavior |
 |---|---|---|
 | `Right Ctrl` | **Talk** | Handled on the keypad directly (pairs with OwO Speak, Wispr Flow, or macOS Dictation) |
-| `F13` | **Hop** | Probes **OwO Mux** (`~/Library/Application Support/owo/mux/control.sock` -> `owo-mux/control.sock`, `<= 500 ms`) first (`next-attention` for yellow `needs_attention` or red `error` sessions -> `cycle next`), falling back cleanly to iTerm2 and Ghostty |
+| `F13` | **Hop** | Probes **OwO Mux** (`~/Library/Application Support/owo/mux/control.sock` -> `owo-mux/control.sock`, configurable `mux_probe_timeout_ms` `50..2000`, default `500 ms`) first (`next-attention` for yellow `needs_attention` or red `error` sessions -> `cycle next`), falling back cleanly across configured `fallback_terminals` (`ghostty`, `iterm2`, `terminal`) |
 | `Return` | **Confirm** | Plain Return directly from the keypad |
-| `F16` / `F17` / `F18` | **Macro 1 / 2 / 3** | Executes `~/.config/owo/macros.toml` `[[macros]]` entries: `type = "..."`, `run = "..."`, `script = "..."`, or built-in `action = "mux.focus_next_attention"` |
+| `F16`–`F18` / `macro_1`–`macro_8` | **Macro slots** | Executes `~/.config/owo/macros.toml` `[macros.actions.<slot>]` entries (`type`, `run` argv array, or `script`, plus optional `label`) for `owo-pad`, `wooting-uwu`, or `custom` profiles |
 
 ## Configuration (`~/.config/owo/macros.toml`)
 
@@ -23,27 +23,33 @@ Per [`.owo-spec/CHARTER.md`](.owo-spec/CHARTER.md), **OwO Macros** is a strictly
 # OwO Macros configuration (~/.config/owo/macros.toml)
 schema_version = 1
 
-[hotkeys]
-hop = "F13"
-macros = ["F16", "F17", "F18"]
+[macros]
+enabled = true
+keypad_profile = "owo-pad"
+hop_hotkey = "F13"
+mux_probe_timeout_ms = 500
+fallback_terminals = ["ghostty", "iterm2"]
 
-[[macros]]
+[macros.actions.f16]
+label = "New agent session"
 script = "examples/new-agent-session.sh"
 
-[[macros]]
+[macros.actions.f17]
+label = "Approve"
 type = "yes"
 
-[[macros]]
+[macros.actions.f18]
+label = "Reject"
 type = "no"
 ```
 
-- Stored at `~/.config/owo/macros.toml` (mode `0600` inside `0700` `~/.config/owo/`).
-- Send `SIGHUP` (or press any bound key) to reload hotkey changes immediately without restarting.
+- Stored at `~/.config/owo/macros.toml` (mode `0600` inside `0700` `~/.config/owo/`), validated strictly against `.owo-spec/schemas/v1/macros.schema.json`.
+- Send `SIGHUP` (or press any bound key) to reload hotkey and config changes immediately without restarting.
 - Relaunching `OwO Macros.app` while running opens `owo ui macros --detach` (when `owo` is installed).
 
 ## Automatic Migration from Legacy Installs
 
-- **Config migration:** On first launch, if `~/.config/owo/macros.toml` does not exist, OwO Macros non-destructively migrates `~/.config/owo/actions.json` (+ optional `hotkeys.json`) or legacy `~/.config/uwu/actions.json` (+ `scripts/`) into `~/.config/owo/macros.toml` (`0600`), rewriting unmodified legacy `examples/new-claude-session.sh` references to `examples/new-agent-session.sh` and leaving legacy files intact.
+- **Config migration:** On first launch, OwO Macros non-destructively migrates legacy `[hotkeys]`/`[[macros]]` `macros.toml` (backing up to `macros.toml.legacy.bak`), `~/.config/owo/hardware.toml` `[macros]`, `~/.config/owo/actions.json` (+ optional `hotkeys.json`), or legacy `~/.config/uwu/actions.json` (+ `scripts/`) into schema-compliant `~/.config/owo/macros.toml` (`0600`), rewriting unmodified legacy `examples/new-claude-session.sh` references to `examples/new-agent-session.sh` and leaving legacy files intact.
 - **Process & app retirement:** Startup terminates any running legacy `dev.constdecimalserrno.owo-helper` or `dev.constdecimalserrno.uwu` instances, and `./install.sh` retires legacy `OwO Helper.app`, `UwU Helper.app`, and `3-key Claude.app` bundles so hotkeys never collide.
 
 ## Opt-In Generic `AXUIElement` Stage-Docker (`dock-window`)
