@@ -60,7 +60,7 @@ jobs:
       - name: Build OwO Macros for CodeQL tracing
         run: |
           set -euo pipefail
-          swiftc -O -whole-module-optimization -swift-version 5 -target arm64-apple-macos15.0 \
+          swiftc -Onone -swift-version 5 -target arm64-apple-macos15.0 \
             src/core.swift src/rpc_core.swift src/stage_docker.swift src/rpc_server.swift src/main.swift \
             -o "${RUNNER_TEMP}/OwOMacros"
 
