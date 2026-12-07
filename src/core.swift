@@ -225,8 +225,129 @@ enum Key: Equatable, CustomStringConvertible {
     }
 }
 
+/// Trusted directories searched in order when resolving a bare binary name for a `run` macro.
+let allowedRunSearchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin"]
+
+/// Returns true if `path` contains a `..` component at the UTF-8 byte level (immune to grapheme-cluster combining marks).
+private func hasDotDotPathSegment(_ path: String) -> Bool {
+    path.utf8.split(separator: UInt8(ascii: "/")).contains { $0.elementsEqual("..".utf8) }
+}
+
+/// Validates a `script` macro path, returning an error string if invalid or `nil` if safe.
+func validateScriptPath(_ path: String) -> String? {
+    guard !path.isEmpty && path.count <= 512 else {
+        return "script must be 1..512 characters"
+    }
+    if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+        return "invalid control character in script path"
+    }
+    if hasDotDotPathSegment(path) {
+        return "path traversal ('..') is not allowed in script path"
+    }
+    return nil
+}
+
+/// Validates a `run` macro argv array, returning an error string if invalid or `nil` if safe.
+func validateRunArgv(_ argv: [String]) -> String? {
+    guard !argv.isEmpty && argv.count <= 32,
+          argv.allSatisfy({ !$0.isEmpty && $0.count <= 512 }) else {
+        return "run must contain 1..32 non-empty strings (max 512 chars each)"
+    }
+    if argv.contains(where: { $0.unicodeScalars.contains(where: { $0.value == 0 }) }) {
+        return "run arguments must not contain NUL bytes"
+    }
+    let program = argv[0]
+    if program.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+        return "run program must not contain control characters"
+    }
+    if hasDotDotPathSegment(program) {
+        return "run program must not contain '..' path traversal"
+    }
+    let bytes = program.utf8
+    let slash = UInt8(ascii: "/")
+    let isAbsolute = bytes.first == slash && bytes.count > 1 && bytes.last != slash
+        && bytes.split(separator: slash).last.map({ !$0.elementsEqual(".".utf8) }) == true
+    let isBareName = !bytes.contains(slash) && program != "."
+    guard isAbsolute || isBareName else {
+        return "run program must be an absolute path or bare binary name"
+    }
+    return nil
+}
+
+/// Resolves a validated `run` program to an executable absolute path without invoking `/usr/bin/env` or a shell.
+func resolveRunProgram(_ program: String, isExecutable: (String) -> Bool) -> String? {
+    guard validateRunArgv([program]) == nil else { return nil }
+    if program.utf8.first == UInt8(ascii: "/") {
+        return isExecutable(program) ? program : nil
+    }
+    return allowedRunSearchPaths.lazy
+        .map { $0 + "/" + program }
+        .first(where: isExecutable)
+}
+
+/// Shell metacharacters rejected when parsing legacy string `run` commands into direct argv arrays.
+private let legacyRunShellMetacharacters = Set<UnicodeScalar>(";|&$`<>(){}\\'\"*?[]~#".unicodeScalars)
+
+/// Parses a legacy single-string `run` command into a direct argv array, rejecting shell metacharacters and control chars.
+func parseLegacyRunArgv(_ command: String) -> [String]? {
+    let hasForbiddenScalar = command.unicodeScalars.contains { scalar in
+        (scalar.value < 0x20 && scalar.value != 0x09)
+            || scalar.value == 0x7F
+            || legacyRunShellMetacharacters.contains(scalar)
+    }
+    guard !hasForbiddenScalar else { return nil }
+    let argv = command.split(omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+    guard validateRunArgv(argv) == nil else { return nil }
+    return argv
+}
+
 /// Minimal file state needed to decide how to execute a script macro.
-enum File { case missing, plain, executable }
+enum File: Equatable {
+    case missing
+    case plain
+    case executable
+    case rejected(String)
+}
+
+/// Pure `lstat` metadata snapshot for classifying a script and its parent directory.
+struct ScriptNodeMeta: Equatable {
+    var isSymlink: Bool
+    var isDirectory: Bool
+    var isRegularFile: Bool
+    var uid: UInt32
+    var mode: UInt16
+}
+
+/// Classifies a script file from pure `lstat` metadata, rejecting symlinks, non-regular files, foreign ownership, and group/world write bits.
+func classifyScriptFile(path: String, parent: ScriptNodeMeta?, file: ScriptNodeMeta?, expectedUid: UInt32) -> File {
+    guard let parent else { return .missing }
+    if parent.isSymlink {
+        return .rejected("refusing script in symlink parent directory for \(path)")
+    }
+    if !parent.isDirectory {
+        return .rejected("script parent is not a directory for \(path)")
+    }
+    if parent.uid != expectedUid {
+        return .rejected("refusing script in directory not owned by current user for \(path)")
+    }
+    if (parent.mode & 0o022) != 0 {
+        return .rejected("refusing script in group/world-writable directory for \(path)")
+    }
+    guard let file else { return .missing }
+    if file.isSymlink {
+        return .rejected("refusing symlink script at \(path)")
+    }
+    if !file.isRegularFile {
+        return .rejected("refusing non-regular script file at \(path)")
+    }
+    if file.uid != expectedUid {
+        return .rejected("refusing script not owned by current user at \(path)")
+    }
+    if (file.mode & 0o022) != 0 {
+        return .rejected("refusing group/world-writable script at \(path)")
+    }
+    return (file.mode & 0o100) != 0 ? .executable : .plain
+}
 
 /// Immutable snapshot of external state passed into `decide(_:_:)`.
 struct World {
@@ -377,13 +498,12 @@ func validateMacrosConfig(_ config: MacrosConfig) -> Result<MacrosConfig, Macros
                 return .failure(.invalidAction(slot, "type must be 1..1024 characters"))
             }
         case .run(let argv):
-            guard !argv.isEmpty && argv.count <= 32,
-                  argv.allSatisfy({ !$0.isEmpty && $0.count <= 512 }) else {
-                return .failure(.invalidAction(slot, "run must contain 1..32 non-empty strings (max 512 chars each)"))
+            if let reason = validateRunArgv(argv) {
+                return .failure(.invalidAction(slot, reason))
             }
         case .script(let path):
-            guard !path.isEmpty && path.count <= 512 else {
-                return .failure(.invalidAction(slot, "script must be 1..512 characters"))
+            if let reason = validateScriptPath(path) {
+                return .failure(.invalidAction(slot, reason))
             }
         }
     }
@@ -888,7 +1008,10 @@ func migrateLegacyMacrosToml(_ text: String) -> Result<String, LegacyMigrationEr
         if let text = table["type"], !text.isEmpty {
             config.actions[slot] = MacroAction(label: label, kind: .type(text))
         } else if let cmd = table["run"], !cmd.isEmpty {
-            config.actions[slot] = MacroAction(label: label, kind: .run(["/bin/sh", "-c", cmd]))
+            guard let argv = parseLegacyRunArgv(cmd) else {
+                return .failure(.unsupportedEntry(idx + 1))
+            }
+            config.actions[slot] = MacroAction(label: label, kind: .run(argv))
         } else if let path = table["script"], !path.isEmpty {
             config.actions[slot] = MacroAction(label: label, kind: .script(rewriteLegacyScriptPath(path)))
         } else {
@@ -950,10 +1073,11 @@ private func legacyJsonAction(_ any: Any) -> MacroAction? {
         guard let text = only.value as? String, !text.isEmpty else { return nil }
         return MacroAction(kind: .type(text))
     case "run":
-        if let cmd = only.value as? String, !cmd.isEmpty {
-            return MacroAction(kind: .run(["/bin/sh", "-c", cmd]))
+        if let cmd = only.value as? String {
+            guard let argv = parseLegacyRunArgv(cmd) else { return nil }
+            return MacroAction(kind: .run(argv))
         }
-        if let argv = only.value as? [String], !argv.isEmpty, argv.allSatisfy({ !$0.isEmpty }) {
+        if let argv = only.value as? [String], validateRunArgv(argv) == nil {
             return MacroAction(kind: .run(argv))
         }
         return nil
@@ -1067,20 +1191,27 @@ func parseOwoMuxFocusResult(_ data: Data, expectedId: Int = 1) -> Bool {
 
 /// Resolves a script macro path, rejecting empty paths, control characters, and `..` traversal components.
 func script(_ path: String, _ world: World) -> Effect {
-    guard !path.isEmpty else { return .nothing("empty script path") }
-    if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-        return .nothing("invalid control character in script path")
+    if let reason = validateScriptPath(path) {
+        return .nothing(reason)
     }
-    if path.split(separator: "/").contains("..") {
-        return .nothing("path traversal ('..') is not allowed in script path")
-    }
-    let full = path.hasPrefix("/") ? path : path.hasPrefix("~/") ? world.home + path.dropFirst() : world.folder + "/" + path
+    let full = path.utf8.first == UInt8(ascii: "/") ? path
+        : path.hasPrefix("~/") ? world.home + path.dropFirst()
+        : world.folder + "/" + path
     let file = world.file(full)
-    if file == .missing { return .nothing("no script at \(full)") }
-    if ["applescript", "scpt"].contains((full as NSString).pathExtension.lowercased()) {
-        return .script(runner: "/usr/bin/osascript", path: full)
+    switch file {
+    case .missing:
+        return .nothing("no script at \(full)")
+    case .rejected(let reason):
+        return .nothing(reason)
+    case .plain, .executable:
+        if ["applescript", "scpt"].contains((full as NSString).pathExtension.lowercased()) {
+            return .script(runner: "/usr/bin/osascript", path: full)
+        }
+        if file == .executable {
+            return .script(runner: nil, path: full)
+        }
+        return .nothing("script at \(full) is not executable (chmod u+x)")
     }
-    return file == .executable ? .script(runner: nil, path: full) : .script(runner: "/bin/sh", path: full)
 }
 
 /// Routes Hop to OwO Mux first when live (`next-attention` -> `cycle next`), else falls back across configured `fallbackTerminals`.

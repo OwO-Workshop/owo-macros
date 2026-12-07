@@ -66,4 +66,5 @@ jobs:
           ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
           ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh examples/
           ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml examples/ | grep -v -E "migrate|legacy|retire"
+          ! grep -rnE '"/bin/sh"|"/usr/bin/env"' src/
           ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ examples/ install.sh README.md

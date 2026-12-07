@@ -871,12 +871,68 @@ func pressed(_ key: Key) {
     act(decide(key, world), key, timeoutMs: timeoutMs)
 }
 
-func actionWorld(macrosToml: String?, actions: String?) -> World {
-    World(macrosToml: macrosToml, actions: actions, folder: owoFolder, home: NSHomeDirectory()) { path in
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return .missing }
-        return FileManager.default.isExecutableFile(atPath: path) ? .executable : .plain
+private func scriptNodeMeta(from st: stat) -> ScriptNodeMeta {
+    let fileType = st.st_mode & S_IFMT
+    return ScriptNodeMeta(
+        isSymlink: fileType == S_IFLNK,
+        isDirectory: fileType == S_IFDIR,
+        isRegularFile: fileType == S_IFREG,
+        uid: st.st_uid,
+        mode: UInt16(st.st_mode & 0o7777)
+    )
+}
+
+/// Inspects a single path with `lstat()` without following symlinks; returns `(nil, nil)` on `ENOENT`.
+private func lstatNodeMeta(at path: String, errorLabel: String) -> (meta: ScriptNodeMeta?, error: String?) {
+    var st = stat()
+    if lstat(path, &st) == 0 {
+        return (scriptNodeMeta(from: st), nil)
     }
+    if errno == ENOENT {
+        return (nil, nil)
+    }
+    return (nil, "couldn't inspect \(errorLabel)")
+}
+
+/// Returns true when `path` resolves to an executable regular file (never a directory).
+private func isExecutableRegularFile(_ path: String) -> Bool {
+    var st = stat()
+    guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+    return access(path, X_OK) == 0
+}
+
+/// Inspects a script and its ancestor/parent directories via `lstat()` without following symlinks, delegating policy to `classifyScriptFile`.
+/// shortcut: macOS lacks `fexecve`, so `Process.run` executes by path after `lstat` validation; upgrade if Apple adds fd-based exec.
+func inspectScriptFile(at path: String) -> File {
+    let parent = (path as NSString).deletingLastPathComponent
+    var ancestor = (parent as NSString).deletingLastPathComponent
+    while !ancestor.isEmpty && ancestor != "/" {
+        if isSymlink(ancestor) {
+            return .rejected("refusing script under symlink ancestor directory for \(path)")
+        }
+        let next = (ancestor as NSString).deletingLastPathComponent
+        if next == ancestor { break }
+        ancestor = next
+    }
+
+    let parentProbe = lstatNodeMeta(at: parent, errorLabel: "parent directory for \(path)")
+    if let error = parentProbe.error { return .rejected(error) }
+    let parentMeta = parentProbe.meta
+
+    let fileMeta: ScriptNodeMeta?
+    if let parentMeta, parentMeta.isDirectory, !parentMeta.isSymlink {
+        let fileProbe = lstatNodeMeta(at: path, errorLabel: "script at \(path)")
+        if let error = fileProbe.error { return .rejected(error) }
+        fileMeta = fileProbe.meta
+    } else {
+        fileMeta = nil
+    }
+
+    return classifyScriptFile(path: path, parent: parentMeta, file: fileMeta, expectedUid: getuid())
+}
+
+func actionWorld(macrosToml: String?, actions: String?) -> World {
+    World(macrosToml: macrosToml, actions: actions, folder: owoFolder, home: NSHomeDirectory(), file: inspectScriptFile(at:))
 }
 
 func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.muxProbeTimeoutMs)) {
@@ -885,16 +941,17 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
         log("\(key): typing \(text.count) characters")
         typeText(text)
     case .run(let argv):
-        guard let program = argv.first else {
-            log("\(key): refusing empty run argv")
+        if let reason = validateRunArgv(argv) {
+            log("\(key): refusing invalid run argv: \(reason)")
+            return
+        }
+        guard let program = argv.first,
+              let resolved = resolveRunProgram(program, isExecutable: isExecutableRegularFile) else {
+            log("\(key): refusing unresolved or non-executable run program")
             return
         }
         log("\(key): running configured argv")
-        if program.hasPrefix("/") {
-            launch(program, Array(argv.dropFirst()))
-        } else {
-            launch("/usr/bin/env", ["--"] + argv)
-        }
+        launch(resolved, Array(argv.dropFirst()))
     case .script(let runner, let path):
         log("\(key): running \(path)" + (runner.map { " with \($0)" } ?? ""))
         if let runner { launch(runner, [path]) } else { launch(path, []) }
