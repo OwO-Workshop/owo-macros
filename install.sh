@@ -96,6 +96,8 @@ build() {
     mkdir -p -- "$BUILT/Contents/MacOS" "$BUILT/Contents/Resources"
     cp -- Info.plist "$BUILT/Contents/Info.plist"
     cp -- macros.toml "$BUILT/Contents/Resources/macros.toml"
+    cp -- scripts/uninstall.sh "$BUILT/Contents/Resources/uninstall.sh"
+    chmod -- 755 "$BUILT/Contents/Resources/uninstall.sh"
     cp -R -- examples "$BUILT/Contents/Resources/"
 
     build_icon
