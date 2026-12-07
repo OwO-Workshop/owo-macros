@@ -41,7 +41,7 @@ jobs:
 
   analyze-swift:
     name: Analyze (Swift, Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     permissions:
       actions: read
@@ -50,18 +50,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Select Xcode 16 toolchain
-        run: |
-          set -euo pipefail
-          for xcode_app in /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.0.app; do
-            if [ -d "$xcode_app/Contents/Developer" ]; then
-              sudo xcode-select -s "$xcode_app/Contents/Developer"
-              break
-            fi
-          done
-          xcodebuild -version
-          swiftc --version
 
       - name: Initialize CodeQL (Swift)
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
@@ -75,7 +63,7 @@ jobs:
           OBJ_DIR="${RUNNER_TEMP}/codeql-swift-obj"
           mkdir -p -- "$OBJ_DIR"
           cd "$OBJ_DIR"
-          "$(xcrun --find swiftc)" -Onone -c -swift-version 5 -target arm64-apple-macos15.0 \
+          "$(xcrun --find swiftc)" -Onone -whole-module-optimization -c -swift-version 5 -target arm64-apple-macos15.0 \
             -sdk "$(xcrun --show-sdk-path)" \
             "${GITHUB_WORKSPACE}/src/core.swift" \
             "${GITHUB_WORKSPACE}/src/rpc_core.swift" \
