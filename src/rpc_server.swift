@@ -1,0 +1,615 @@
+// Local 0600 AF_UNIX Service RPC v1 server for OwO Macros (`~/Library/Application Support/owo/macros/control.sock`).
+// Authenticates every connection via getpeereid() + LOCAL_PEERTOKEN before reading any bytes,
+// executes in-process TCC permission prompts, and stages prompt-user Micro-Approval Cards for mutations/execution.
+import AppKit
+import ApplicationServices
+import Carbon
+import Darwin
+
+private let localPeerPidOption: Int32 = 0x002
+private let localPeerTokenOption: Int32 = 0x006
+private let rpcClientTimeoutSecs = 5
+private let maxConcurrentRpcClients = 16
+private let maxPolicyFileBytes = 65_536
+
+let owoAppSupportFolder = NSString(string: "~/Library/Application Support/owo").expandingTildeInPath
+let macrosRuntimeFolder = owoAppSupportFolder + "/macros"
+let macrosControlSocketPath = macrosRuntimeFolder + "/control.sock"
+let macrosApprovalsFolder = macrosRuntimeFolder + "/approvals"
+let mcpPolicyFile = owoFolder + "/mcp-policy.toml"
+
+/// Verified peer credentials from a connected macOS `AF_UNIX` stream socket.
+private struct VerifiedRpcPeer {
+    let pid: pid_t?
+}
+
+/// Process-wide lock guarding `umask(0o077)` around `bind()`.
+private let umaskBindLock = NSLock()
+
+/// Process-wide lock serializing Micro-Approval Card pruning, cap checks, and writes.
+private let approvalsLock = NSLock()
+
+/// Generates a CSPRNG Concept C approval card identifier (`apr_<32 hex>`).
+private func generateApprovalCardId() -> String {
+    var bytes = [UInt8](repeating: 0, count: 16)
+    arc4random_buf(&bytes, bytes.count)
+    let hex = bytes.map { String(format: "%02x", $0) }.joined()
+    return "apr_" + hex
+}
+
+/// Verifies `path` is a non-symlink directory owned by `geteuid()` with strict `0700` permissions.
+private func verifyPrivateDirectory(_ path: String) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0 else { return false }
+    guard (st.st_mode & S_IFMT) == S_IFDIR,
+          st.st_uid == geteuid(),
+          (st.st_mode & 0o077) == 0 else {
+        return false
+    }
+    return true
+}
+
+/// Ensures `owoAppSupportFolder` and `macrosRuntimeFolder` exist as non-symlink `0700` directories.
+private func ensureMacrosRuntimeDirectory() throws {
+    try ensurePrivateDirectory(owoAppSupportFolder)
+    guard verifyPrivateDirectory(owoAppSupportFolder) else {
+        throw LocalFileError.permissionFailed(owoAppSupportFolder)
+    }
+    try ensurePrivateDirectory(macrosRuntimeFolder)
+    guard verifyPrivateDirectory(macrosRuntimeFolder) else {
+        throw LocalFileError.permissionFailed(macrosRuntimeFolder)
+    }
+}
+
+/// Reads `~/.config/owo/mcp-policy.toml` with strict `0600` non-symlink verification for fail-closed policy gating.
+private func readStrictMcpPolicySource() -> McpPolicySource {
+    let parent = (mcpPolicyFile as NSString).deletingLastPathComponent
+    var parentStat = stat()
+    if lstat(parent, &parentStat) != 0 {
+        if errno == ENOENT { return .missing }
+        return .unusable("couldn't inspect parent folder of \(mcpPolicyDisplayPath)")
+    }
+    if (parentStat.st_mode & S_IFMT) == S_IFLNK {
+        return .unusable("refusing symlink parent folder for \(mcpPolicyDisplayPath)")
+    }
+    guard (parentStat.st_mode & S_IFMT) == S_IFDIR,
+          parentStat.st_uid == geteuid(),
+          (parentStat.st_mode & 0o077) == 0 else {
+        return .unusable("unsafe parent folder permissions for \(mcpPolicyDisplayPath)")
+    }
+
+    let fd = Darwin.open(mcpPolicyFile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    if fd < 0 {
+        if errno == ENOENT { return .missing }
+        if errno == ELOOP { return .unusable("refusing symlink at \(mcpPolicyDisplayPath)") }
+        return .unusable("couldn't open \(mcpPolicyDisplayPath)")
+    }
+    defer { _ = Darwin.close(fd) }
+
+    var st = stat()
+    guard fstat(fd, &st) == 0 else {
+        return .unusable("couldn't inspect \(mcpPolicyDisplayPath)")
+    }
+    guard (st.st_mode & S_IFMT) == S_IFREG else {
+        return .unusable("\(mcpPolicyDisplayPath) is not a regular file")
+    }
+    guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else {
+        return .unusable("\(mcpPolicyDisplayPath) must be owned by current user with mode 0600")
+    }
+    guard st.st_size >= 0, Int(st.st_size) <= maxPolicyFileBytes else {
+        return .unusable("\(mcpPolicyDisplayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
+    }
+
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let remaining = (maxPolicyFileBytes + 1) - data.count
+        if remaining <= 0 {
+            return .unusable("\(mcpPolicyDisplayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
+        }
+        let n = Darwin.read(fd, &buf, min(buf.count, remaining))
+        if n > 0 {
+            data.append(contentsOf: buf[0..<n])
+            continue
+        }
+        if n == 0 { break }
+        if errno == EINTR { continue }
+        return .unusable("couldn't read \(mcpPolicyDisplayPath)")
+    }
+    guard data.count <= maxPolicyFileBytes,
+          let text = String(data: data, encoding: .utf8) else {
+        return .unusable("\(mcpPolicyDisplayPath) is invalid UTF-8 or oversized")
+    }
+    return .loaded(text)
+}
+
+/// Checks AppleEvents Automation permission for a single bundle ID without prompting unless `askUser` is true.
+private func checkAutomationPermission(bundleID: String, askUser: Bool) -> String {
+    guard let targetData = bundleID.data(using: .utf8) else { return "error" }
+    var targetDesc = AEDesc()
+    let createStatus = targetData.withUnsafeBytes { raw -> OSErr in
+        guard let ptr = raw.baseAddress else { return OSErr(paramErr) }
+        return AECreateDesc(DescType(typeApplicationBundleID), ptr, raw.count, &targetDesc)
+    }
+    guard createStatus == noErr else { return "error" }
+    defer { AEDisposeDesc(&targetDesc) }
+
+    let status = AEDeterminePermissionToAutomateTarget(
+        &targetDesc,
+        AEEventClass(typeWildCard),
+        AEEventID(typeWildCard),
+        askUser
+    )
+    switch Int(status) {
+    case Int(noErr): return "granted"
+    case -1743: return "denied" // errAEEventNotPermitted
+    case -1744: return "not_determined" // errAEEventWouldRequireUserConsent
+    case -600: return "not_running" // procNotFound
+    default: return "unknown(\(status))"
+    }
+}
+
+/// Verifies `getpeereid()` UID match and `LOCAL_PEERTOKEN` (`audit_token_t`) on a connected `AF_UNIX` client fd.
+private func verifyAcceptedPeer(_ fd: Int32) -> VerifiedRpcPeer? {
+    var peerUid: uid_t = 0
+    var peerGid: gid_t = 0
+    guard getpeereid(fd, &peerUid, &peerGid) == 0 else {
+        log("control.sock rejecting peer: getpeereid() failed (errno \(errno))")
+        return nil
+    }
+    let expectedUid = geteuid()
+    guard peerUid == expectedUid else {
+        log("control.sock rejecting peer: uid \(peerUid) != expected \(expectedUid)")
+        return nil
+    }
+
+    var token = audit_token_t()
+    var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
+    let tokenRc = withUnsafeMutablePointer(to: &token) { ptr in
+        getsockopt(fd, SOL_LOCAL, localPeerTokenOption, ptr, &tokenLen)
+    }
+    guard tokenRc == 0,
+          Int(tokenLen) == MemoryLayout<audit_token_t>.size,
+          token.val.1 == expectedUid else {
+        log("control.sock rejecting peer: LOCAL_PEERTOKEN verification failed")
+        return nil
+    }
+
+    var peerPid: pid_t = 0
+    var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+    let pidRc = withUnsafeMutablePointer(to: &peerPid) { ptr in
+        getsockopt(fd, SOL_LOCAL, localPeerPidOption, ptr, &pidLen)
+    }
+    let verifiedPid: pid_t? = (pidRc == 0 && Int(pidLen) == MemoryLayout<pid_t>.size && peerPid > 0) ? peerPid : nil
+    return VerifiedRpcPeer(pid: verifiedPid)
+}
+
+/// Checks if an existing socket path is actively listened on (non-blocking so a wedged listener never stalls startup).
+private func isSocketActivelyListening(_ path: String) -> Bool {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { _ = Darwin.close(fd) }
+    let flags = fcntl(fd, F_GETFL, 0)
+    if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8CString)
+    let cap = MemoryLayout.size(ofValue: addr.sun_path)
+    guard pathBytes.count <= cap else { return false }
+    withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+        pathBytes.withUnsafeBytes { src in dst.copyMemory(from: src) }
+    }
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    return rc == 0 || errno == EINPROGRESS
+}
+
+/// Writes all bytes of `data` to `fd`, retrying on `EINTR`.
+private func writeAllBytes(fd: Int32, data: Data) -> Bool {
+    let bytes = Array(data)
+    var sent = 0
+    while sent < bytes.count {
+        let rc = bytes.withUnsafeBytes { raw -> Int in
+            guard let ptr = raw.baseAddress else { return -1 }
+            return Darwin.write(fd, ptr.advanced(by: sent), bytes.count - sent)
+        }
+        if rc > 0 {
+            sent += rc
+            continue
+        }
+        if rc < 0 && errno == EINTR { continue }
+        return false
+    }
+    return true
+}
+
+/// Returns whether a regular non-symlink staged approval card file has expired (`expires_at_secs <= nowEpochSecs`).
+private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_size >= 0,
+          st.st_size <= maxPolicyFileBytes else {
+        return false
+    }
+    guard let data = FileManager.default.contents(atPath: path),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let expNum = obj["expires_at_secs"] as? NSNumber else {
+        return false
+    }
+    return expNum.uint64Value <= nowEpochSecs
+}
+
+/// Persists a staged Concept C Micro-Approval Card at mode `0600` inside `0700` `macrosApprovalsFolder`.
+private func persistStagedApprovalCard(_ card: StagedApprovalCard, nowEpochSecs: UInt64) throws {
+    approvalsLock.lock()
+    defer { approvalsLock.unlock() }
+
+    try ensureMacrosRuntimeDirectory()
+    try ensurePrivateDirectory(macrosApprovalsFolder)
+    guard verifyPrivateDirectory(macrosApprovalsFolder) else {
+        throw LocalFileError.permissionFailed(macrosApprovalsFolder)
+    }
+
+    let existingFiles = try FileManager.default.contentsOfDirectory(atPath: macrosApprovalsFolder)
+    var activeCount = 0
+    for name in existingFiles where name.hasPrefix("apr_") && name.hasSuffix(".json") {
+        let fullPath = macrosApprovalsFolder + "/" + name
+        if isApprovalCardExpired(at: fullPath, nowEpochSecs: nowEpochSecs) {
+            _ = unlink(fullPath)
+        } else {
+            activeCount += 1
+        }
+    }
+    if activeCount >= maxPendingApprovalCards {
+        throw LocalFileError.writeFailed("approval queue full (max \(maxPendingApprovalCards) pending cards)")
+    }
+
+    let jsonDict = card.toJSONDictionary()
+    guard JSONSerialization.isValidJSONObject(jsonDict),
+          let data = try? JSONSerialization.data(withJSONObject: jsonDict, options: [.prettyPrinted, .sortedKeys]),
+          let text = String(data: data, encoding: .utf8) else {
+        throw LocalFileError.writeFailed("failed to encode Micro-Approval Card")
+    }
+    let targetPath = macrosApprovalsFolder + "/" + card.id + ".json"
+    try writePrivateFile(text + "\n", to: targetPath)
+}
+
+/// Local `0600` `AF_UNIX` Service RPC v1 server owned by `OwO Macros.app`.
+final class ControlSocketServer {
+    private let socketPath: String
+    private let version: String
+    private let startTimeUptimeNs: UInt64
+    private let acceptQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.rpc.accept", qos: .utility)
+    private let workerQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.rpc.worker", qos: .utility, attributes: .concurrent)
+    private let clientSemaphore = DispatchSemaphore(value: maxConcurrentRpcClients)
+    private let stateLock = NSLock()
+    private var listenFd: Int32 = -1
+    private var stopped = false
+
+    init(socketPath: String = macrosControlSocketPath, version: String) {
+        self.socketPath = socketPath
+        self.version = version
+        self.startTimeUptimeNs = DispatchTime.now().uptimeNanoseconds
+    }
+
+    /// Binds `0600` `control.sock` inside `0700` non-symlink parent dir and starts the background accept loop.
+    func start() -> Bool {
+        if let pathErr = validateControlSocketPath(socketPath) {
+            log("control.sock refused invalid path: \(pathErr)")
+            return false
+        }
+        do {
+            try ensureMacrosRuntimeDirectory()
+        } catch {
+            log("control.sock failed to prepare runtime directory: \(error.localizedDescription)")
+            return false
+        }
+
+        // Refuse symlinks or non-socket files; unlink only genuinely stale sockets.
+        var existingStat = stat()
+        if lstat(socketPath, &existingStat) == 0 {
+            let fileType = existingStat.st_mode & S_IFMT
+            if fileType == S_IFLNK {
+                log("control.sock refusing symlink at \(socketPath)")
+                return false
+            }
+            if fileType != S_IFSOCK {
+                log("control.sock refusing to overwrite non-socket file at \(socketPath)")
+                return false
+            }
+            if isSocketActivelyListening(socketPath) {
+                log("control.sock already in use by an active listener")
+                return false
+            }
+            if unlink(socketPath) != 0 {
+                log("control.sock failed to unlink stale socket (errno \(errno))")
+                return false
+            }
+        } else if errno != ENOENT {
+            log("control.sock couldn't inspect existing path (errno \(errno))")
+            return false
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            log("control.sock failed to create AF_UNIX socket (errno \(errno))")
+            return false
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8CString)
+        let cap = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count <= cap else {
+            _ = Darwin.close(fd)
+            return false
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            pathBytes.withUnsafeBytes { src in dst.copyMemory(from: src) }
+        }
+
+        umaskBindLock.lock()
+        let prevMask = umask(0o077)
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        _ = umask(prevMask)
+        umaskBindLock.unlock()
+
+        guard bindRc == 0 else {
+            log("control.sock bind() failed (errno \(errno))")
+            _ = Darwin.close(fd)
+            return false
+        }
+        guard chmod(socketPath, 0o600) == 0,
+              isSafeLocalSocket(socketPath, requirePrivateParent: true) else {
+            log("control.sock failed 0600 permission verification")
+            _ = Darwin.close(fd)
+            _ = unlink(socketPath)
+            return false
+        }
+        guard Darwin.listen(fd, 16) == 0 else {
+            log("control.sock listen() failed (errno \(errno))")
+            _ = Darwin.close(fd)
+            _ = unlink(socketPath)
+            return false
+        }
+
+        stateLock.lock()
+        listenFd = fd
+        stopped = false
+        stateLock.unlock()
+
+        log("listening on \(macrosSocketDisplayPath) (0600 AF_UNIX, Service RPC v1)")
+        acceptQueue.async { [weak self] in
+            self?.acceptLoop(listenFd: fd)
+        }
+        return true
+    }
+
+    /// Stops accepting connections, closes the listener fd, and removes `control.sock` if still a non-symlink socket.
+    func stop() {
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            return
+        }
+        stopped = true
+        let fd = listenFd
+        listenFd = -1
+        stateLock.unlock()
+
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            _ = Darwin.close(fd)
+            var st = stat()
+            if lstat(socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                _ = unlink(socketPath)
+            }
+        }
+    }
+
+    private func isStopped() -> Bool {
+        stateLock.lock()
+        let value = stopped
+        stateLock.unlock()
+        return value
+    }
+
+    private func acceptLoop(listenFd: Int32) {
+        while !isStopped() {
+            let clientFd = Darwin.accept(listenFd, nil, nil)
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                if isStopped() { break }
+                Thread.sleep(forTimeInterval: 0.05)
+                continue
+            }
+            _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
+
+            guard clientSemaphore.wait(timeout: .now()) == .success else {
+                log("control.sock concurrency cap reached; rejecting client")
+                _ = Darwin.close(clientFd)
+                continue
+            }
+
+            workerQueue.async { [weak self] in
+                defer {
+                    _ = Darwin.close(clientFd)
+                    self?.clientSemaphore.signal()
+                }
+                self?.handleClient(fd: clientFd)
+            }
+        }
+    }
+
+    private func handleClient(fd: Int32) {
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: rpcClientTimeoutSecs, tv_usec: 0)
+        _ = withUnsafePointer(to: &timeout) { ptr in
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+        _ = withUnsafePointer(to: &timeout) { ptr in
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        // Authenticate peer via getpeereid() + LOCAL_PEERTOKEN BEFORE reading any bytes.
+        guard let peer = verifyAcceptedPeer(fd) else { return }
+
+        var pending = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+
+        while !isStopped() {
+            while let nlIdx = pending.firstIndex(of: 0x0A) {
+                let lineData = Data(pending[..<nlIdx])
+                pending.removeSubrange(...nlIdx)
+                if !processFrame(lineData, fd: fd, peer: peer) {
+                    return
+                }
+            }
+
+            if pending.count > maxRpcFrameBytes {
+                let errFrame = encodeRpcError(id: .null, code: -32700, message: "RPC frame exceeds \(maxRpcFrameBytes) byte limit")
+                _ = writeAllBytes(fd: fd, data: errFrame)
+                return
+            }
+
+            let readCap = min(buf.count, (maxRpcFrameBytes + 1) - pending.count)
+            let n = Darwin.read(fd, &buf, readCap)
+            if n > 0 {
+                pending.append(contentsOf: buf[0..<n])
+                continue
+            }
+            if n == 0 {
+                if !pending.isEmpty {
+                    _ = processFrame(pending, fd: fd, peer: peer)
+                }
+                return
+            }
+            if errno == EINTR { continue }
+            return
+        }
+    }
+
+    private func captureSnapshot(includeConfig: Bool, includeAutomation: Bool) -> RpcRuntimeSnapshot {
+        let nowUptime = DispatchTime.now().uptimeNanoseconds
+        let uptimeSecs = nowUptime >= startTimeUptimeNs ? (nowUptime - startTimeUptimeNs) / 1_000_000_000 : 0
+        let nowEpochSecs = UInt64(max(0, Int64(Date().timeIntervalSince1970)))
+
+        var config = MacrosConfig.default
+        var configWarning: String? = nil
+        var hotkeyCount = 0
+        var policy = MacrosMcpPolicy(tier: .readOnly, reason: nil)
+        if includeConfig {
+            policy = evaluateMacrosMcpPolicy(readStrictMcpPolicySource())
+            let loaded = loadConfigFromDisk()
+            config = loaded.config
+            configWarning = loaded.warning
+            DispatchQueue.main.sync {
+                hotkeyCount = registeredKeys.count
+            }
+        }
+
+        let axGranted = includeConfig ? AXIsProcessTrusted() : false
+        var automation: [String: String] = [:]
+        if includeAutomation {
+            for bundleID in allFallbackTerminalBundleIDs {
+                automation[bundleID] = checkAutomationPermission(bundleID: bundleID, askUser: false)
+            }
+        }
+
+        return RpcRuntimeSnapshot(
+            version: version,
+            pid: UInt32(getpid()),
+            uptimeSecs: uptimeSecs,
+            nowEpochSecs: nowEpochSecs,
+            config: config,
+            configWarning: configWarning,
+            registeredHotkeyCount: hotkeyCount,
+            policy: policy,
+            accessibilityGranted: axGranted,
+            automationPermissions: automation
+        )
+    }
+
+    private func processFrame(_ lineData: Data, fd: Int32, peer: VerifiedRpcPeer) -> Bool {
+        let includeConfig: Bool
+        let includeAutomation: Bool
+        switch parseRpcRequestFrame(lineData) {
+        case .failure:
+            includeConfig = false
+            includeAutomation = false
+        case .success(let req):
+            switch req.method {
+            case "ping", "service/describe":
+                includeConfig = false
+                includeAutomation = false
+            case "tools/call":
+                includeConfig = true
+                if let name = req.params["name"] as? String, let tool = MacrosTool.resolve(name) {
+                    includeAutomation = (tool == .permissionStatus || tool == .requestPermission)
+                } else {
+                    includeAutomation = false
+                }
+            default:
+                includeConfig = true
+                includeAutomation = false
+            }
+        }
+        let snapshot = captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
+        let outcome = dispatchRpcFrame(lineData, snapshot: snapshot, nextApprovalId: generateApprovalCardId)
+
+        switch outcome.sideEffect {
+        case .none:
+            return writeAllBytes(fd: fd, data: outcome.responseData)
+
+        case .requestAccessibilityPermission:
+            DispatchQueue.main.async {
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
+            return writeAllBytes(fd: fd, data: outcome.responseData)
+
+        case .requestAutomationPermission(let bundleID):
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = checkAutomationPermission(bundleID: bundleID, askUser: true)
+            }
+            return writeAllBytes(fd: fd, data: outcome.responseData)
+
+        case .openSystemSettings(let urlStr):
+            if let url = URL(string: urlStr) {
+                DispatchQueue.main.async {
+                    _ = NSWorkspace.shared.open(url)
+                }
+            }
+            return writeAllBytes(fd: fd, data: outcome.responseData)
+
+        case .stageApproval(let card):
+            do {
+                try persistStagedApprovalCard(card, nowEpochSecs: snapshot.nowEpochSecs)
+                log("control.sock staged prompt-user Micro-Approval Card \(card.id) for \(card.tool) (peer pid=\(peer.pid.map(String.init) ?? "unknown"))")
+                DispatchQueue.main.async {
+                    openMacrosConfigUI()
+                }
+                return writeAllBytes(fd: fd, data: outcome.responseData)
+            } catch {
+                log("control.sock failed to stage Micro-Approval Card for \(card.tool): \(error.localizedDescription)")
+                let errFrame = encodeRpcError(
+                    id: outcome.id,
+                    code: -32000,
+                    message: "failed to stage Micro-Approval Card: \(error.localizedDescription)"
+                )
+                return writeAllBytes(fd: fd, data: errFrame)
+            }
+        }
+    }
+}

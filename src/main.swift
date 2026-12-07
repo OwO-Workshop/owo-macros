@@ -1017,7 +1017,13 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
         openMacrosConfigUI()
         return false
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        controlSocketServer?.stop()
+    }
 }
+
+private var controlSocketServer: ControlSocketServer?
 
 // Register Carbon global hotkeys (zero Accessibility required for detection).
 var pressedSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -1055,6 +1061,31 @@ if let warning = initialConfig.warning {
     log("ignoring \(macrosDisplayPath): \(warning); using defaults (\(MacrosConfig.default.hopHotkey) / \(MacrosConfig.default.keypadProfile.rawValue))")
 }
 registerHotkeys(using: initialConfig.config)
+
+// Clean up control.sock on SIGINT / SIGTERM before exiting.
+_ = signal(SIGINT, SIG_IGN)
+let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+sigintSource.setEventHandler {
+    controlSocketServer?.stop()
+    exit(0)
+}
+sigintSource.resume()
+
+_ = signal(SIGTERM, SIG_IGN)
+let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+sigtermSource.setEventHandler {
+    controlSocketServer?.stop()
+    exit(0)
+}
+sigtermSource.resume()
+
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+let rpcServer = ControlSocketServer(version: appVersion)
+if rpcServer.start() {
+    controlSocketServer = rpcServer
+} else {
+    log("control.sock server failed to start; continuing hotkey daemon without RPC socket")
+}
 
 if !AXIsProcessTrusted() {
     log("no Accessibility permission yet; enable OwO Macros in System Settings so Macro keys can type")
