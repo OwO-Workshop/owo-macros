@@ -1,15 +1,21 @@
 # OwO Macros configuration (~/.config/owo/macros.toml)
 schema_version = 1
 
-[hotkeys]
-hop = "F13"
-macros = ["F16", "F17", "F18"]
+[macros]
+enabled = true
+keypad_profile = "owo-pad"
+hop_hotkey = "F13"
+mux_probe_timeout_ms = 500
+fallback_terminals = ["ghostty", "iterm2"]
 
-[[macros]]
+[macros.actions.f16]
+label = "New agent session"
 script = "examples/new-agent-session.sh"
 
-[[macros]]
+[macros.actions.f17]
+label = "Approve"
 type = "yes"
 
-[[macros]]
+[macros.actions.f18]
+label = "Reject"
 type = "no"

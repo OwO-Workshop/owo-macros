@@ -32,17 +32,22 @@ enum Tests {
         }
         let shippedToml = try? String(contentsOfFile: macrosPath, encoding: .utf8)
         let defaults = World(macrosToml: shippedToml, folder: ".", file: disk)
-        expect("default Action 1 starts a new agent session", decide(.action(1), defaults),
+        expect("default f16 starts a new agent session", decide(.slot(.f16), defaults),
                .script(runner: nil, path: "./examples/new-agent-session.sh"))
-        expect("default Action 2 types yes, no Return", decide(.action(2), defaults), .type("yes"))
-        expect("default Action 3 types no, no Return", decide(.action(3), defaults), .type("no"))
+        expect("default f17 types yes, no Return", decide(.slot(.f17), defaults), .type("yes"))
+        expect("default f18 types no, no Return", decide(.slot(.f18), defaults), .type("no"))
 
-        // Shipped macros.toml parses and round-trips byte-for-byte
+        // Shipped macros.toml parses per schemas/v1/macros.schema.json and round-trips byte-for-byte
         if let shippedToml {
             switch parseMacrosToml(shippedToml) {
             case .success(let parsed):
                 expect("shipped macros.toml has schema_version 1", parsed.schemaVersion, 1)
-                expect("shipped macros.toml has default hotkeys", parsed.hotkeys, .default)
+                expect("shipped macros.toml is enabled", parsed.enabled, true)
+                expect("shipped macros.toml uses owo-pad profile", parsed.keypadProfile, .owoPad)
+                expect("shipped macros.toml uses F13 hop_hotkey", parsed.hopHotkey, "F13")
+                expect("shipped macros.toml uses 500ms mux_probe_timeout_ms", parsed.muxProbeTimeoutMs, 500)
+                expect("shipped macros.toml uses [ghostty, iterm2] fallback_terminals",
+                       parsed.fallbackTerminals, [.ghostty, .iterm2])
                 expect("shipped macros.toml round-trips byte for byte", formatMacrosToml(parsed), shippedToml)
             case .failure(let err):
                 failed += 1
@@ -53,79 +58,324 @@ enum Tests {
             print("FAIL  could not read shipped macros.toml at \(macrosPath)")
         }
 
-        // TOML parsing, escaping, comments, literal strings, labels, and built-in actions
+        // Full schema parsing: all [macros] fields, escaping, literal strings, labels, run argv, macro_1..macro_8
         let customToml = #"""
         # User custom config
         schema_version = 1 # version 1
 
-        [hotkeys]
-        hop = "f14" # inline comment
-        macros = ["F17", 'F18', "f19"]
+        [macros]
+        enabled = true
+        keypad_profile = "wooting-uwu"
+        hop_hotkey = "f13" # normalized to uppercase
+        mux_probe_timeout_ms = 250
+        fallback_terminals = ["terminal", "ghostty", "iterm2"]
 
-        [[macros]]
-        label = "Focus attention"
-        action = "mux.focus_next_attention"
+        [macros.actions.macro_1]
+        label = "Run greeting"
+        run = ["/usr/bin/say", 'hello # world', "a\"b\\c"]
 
-        [[macros]]
+        [macros.actions.macro_2]
         type = "ünïcödé \"quotes\" back\\slash\ttab\nnew line"
 
-        [[macros]]
-        run = 'echo "hi" # not a comment'
+        [macros.actions.macro_6]
+        label = "Launch script"
+        script = "examples/new-agent-session.sh"
         """#
-        let expectedTomlConfig = MacrosConfig(
+        let expectedCustomConfig = MacrosConfig(
             schemaVersion: 1,
-            hotkeys: HotkeyConfig(hop: "F14", macros: ["F17", "F18", "F19"]),
-            macros: [
-                Entry(kind: .action, text: "mux.focus_next_attention"),
-                Entry(kind: .type, text: "ünïcödé \"quotes\" back\\slash\ttab\nnew line"),
-                Entry(kind: .run, text: #"echo "hi" # not a comment"#),
+            enabled: true,
+            keypadProfile: .wootingUwu,
+            hopHotkey: "F13",
+            muxProbeTimeoutMs: 250,
+            fallbackTerminals: [.terminal, .ghostty, .iterm2],
+            actions: [
+                .macro_1: MacroAction(label: "Run greeting", kind: .run(["/usr/bin/say", "hello # world", "a\"b\\c"])),
+                .macro_2: MacroAction(label: nil, kind: .type("ünïcödé \"quotes\" back\\slash\ttab\nnew line")),
+                .macro_6: MacroAction(label: "Launch script", kind: .script("examples/new-agent-session.sh")),
             ]
         )
-        expect("parseMacrosToml handles comments, escapes, literal strings, labels, and built-in actions",
-               parseMacrosToml(customToml), .success(expectedTomlConfig))
-        expect("formatMacrosToml round-trips complex config",
-               parseMacrosToml(formatMacrosToml(expectedTomlConfig)), .success(expectedTomlConfig))
-        expect("decide(.action(1)) on macros.toml returns .owoMuxNextAttention",
-               decide(.action(1), World(macrosToml: customToml)), .owoMuxNextAttention)
-        expect("decide(.action(2)) on macros.toml returns exact escaped text",
-               decide(.action(2), World(macrosToml: customToml)), .type("ünïcödé \"quotes\" back\\slash\ttab\nnew line"))
-        expect("decide(.action(3)) on macros.toml returns exact literal command",
-               decide(.action(3), World(macrosToml: customToml)), .run(#"echo "hi" # not a comment"#))
-        expect("decide(.action(4)) out of range on macros.toml returns nothing",
-               decide(.action(4), World(macrosToml: customToml)), nothing)
+        expect("parseMacrosToml parses full schema with wooting-uwu, run argv, and fallback_terminals",
+               parseMacrosToml(customToml), .success(expectedCustomConfig))
+        expect("formatMacrosToml round-trips complex schema config",
+               parseMacrosToml(formatMacrosToml(expectedCustomConfig)), .success(expectedCustomConfig))
+        expect("decide(.slot(.macro_1)) returns .run argv array",
+               decide(.slot(.macro_1), World(macrosToml: customToml)),
+               .run(["/usr/bin/say", "hello # world", "a\"b\\c"]))
+        expect("decide(.slot(.macro_2)) returns exact escaped text",
+               decide(.slot(.macro_2), World(macrosToml: customToml)),
+               .type("ünïcödé \"quotes\" back\\slash\ttab\nnew line"))
+        expect("decide(.slot(.macro_6)) resolves script",
+               decide(.slot(.macro_6), World(macrosToml: customToml, folder: ".", file: disk)),
+               .script(runner: nil, path: "./examples/new-agent-session.sh"))
+        expect("decide(.slot(.macro_3)) unbound slot returns nothing",
+               decide(.slot(.macro_3), World(macrosToml: customToml)), nothing)
 
-        // macros.toml validation errors
+        // Minimal valid schema (only required schema_version = 1) applies all schema defaults
+        expect("minimal schema_version = 1 applies defaults",
+               parseMacrosToml("schema_version = 1\n"), .success(.default))
+
+        // enabled = false disables both macro and hop dispatch and registers 0 Carbon hotkeys
+        let disabledToml = """
+        schema_version = 1
+
+        [macros]
+        enabled = false
+
+        [macros.actions.f16]
+        type = "yes"
+        """
+        expect("enabled = false disables macro dispatch",
+               decide(.slot(.f16), World(macrosToml: disabledToml)), nothing)
+        expect("enabled = false disables hop dispatch",
+               decide(.cycle, World(macrosToml: disabledToml, owoMuxLive: true, owoMuxHasAttention: true)), nothing)
+        if case .success(let disabledCfg) = parseMacrosToml(disabledToml) {
+            expect("enabled = false resolves to 0 Carbon hotkeys",
+                   resolveCarbonHotkeys(disabledCfg)?.count, 0)
+        } else {
+            failed += 1
+            print("FAIL  disabledToml should parse")
+        }
+
+        // Keypad profiles & macro_1..macro_8 Carbon hotkey resolution
+        let owoPadResolved = resolveCarbonHotkeys(.default)
+        expect("owo-pad default registers 4 bindings (F13 + F16-F18)", owoPadResolved?.count, 4)
+        expect("owo-pad default bindings are F13, F16, F17, F18",
+               owoPadResolved?.map(\.name), ["F13", "F16", "F17", "F18"])
+
+        let wootingCfg = MacrosConfig(keypadProfile: .wootingUwu)
+        let wootingResolved = resolveCarbonHotkeys(wootingCfg)
+        expect("wooting-uwu default registers 7 bindings (F13 + macro_1..macro_6)", wootingResolved?.count, 7)
+        expect("wooting-uwu default keys are F13, F14..F19",
+               wootingResolved?.map(\.name), ["F13", "F14", "F15", "F16", "F17", "F18", "F19"])
+
+        let custom8Toml = """
+        schema_version = 1
+
+        [macros]
+        keypad_profile = "custom"
+        hop_hotkey = "F13"
+
+        [macros.actions.macro_1]
+        type = "1"
+        [macros.actions.macro_2]
+        type = "2"
+        [macros.actions.macro_3]
+        type = "3"
+        [macros.actions.macro_4]
+        type = "4"
+        [macros.actions.macro_5]
+        type = "5"
+        [macros.actions.macro_6]
+        type = "6"
+        [macros.actions.macro_7]
+        type = "7"
+        [macros.actions.macro_8]
+        type = "8"
+        """
+        if case .success(let custom8Cfg) = parseMacrosToml(custom8Toml) {
+            let resolved8 = resolveCarbonHotkeys(custom8Cfg)
+            expect("custom profile with macro_1..macro_8 registers 9 bindings", resolved8?.count, 9)
+            expect("decide(.slot(.macro_8)) returns type 8",
+                   decide(.slot(.macro_8), World(macrosToml: custom8Toml)), .type("8"))
+        } else {
+            failed += 1
+            print("FAIL  custom8Toml failed to parse")
+        }
+
+        // Schema validation errors
+        expect("macros.toml requires schema_version",
+               parseMacrosToml("[macros]\nenabled = true\n"), .failure(.missingSchemaVersion))
         expect("macros.toml rejects unsupported schema_version",
                parseMacrosToml("schema_version = 2\n"), .failure(.unsupportedSchemaVersion(2)))
+        expect("macros.toml rejects unknown root key",
+               parseMacrosToml("schema_version = 1\nfoo = \"bar\"\n"), .failure(.invalidLine(2)))
         expect("macros.toml rejects unknown section",
-               parseMacrosToml("[unknown]\nfoo = \"bar\"\n"), .failure(.invalidLine(1)))
-        expect("macros.toml rejects invalid hotkey collision",
-               parseMacrosToml("[hotkeys]\nhop = \"F16\"\nmacros = [\"F16\", \"F17\", \"F18\"]\n"),
-               .failure(.invalidHotkeys(.duplicateBindings(["F16"]))))
-        expect("macros.toml rejects macro with two action keys",
-               parseMacrosToml("[[macros]]\ntype = \"a\"\nrun = \"b\"\n"),
-               .failure(.invalidMacroEntry(1, "must define exactly one of type, run, script, or action")))
-        expect("macros.toml rejects empty macro table",
-               parseMacrosToml("[[macros]]\nlabel = \"empty\"\n"),
-               .failure(.invalidMacroEntry(1, "must define one of type, run, script, or action")))
-        expect("macros.toml rejects unknown built-in action",
-               parseMacrosToml("[[macros]]\naction = \"mux.bogus\"\n"),
-               .failure(.invalidMacroEntry(1, "unknown built-in action \"mux.bogus\"")))
+               parseMacrosToml("schema_version = 1\n[unknown]\nfoo = \"bar\"\n"), .failure(.invalidLine(2)))
+        expect("macros.toml rejects unknown key in [macros]",
+               parseMacrosToml("schema_version = 1\n[macros]\nextra = true\n"), .failure(.invalidLine(3)))
+        expect("macros.toml rejects invalid keypad_profile",
+               parseMacrosToml("schema_version = 1\n[macros]\nkeypad_profile = \"stream-deck\"\n"),
+               .failure(.invalidField("keypad_profile must be one of owo-pad, wooting-uwu, custom")))
+        expect("macros.toml rejects mux_probe_timeout_ms below 50",
+               parseMacrosToml("schema_version = 1\n[macros]\nmux_probe_timeout_ms = 49\n"),
+               .failure(.invalidField("mux_probe_timeout_ms must be between 50 and 2000")))
+        expect("macros.toml rejects mux_probe_timeout_ms above 2000",
+               parseMacrosToml("schema_version = 1\n[macros]\nmux_probe_timeout_ms = 2001\n"),
+               .failure(.invalidField("mux_probe_timeout_ms must be between 50 and 2000")))
+        expect("macros.toml accepts mux_probe_timeout_ms bounds 50 and 2000",
+               parseMacrosToml("schema_version = 1\n[macros]\nmux_probe_timeout_ms = 50\n").map(\.muxProbeTimeoutMs),
+               .success(50))
+        expect("macros.toml accepts mux_probe_timeout_ms upper bound 2000",
+               parseMacrosToml("schema_version = 1\n[macros]\nmux_probe_timeout_ms = 2000\n").map(\.muxProbeTimeoutMs),
+               .success(2000))
+        expect("macros.toml rejects unknown fallback_terminal",
+               parseMacrosToml("schema_version = 1\n[macros]\nfallback_terminals = [\"kitty\"]\n"),
+               .failure(.invalidField("fallback_terminals entries must be iterm2, ghostty, or terminal")))
+        expect("macros.toml rejects duplicate fallback_terminals",
+               parseMacrosToml("schema_version = 1\n[macros]\nfallback_terminals = [\"ghostty\", \"ghostty\"]\n"),
+               .failure(.invalidField("fallback_terminals must not contain duplicates")))
+        expect("macros.toml rejects invalid slot name f15",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f15]\ntype = \"x\"\n"),
+               .failure(.invalidSlot(2, "f15")))
+        expect("macros.toml rejects invalid slot name macro_9",
+               parseMacrosToml("schema_version = 1\n[macros.actions.macro_9]\ntype = \"x\"\n"),
+               .failure(.invalidSlot(2, "macro_9")))
+        expect("macros.toml rejects action with two action keys",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\ntype = \"a\"\nscript = \"b.sh\"\n"),
+               .failure(.invalidAction(.f16, "must define exactly one of type, run, or script")))
+        expect("macros.toml rejects empty action table",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nlabel = \"empty\"\n"),
+               .failure(.invalidAction(.f16, "must define one of type, run, or script")))
+        expect("macros.toml rejects string run (must be argv array)",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nrun = \"say hi\"\n"),
+               .failure(.invalidArray(3)))
+        expect("macros.toml rejects empty run array",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nrun = []\n"),
+               .failure(.invalidAction(.f16, "run must contain 1..32 non-empty strings (max 512 chars each)")))
+        expect("macros.toml rejects empty type string",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\ntype = \"\"\n"),
+               .failure(.invalidAction(.f16, "type must be 1..1024 characters")))
+        expect("macros.toml rejects unknown key inside action",
+               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\ntype = \"ok\"\naction = \"mux.focus_next_attention\"\n"),
+               .failure(.invalidAction(.f16, "unknown key \"action\"")))
+        expect("macros.toml rejects hop_hotkey colliding with owo-pad f16",
+               parseMacrosToml("schema_version = 1\n[macros]\nhop_hotkey = \"F16\"\n"),
+               .failure(.duplicateBindings(["F16"])))
 
-        // Legacy JSON -> TOML migration
+        // Legacy migration: hardware.toml [macros] -> canonical macros.toml
+        let legacyHardwareToml = """
+        schema_version = 1
+
+        [pad]
+        layer_count = 4
+
+        [macros]
+        enabled = true
+        keypad_profile = "wooting-uwu"
+        hop_hotkey = "F13"
+        mux_probe_timeout_ms = 350
+        fallback_terminals = ["terminal", "ghostty"]
+
+        [macros.actions.macro_1]
+        label = "New session"
+        script = "examples/new-claude-session.sh"
+
+        [macros.actions.macro_2]
+        type = "yes"
+
+        [[layers]]
+        name = "base"
+
+        [serial]
+        port = "/dev/cu.usbmodem1"
+        """
+        if case .success(let hwMigrated) = migrateLegacyHardwareToml(legacyHardwareToml) {
+            expect("migrateLegacyHardwareToml produces schema-valid MacrosConfig (stopping at [[layers]])",
+                   parseMacrosToml(hwMigrated),
+                   .success(MacrosConfig(
+                       schemaVersion: 1,
+                       enabled: true,
+                       keypadProfile: .wootingUwu,
+                       hopHotkey: "F13",
+                       muxProbeTimeoutMs: 350,
+                       fallbackTerminals: [.terminal, .ghostty],
+                       actions: [
+                           .macro_1: MacroAction(label: "New session", kind: .script("examples/new-agent-session.sh")),
+                           .macro_2: MacroAction(label: nil, kind: .type("yes")),
+                       ]
+                   )))
+        } else {
+            failed += 1
+            print("FAIL  migrateLegacyHardwareToml failed")
+        }
+        expect("migrateLegacyHardwareToml returns .noMacrosSection when hardware.toml has no [macros]",
+               migrateLegacyHardwareToml("schema_version = 1\n[pad]\nlayer_count = 4\n"),
+               .failure(.noMacrosSection))
+
+        // Legacy migration with 4-6 entries maps to macro_1..macro_N with wooting-uwu profile (no F17/F18 collision)
+        let legacyFourJSON = #"[{"type": "a"}, {"type": "b"}, {"type": "c"}, {"type": "d"}]"#
+        if case .success(let fourToml) = migrateLegacyJsonToToml(actionsText: legacyFourJSON, hotkeysText: nil) {
+            expect("migrateLegacyJsonToToml migrates 4 entries to macro_1..macro_4 on wooting-uwu",
+                   parseMacrosToml(fourToml),
+                   .success(MacrosConfig(
+                       schemaVersion: 1,
+                       enabled: true,
+                       keypadProfile: .wootingUwu,
+                       hopHotkey: "F13",
+                       muxProbeTimeoutMs: 500,
+                       fallbackTerminals: [.ghostty, .iterm2],
+                       actions: [
+                           .macro_1: MacroAction(label: nil, kind: .type("a")),
+                           .macro_2: MacroAction(label: nil, kind: .type("b")),
+                           .macro_3: MacroAction(label: nil, kind: .type("c")),
+                           .macro_4: MacroAction(label: nil, kind: .type("d")),
+                       ]
+                   )))
+        } else {
+            failed += 1
+            print("FAIL  migrateLegacyJsonToToml failed on 4 entries")
+        }
+        expect("migrateLegacyMacrosToml rejects entry with both type and run",
+               migrateLegacyMacrosToml("schema_version = 1\n[[macros]]\ntype = \"a\"\nrun = \"b\"\n"),
+               .failure(.unsupportedEntry(1)))
+
+        // Legacy migration: old [hotkeys] + [[macros]] macros.toml -> canonical schema
+        let oldMacrosToml = """
+        schema_version = 1
+
+        [hotkeys]
+        hop = "F15"
+        macros = ["F16", "F17", "F18"]
+
+        [[macros]]
+        label = "Start"
+        script = "examples/new-claude-session.sh"
+
+        [[macros]]
+        type = "yes"
+
+        [[macros]]
+        run = "say owo"
+        """
+        if case .success(let migratedOldToml) = migrateLegacyMacrosToml(oldMacrosToml) {
+            expect("migrateLegacyMacrosToml migrates [hotkeys] + [[macros]] to canonical schema",
+                   parseMacrosToml(migratedOldToml),
+                   .success(MacrosConfig(
+                       schemaVersion: 1,
+                       enabled: true,
+                       keypadProfile: .owoPad,
+                       hopHotkey: "F15",
+                       muxProbeTimeoutMs: 500,
+                       fallbackTerminals: [.ghostty, .iterm2],
+                       actions: [
+                           .f16: MacroAction(label: "Start", kind: .script("examples/new-agent-session.sh")),
+                           .f17: MacroAction(label: nil, kind: .type("yes")),
+                           .f18: MacroAction(label: nil, kind: .run(["/bin/sh", "-c", "say owo"])),
+                       ]
+                   )))
+        } else {
+            failed += 1
+            print("FAIL  migrateLegacyMacrosToml failed")
+        }
+
+        // Legacy JSON -> canonical TOML migration
         let legacyDefaultJSON = "[\n  {\"script\": \"examples/new-claude-session.sh\"},\n  {\"type\": \"yes\"},\n  {\"type\": \"no\"}\n]\n"
         let legacyHotkeys = #"{"hop": "F15", "macros": ["F16", "F19", "F20"]}"#
         let migratedResult = migrateLegacyJsonToToml(actionsText: legacyDefaultJSON, hotkeysText: legacyHotkeys)
         if case .success(let tomlText) = migratedResult {
-            expect("migrateLegacyJsonToToml produces valid MacrosConfig with migrated script and hotkeys",
+            expect("migrateLegacyJsonToToml produces schema-valid MacrosConfig with migrated script and hop",
                    parseMacrosToml(tomlText),
                    .success(MacrosConfig(
                        schemaVersion: 1,
-                       hotkeys: HotkeyConfig(hop: "F15", macros: ["F16", "F19", "F20"]),
-                       macros: [
-                           Entry(kind: .script, text: "examples/new-agent-session.sh"),
-                           Entry(kind: .type, text: "yes"),
-                           Entry(kind: .type, text: "no"),
+                       enabled: true,
+                       keypadProfile: .owoPad,
+                       hopHotkey: "F15",
+                       muxProbeTimeoutMs: 500,
+                       fallbackTerminals: [.ghostty, .iterm2],
+                       actions: [
+                           .f16: MacroAction(label: nil, kind: .script("examples/new-agent-session.sh")),
+                           .f17: MacroAction(label: nil, kind: .type("yes")),
+                           .f18: MacroAction(label: nil, kind: .type("no")),
                        ]
                    )))
         } else {
@@ -140,10 +390,10 @@ enum Tests {
         }
 
         // Legacy JSON fallback in decide(_:_:) when macrosToml is nil
-        let mine = World(actions: #"[{"run": "say owo"}, {"type": "ünïcödé ok"}, {"type": ""}, {"type": "a fourth one is ignored"}]"#)
-        expect("legacy fallback run", decide(.action(1), mine), .run("say owo"))
-        expect("legacy fallback type arrives exactly", decide(.action(2), mine), .type("ünïcödé ok"))
-        expect("legacy fallback type nothing at all", decide(.action(3), mine), .type(""))
+        let mine = World(actions: #"[{"run": "say owo"}, {"type": "ünïcödé ok"}, {"type": "ok"}]"#)
+        expect("legacy fallback run", decide(.slot(.f16), mine), .run(["/bin/sh", "-c", "say owo"]))
+        expect("legacy fallback type arrives exactly", decide(.slot(.f17), mine), .type("ünïcödé ok"))
+        expect("legacy fallback f18", decide(.slot(.f18), mine), .type("ok"))
 
         // Script actions on a fake disk
         let files: [String: File] = [
@@ -156,7 +406,7 @@ enum Tests {
             "/h/bin/tool": .executable,
         ]
         func script(_ path: String) -> Effect {
-            decide(.action(1), World(actions: #"[{"script": "\#(path)"}]"#, folder: "/h/.config/owo", home: "/h", file: { files[$0] ?? .missing }))
+            decide(.slot(.f16), World(actions: #"[{"script": "\#(path)"}]"#, folder: "/h/.config/owo", home: "/h", file: { files[$0] ?? .missing }))
         }
         expect("script: relative from config folder", script("examples/new.sh"), .script(runner: nil, path: "/h/.config/owo/examples/new.sh"))
         expect("script: ~/ resolves to home", script("~/code/plain.sh"), .script(runner: "/bin/sh", path: "/h/code/plain.sh"))
@@ -173,11 +423,11 @@ enum Tests {
         expect("script: empty path", script(""), nothing)
         expect("script: rejects path traversal", script("../secret.sh"), nothing)
         expect("script: rejects embedded traversal", script("examples/../../secret.sh"), nothing)
-        expect("script: rejects NUL byte", decide(.action(1), World(actions: #"[{"script": "a\u0000b.sh"}]"#, folder: "/h/.config/owo", home: "/h", file: { _ in .executable })), nothing)
-        expect("script: rejects newline in path", decide(.action(1), World(actions: #"[{"script": "a\nb.sh"}]"#, folder: "/h/.config/owo", home: "/h", file: { _ in .executable })), nothing)
+        expect("script: rejects NUL byte", decide(.slot(.f16), World(actions: #"[{"script": "a\u0000b.sh"}]"#, folder: "/h/.config/owo", home: "/h", file: { _ in .executable })), nothing)
+        expect("script: rejects newline in path", decide(.slot(.f16), World(actions: #"[{"script": "a\nb.sh"}]"#, folder: "/h/.config/owo", home: "/h", file: { _ in .executable })), nothing)
 
         // Missing file message points to ~/.config/owo/macros.toml
-        let missingEffect = decide(.action(1), World(macrosToml: nil, actions: nil))
+        let missingEffect = decide(.slot(.f16), World(macrosToml: nil, actions: nil))
         expect("missing config file", missingEffect, nothing)
         if case .nothing(let reason) = missingEffect {
             expect("missing config message names ~/.config/owo/macros.toml", reason.contains("~/.config/owo/macros.toml"), true)
@@ -194,7 +444,7 @@ enum Tests {
             ("object instead of a list", #"{"type": "yes"}"#),
             ("just a string", #""yes""#),
         ] {
-            expect("malformed: \(name)", decide(.action(1), World(actions: text)), nothing)
+            expect("malformed: \(name)", decide(.slot(.f16), World(actions: text)), nothing)
         }
 
         // Malformed legacy JSON entries
@@ -208,16 +458,15 @@ enum Tests {
             ("null", "[null]"),
             ("empty object", "[{}]"),
         ] {
-            expect("malformed entry: \(name)", decide(.action(1), World(actions: text)), nothing)
+            expect("malformed entry: \(name)", decide(.slot(.f16), World(actions: text)), nothing)
         }
 
-        // Out of range
+        // Out of range on legacy JSON
         let one = World(actions: #"[{"type": "yes"}]"#)
-        expect("only one entry, Action 1 still works", decide(.action(1), one), .type("yes"))
-        expect("only one entry, Action 2 does nothing", decide(.action(2), one), nothing)
-        expect("only one entry, Action 3 does nothing", decide(.action(3), one), nothing)
-        expect("empty list", decide(.action(1), World(actions: "[]")), nothing)
-        expect("Action 0 does nothing", decide(.action(0), defaults), nothing)
+        expect("only one entry, f16 still works", decide(.slot(.f16), one), .type("yes"))
+        expect("only one entry, f17 does nothing", decide(.slot(.f17), one), nothing)
+        expect("only one entry, f18 does nothing", decide(.slot(.f18), one), nothing)
+        expect("empty list", decide(.slot(.f16), World(actions: "[]")), nothing)
 
         // Legacy JSON migration rewrites all shipped example script paths and preserves custom scripts
         let legacyMixed = "[\n  {\"script\": \"examples/scratch-claude.sh\"},\n  {\"script\": \"examples/new-claude-session.applescript\"},\n  {\"script\": \"scripts/custom.sh\"}\n]\n"
@@ -226,11 +475,15 @@ enum Tests {
                    parseMacrosToml(mixedToml),
                    .success(MacrosConfig(
                        schemaVersion: 1,
-                       hotkeys: .default,
-                       macros: [
-                           Entry(kind: .script, text: "examples/scratch-agent.sh"),
-                           Entry(kind: .script, text: "examples/new-agent-session.applescript"),
-                           Entry(kind: .script, text: "scripts/custom.sh"),
+                       enabled: true,
+                       keypadProfile: .owoPad,
+                       hopHotkey: "F13",
+                       muxProbeTimeoutMs: 500,
+                       fallbackTerminals: [.ghostty, .iterm2],
+                       actions: [
+                           .f16: MacroAction(label: nil, kind: .script("examples/scratch-agent.sh")),
+                           .f17: MacroAction(label: nil, kind: .script("examples/new-agent-session.applescript")),
+                           .f18: MacroAction(label: nil, kind: .script("scripts/custom.sh")),
                        ]
                    )))
         } else {
@@ -262,10 +515,11 @@ enum Tests {
         expect("owo-mux focus result true", parseOwoMuxFocusResult(Data(#"{"jsonrpc":"2.0","id":1,"result":{"focused":true}}"#.utf8)), true)
         expect("owo-mux focus result false", parseOwoMuxFocusResult(Data(#"{"jsonrpc":"2.0","id":1,"result":{"focused":false}}"#.utf8)), false)
 
-        // Hop: OwO Mux-first routing and fallback to iTerm2 / Ghostty
-        let iterm = "com.googlecode.iterm2", ghostty = "com.mitchellh.ghostty", safari = "com.apple.Safari"
+        // Hop: OwO Mux-first routing and fallback_terminals ordering (default: ghostty -> iterm2, plus Apple terminal)
+        let iterm = "com.googlecode.iterm2", ghostty = "com.mitchellh.ghostty", terminal = "com.apple.Terminal", safari = "com.apple.Safari"
         func focus(_ id: String) -> Effect { .focus(app: iterm, session: id) }
         func ghost(_ id: String) -> Effect { .focus(app: ghostty, session: id) }
+        func appleTerm(_ id: String) -> Effect { .focus(app: terminal, session: id) }
         func session(_ window: String, _ tab: Int, _ pane: Int, _ id: String, _ flags: String = "") -> String {
             ["session", window, "\(tab)", "\(pane)", id, flags].joined(separator: "\t")
         }
@@ -305,14 +559,39 @@ enum Tests {
             session("tab-group-600003a1e540", 1, 2, "G2"),
             session("tab-group-600003a1e540", 1, 1, "G1"),
         ]
-        expect("both, in iTerm2: last iTerm2 Session E on to ghostty G1",
-               decide(.cycle, World(listings: [iterm: listing(windows, current: "E"), ghostty: listing(ghosts, current: "G3")], frontmost: iterm)),
-               ghost("G1"))
-        expect("both, in ghostty: wraps from G4 back to iTerm2 A",
+        // Default fallback_terminals order is ["ghostty", "iterm2"]
+        expect("default order [ghostty, iterm2]: last ghostty G4 wraps to iTerm2 A",
                decide(.cycle, World(listings: [iterm: listing(windows, current: "C"), ghostty: listing(ghosts, current: "G4")], frontmost: ghostty)),
                focus("A"))
+        expect("default order [ghostty, iterm2]: last iTerm2 E wraps back to ghostty G1",
+               decide(.cycle, World(listings: [iterm: listing(windows, current: "E"), ghostty: listing(ghosts, current: "G3")], frontmost: iterm)),
+               ghost("G1"))
+        expect("default order [ghostty, iterm2]: from Safari with no lastTerminal focuses ghostty G1 first",
+               decide(.cycle, World(listings: [iterm: listing(windows), ghostty: listing(ghosts)], frontmost: safari)),
+               ghost("G1"))
 
-        // Configurable hotkeys & Carbon resolution
+        // Custom fallback_terminals order including Apple Terminal (com.apple.Terminal)
+        let appleTerms = [
+            session("100", 1, 1, "100:1"),
+            session("100", 2, 1, "100:2"),
+        ]
+        let terminalFirstToml = """
+        schema_version = 1
+
+        [macros]
+        fallback_terminals = ["terminal", "iterm2"]
+        """
+        expect("custom fallback_terminals [terminal, iterm2] from Safari focuses Apple Terminal first",
+               decide(.cycle, World(macrosToml: terminalFirstToml, listings: [terminal: listing(appleTerms), iterm: listing(windows)], frontmost: safari)),
+               appleTerm("100:1"))
+        expect("custom fallback_terminals [terminal, iterm2] cycles Terminal 100:2 to iTerm2 A",
+               decide(.cycle, World(macrosToml: terminalFirstToml, listings: [terminal: listing(appleTerms, current: "100:2"), iterm: listing(windows)], frontmost: terminal)),
+               focus("A"))
+        expect("custom fallback_terminals [terminal, iterm2] ignores unconfigured ghostty",
+               decide(.cycle, World(macrosToml: terminalFirstToml, listings: [ghostty: listing(ghosts)], frontmost: safari)),
+               nothing)
+
+        // Virtual keycodes & legacy hotkeys.json parsing
         expect("default hotkeys are F13 + F16-F18", HotkeyConfig.default,
                HotkeyConfig(hop: "F13", macros: ["F16", "F17", "F18"]))
         expect("missing hotkeys.json defaults cleanly", parseHotkeyConfig(nil), .success(.default))
@@ -320,8 +599,6 @@ enum Tests {
                .failure(.duplicateBindings(["F16"])))
         expect("virtualKeyCode F13", virtualKeyCode(for: "F13"), UInt32(105))
         expect("virtualKeyCode rejects F21", virtualKeyCode(for: "F21"), nil)
-        let resolvedDefault = resolveCarbonHotkeys(.default)
-        expect("resolveCarbonHotkeys returns 4 bindings for default", resolvedDefault?.count, 4)
 
         // dock-window CLI argument parser
         expect("parseDockWindowArgs accepts --pid and --session-id",

@@ -1,5 +1,5 @@
 // OwO Macros headless macOS daemon: registers Carbon global hotkeys, probes OwO Mux over its local
-// Unix socket, falls back to iTerm2/Ghostty AppleScript, and runs user-configured local macros.
+// Unix socket, falls back to Ghostty/iTerm2/Terminal AppleScript, and runs user-configured local macros.
 // Zero native settings windows, zero menu-bar status items, zero network calls.
 import AppKit
 import Carbon.HIToolbox
@@ -9,6 +9,8 @@ import ServiceManagement
 let owoFolder = NSString(string: "~/.config/owo").expandingTildeInPath
 let legacyUwuFolder = NSString(string: "~/.config/uwu").expandingTildeInPath
 let macrosFile = owoFolder + "/macros.toml"
+let legacyMacrosBackupFile = owoFolder + "/macros.toml.legacy.bak"
+let legacyHardwareFile = owoFolder + "/hardware.toml"
 let legacyActionsFile = owoFolder + "/actions.json"
 let legacyHotkeysFile = owoFolder + "/hotkeys.json"
 let legacyBundleIDs = ["dev.constdecimalserrno.owo-helper", "dev.constdecimalserrno.uwu"]
@@ -17,7 +19,7 @@ let owoMuxSocketCandidates = [
     NSString(string: "~/Library/Application Support/owo-mux/control.sock").expandingTildeInPath,
 ]
 let owoHotKeySignature: OSType = 0x6F77_6F21 // "owo!"
-let owoMuxTimeoutMs: Int32 = 500
+let owoMuxTimeoutMs: Int32 = Int32(defaultMuxProbeTimeoutMs)
 let maxConfigFileBytes = 1_048_576
 let maxHotkeysFileBytes = 65_536
 
@@ -198,13 +200,60 @@ func writePrivateFile(_ content: String, to path: String) throws {
     renamed = true
 }
 
-/// Non-destructively migrates legacy `~/.config/owo/actions.json` (+ `hotkeys.json`) or `~/.config/uwu/`
-/// to `~/.config/owo/macros.toml` (`0600`) on first launch.
+/// Non-destructively migrates legacy `[hotkeys]`/`[[macros]]` `macros.toml`, `~/.config/owo/hardware.toml` `[macros]`,
+/// `~/.config/owo/actions.json` (+ `hotkeys.json`), or `~/.config/uwu/` to schema-compliant `~/.config/owo/macros.toml` (`0600`).
 func migrateLegacyConfigIfNeeded() {
     let fm = FileManager.default
-    guard !fm.fileExists(atPath: macrosFile), !isSymlink(macrosFile) else { return }
+    if fm.fileExists(atPath: macrosFile) || isSymlink(macrosFile) {
+        guard !isSymlink(macrosFile),
+              case .loaded(let existingRaw) = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath) else {
+            return
+        }
+        if case .success = parseMacrosToml(existingRaw) {
+            return
+        }
+        switch migrateLegacyMacrosToml(existingRaw) {
+        case .success(let migrated):
+            do {
+                if !fm.fileExists(atPath: legacyMacrosBackupFile), !isSymlink(legacyMacrosBackupFile) {
+                    try writePrivateFile(existingRaw, to: legacyMacrosBackupFile)
+                }
+                try writePrivateFile(migrated, to: macrosFile)
+                log("migrated legacy [hotkeys]/[[macros]] \(macrosDisplayPath) to schema v1 (backup at macros.toml.legacy.bak)")
+            } catch {
+                log("couldn't migrate legacy \(macrosDisplayPath): \(error.localizedDescription)")
+            }
+        case .failure(let reason):
+            log("skipped migrating legacy \(macrosDisplayPath): \(reason)")
+        }
+        return
+    }
 
-    // 1. Prefer legacy ~/.config/owo/actions.json (+ optional hotkeys.json).
+    // 1. Prefer legacy ~/.config/owo/hardware.toml [macros] section.
+    switch readBoundedFile(at: legacyHardwareFile, displayPath: legacyHardwareDisplayPath) {
+    case .loaded(let hardwareRaw):
+        switch migrateLegacyHardwareToml(hardwareRaw) {
+        case .success(let toml):
+            do {
+                try writePrivateFile(toml, to: macrosFile)
+                log("migrated \(legacyHardwareDisplayPath) [macros] to \(macrosDisplayPath) (0600)")
+                return
+            } catch {
+                log("couldn't write migrated \(macrosDisplayPath): \(error.localizedDescription)")
+                return
+            }
+        case .failure(.noMacrosSection):
+            break
+        case .failure(let reason):
+            log("skipped migrating \(legacyHardwareDisplayPath) [macros]: \(reason)")
+        }
+    case .unusable(let reason):
+        log("skipped migrating \(legacyHardwareDisplayPath): \(reason)")
+    case .missing:
+        break
+    }
+
+    // 2. Fall back to legacy ~/.config/owo/actions.json (+ optional hotkeys.json).
     switch readBoundedFile(at: legacyActionsFile, displayPath: actionsDisplayPath) {
     case .loaded(let actionsRaw):
         let hotkeysRaw: String?
@@ -234,7 +283,7 @@ func migrateLegacyConfigIfNeeded() {
         break
     }
 
-    // 2. Fall back to legacy ~/.config/uwu/actions.json (+ custom scripts/).
+    // 3. Fall back to legacy ~/.config/uwu/actions.json (+ custom scripts/).
     guard !isSymlink(legacyUwuFolder) else { return }
     let legacyUwuActions = legacyUwuFolder + "/actions.json"
     switch readBoundedFile(at: legacyUwuActions, displayPath: "~/.config/uwu/actions.json") {
@@ -371,20 +420,20 @@ do {
     log("couldn't initialize ~/.config/owo: \(error.localizedDescription)")
 }
 
-// Active global hotkey registrations (loaded from ~/.config/owo/macros.toml, falling back to hotkeys.json or defaults).
+// Active global hotkey registrations and config loaded from `~/.config/owo/macros.toml`.
 var registeredKeys: [(code: UInt32, name: String, key: Key)] = []
 private var registeredHotKeyRefs: [EventHotKeyRef] = []
-private var lastHotkeyConfigState: ConfigFileRead = .missing
-private var lastAppliedHotkeys: HotkeyConfig? = nil
+private var lastConfigFileState: ConfigFileRead = .missing
+private var activeConfig: MacrosConfig = .default
 
-/// Reads and validates hotkey bindings from `~/.config/owo/macros.toml` (falling back to legacy `hotkeys.json`).
-func loadHotkeyConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: HotkeyConfig, warning: String?, fileState: ConfigFileRead) {
+/// Reads and validates `~/.config/owo/macros.toml` (falling back to legacy `hotkeys.json` or defaults).
+func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
     let tomlState = prefetchedToml ?? readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
     switch tomlState {
     case .loaded(let content):
         switch parseMacrosToml(content) {
         case .success(let config):
-            return (config.hotkeys, nil, tomlState)
+            return (config, nil, tomlState)
         case .failure(let error):
             return (.default, error.description, tomlState)
         }
@@ -399,8 +448,15 @@ func loadHotkeyConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config:
             return (.default, reason, hkState)
         case .loaded(let content):
             switch parseHotkeyConfig(content) {
-            case .success(let config):
-                return (config, nil, hkState)
+            case .success(let hk):
+                var cfg = MacrosConfig.default
+                cfg.hopHotkey = hk.hop
+                switch validateMacrosConfig(cfg) {
+                case .success(let valid):
+                    return (valid, nil, hkState)
+                case .failure(let error):
+                    return (.default, error.description, hkState)
+                }
             case .failure(let error):
                 return (.default, error.description, hkState)
             }
@@ -409,7 +465,7 @@ func loadHotkeyConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config:
 }
 
 /// Replaces all active Carbon global hotkey registrations for `config`.
-func registerHotkeys(using config: HotkeyConfig) {
+func registerHotkeys(using config: MacrosConfig) {
     guard let bindings = resolveCarbonHotkeys(config) else {
         log("refusing invalid hotkey config")
         return
@@ -423,7 +479,12 @@ func registerHotkeys(using config: HotkeyConfig) {
     }
     registeredHotKeyRefs.removeAll()
     registeredKeys = bindings
-    lastAppliedHotkeys = HotkeyConfig(hop: bindings[0].name, macros: Array(bindings.dropFirst().map(\.name)))
+    activeConfig = config
+
+    if bindings.isEmpty {
+        log("macros disabled in \(macrosDisplayPath); unregistered global hotkeys")
+        return
+    }
 
     for (index, entry) in registeredKeys.enumerated() {
         for modifiers in [0, controlKey, optionKey, shiftKey, cmdKey] {
@@ -439,18 +500,36 @@ func registerHotkeys(using config: HotkeyConfig) {
     }
 }
 
-/// Reloads hotkey bindings if `~/.config/owo/macros.toml` changed externally and `[hotkeys]` actually changed.
-func reloadHotkeysIfConfigChanged(prefetchedToml: ConfigFileRead? = nil) {
-    let loaded = loadHotkeyConfigFromDisk(prefetchedToml: prefetchedToml)
-    guard loaded.fileState != lastHotkeyConfigState else { return }
-    lastHotkeyConfigState = loaded.fileState
+/// Compares two resolved Carbon binding arrays for equality.
+private func bindingsEqual(
+    _ lhs: [(code: UInt32, name: String, key: Key)],
+    _ rhs: [(code: UInt32, name: String, key: Key)]
+) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    for (a, b) in zip(lhs, rhs) {
+        if a.code != b.code || a.name != b.name || a.key != b.key { return false }
+    }
+    return true
+}
+
+/// Reloads active config and Carbon hotkeys if `~/.config/owo/macros.toml` changed externally.
+func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
+    if let prefetchedToml, prefetchedToml != .missing, prefetchedToml == lastConfigFileState {
+        return
+    }
+    let loaded = loadConfigFromDisk(prefetchedToml: prefetchedToml)
+    guard loaded.fileState != lastConfigFileState else { return }
+    lastConfigFileState = loaded.fileState
     if let warning = loaded.warning {
         log("ignoring invalid config reload: \(warning)")
         return
     }
-    guard loaded.config != lastAppliedHotkeys else { return }
+    activeConfig = loaded.config
+    guard let nextBindings = resolveCarbonHotkeys(loaded.config),
+          !bindingsEqual(registeredKeys, nextBindings) else { return }
     registerHotkeys(using: loaded.config)
-    log("reloaded hotkeys (hop=\(loaded.config.hop), macros=\(loaded.config.macros.joined(separator: ",")))")
+    let boundNames = nextBindings.map(\.name).joined(separator: ",")
+    log("reloaded config (profile=\(loaded.config.keypadProfile.rawValue), enabled=\(loaded.config.enabled), keys=\(boundNames))")
 }
 
 /// Verifies `path` is a non-symlink `0600` Unix domain socket owned by the current UID in a safe owned directory.
@@ -498,7 +577,7 @@ func waitSocket(_ fd: Int32, events: Int16, until deadline: DispatchTime) -> Boo
 }
 
 /// Sends one newline-delimited JSON-RPC 2.0 request to OwO Mux's local `control.sock` within a strict total timeout.
-func owoMuxRequest(_ jsonLine: String) -> Data? {
+func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Data? {
     let socketPath = resolveOwoMuxSocketPath()
     guard isSafeLocalSocket(socketPath) else { return nil }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -522,7 +601,7 @@ func owoMuxRequest(_ jsonLine: String) -> Data? {
         }
     }
 
-    let deadline = DispatchTime.now() + .milliseconds(Int(owoMuxTimeoutMs))
+    let deadline = DispatchTime.now() + .milliseconds(Int(timeoutMs))
     let connectRC = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
             Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -580,16 +659,16 @@ func owoMuxRequest(_ jsonLine: String) -> Data? {
     return nil
 }
 
-/// Probes OwO Mux over `control.sock` within `<= 500 ms` to detect open sessions and `needs_attention` state.
-func probeOwoMux() -> (live: Bool, hasAttention: Bool) {
+/// Probes OwO Mux over `control.sock` within configured `timeoutMs` (`50..2000`, default `500 ms`).
+func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttention: Bool) {
     let request = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"list_sessions","arguments":{}}}"#
-    guard let reply = owoMuxRequest(request) else { return (false, false) }
+    guard let reply = owoMuxRequest(request, timeoutMs: timeoutMs) else { return (false, false) }
     return parseOwoMuxSessionsResponse(reply, expectedId: 1)
 }
 
-func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true) {
+func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) {
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"focus_next_attention","arguments":{}}}"#
-    guard let reply = owoMuxRequest(req) else {
+    guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
         log("owo-mux focus_next_attention request did not complete")
         return
     }
@@ -598,15 +677,15 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true) {
     }
     if fallbackToCycle {
         // Attention cleared between probe and dispatch; cycle to the next OwO Mux session.
-        dispatchOwoMuxCycleNext()
+        dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
     } else {
         log("owo-mux focus_next_attention found no attention/error session to focus")
     }
 }
 
-func dispatchOwoMuxCycleNext() {
+func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"cycle_session","arguments":{"direction":"next"}}}"#
-    guard let reply = owoMuxRequest(req) else {
+    guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
         log("owo-mux cycle_session request did not complete")
         return
     }
@@ -615,7 +694,7 @@ func dispatchOwoMuxCycleNext() {
     }
 }
 
-// Fallback AppleScripts for iTerm2 and Ghostty when OwO Mux is not running.
+// Fallback AppleScripts for Ghostty, iTerm2, and Apple Terminal when OwO Mux is not running.
 let scripts: [String: (list: String, focus: (String) -> String)] = [
     "com.googlecode.iterm2": (list: """
         set sep to character id 9
@@ -685,18 +764,61 @@ let scripts: [String: (list: String, focus: (String) -> String)] = [
             activate
         end tell
         """ }),
+    "com.apple.Terminal": (list: """
+        set sep to character id 9
+        tell application id "com.apple.Terminal"
+            set out to ""
+            set frontWid to ""
+            try
+                set frontWid to (id of front window as text)
+            end try
+            repeat with w in windows
+                set flags to ""
+                if miniaturized of w then set flags to "minimized"
+                set wid to (id of w as text)
+                set ti to 0
+                repeat with t in tabs of w
+                    set ti to ti + 1
+                    set sid to wid & ":" & ti
+                    set out to out & "session" & sep & wid & sep & ti & sep & 1 & sep & sid & sep & flags & linefeed
+                    if wid is frontWid and selected of t then
+                        set out to out & "current" & sep & sid & linefeed
+                    end if
+                end repeat
+            end repeat
+            return out
+        end tell
+        """,
+        focus: { id in """
+        tell application id "com.apple.Terminal"
+            repeat with w in (get windows)
+                set wid to (id of w as text)
+                set ti to 0
+                repeat with t in (get tabs of w)
+                    set ti to ti + 1
+                    if (wid & ":" & ti) is \(quoted(id)) then
+                        set selected of t to true
+                        set index of w to 1
+                        activate
+                        return
+                    end if
+                end repeat
+            end repeat
+        end tell
+        """ }),
 ]
 
 var lastTerminal: String?
 NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
     let app = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-    if let app, terminals.contains(app) { lastTerminal = app }
+    if let app, allFallbackTerminalBundleIDs.contains(app) { lastTerminal = app }
 }
 
 func pressed(_ key: Key) {
+    let tomlState = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
+    reloadConfigIfChanged(prefetchedToml: tomlState)
+
     if key != .cycle {
-        let tomlState = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
-        reloadHotkeysIfConfigChanged(prefetchedToml: tomlState)
         switch tomlState {
         case .loaded(let toml):
             return act(decide(key, actionWorld(macrosToml: toml, actions: nil)), key)
@@ -713,23 +835,40 @@ func pressed(_ key: Key) {
             }
         }
     }
-    reloadHotkeysIfConfigChanged()
 
     var world = World()
-    let mux = probeOwoMux()
+    var effectiveConfig = activeConfig
+    if case .loaded(let toml) = tomlState {
+        switch parseMacrosToml(toml) {
+        case .failure(let error):
+            return act(.nothing(error.description), key)
+        case .success(let parsed):
+            effectiveConfig = parsed
+            if !parsed.enabled {
+                return act(.nothing("macros are disabled in macros.toml"), key)
+            }
+        }
+    } else if case .unusable(let reason) = tomlState {
+        return act(.nothing(reason), key)
+    }
+
+    let timeoutMs = Int32(effectiveConfig.muxProbeTimeoutMs)
+    let mux = probeOwoMux(timeoutMs: timeoutMs)
     world.owoMuxLive = mux.live
     world.owoMuxHasAttention = mux.hasAttention
+    world.fallbackTerminals = effectiveConfig.fallbackTerminals
 
     if !mux.live {
         world.frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         world.lastTerminal = lastTerminal
-        for app in terminals where !NSRunningApplication.runningApplications(withBundleIdentifier: app).isEmpty {
+        for app in effectiveConfig.fallbackTerminals.map(\.bundleID)
+            where !NSRunningApplication.runningApplications(withBundleIdentifier: app).isEmpty {
             if let spec = scripts[app] {
                 world.listings[app] = applescript(spec.list)
             }
         }
     }
-    act(decide(key, world), key)
+    act(decide(key, world), key, timeoutMs: timeoutMs)
 }
 
 func actionWorld(macrosToml: String?, actions: String?) -> World {
@@ -740,23 +879,31 @@ func actionWorld(macrosToml: String?, actions: String?) -> World {
     }
 }
 
-func act(_ effect: Effect, _ key: Key) {
+func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.muxProbeTimeoutMs)) {
     switch effect {
     case .type(let text):
         log("\(key): typing \(text.count) characters")
         typeText(text)
-    case .run(let command):
-        log("\(key): running configured command")
-        launch("/bin/sh", ["-c", command])
+    case .run(let argv):
+        guard let program = argv.first else {
+            log("\(key): refusing empty run argv")
+            return
+        }
+        log("\(key): running configured argv")
+        if program.hasPrefix("/") {
+            launch(program, Array(argv.dropFirst()))
+        } else {
+            launch("/usr/bin/env", ["--"] + argv)
+        }
     case .script(let runner, let path):
         log("\(key): running \(path)" + (runner.map { " with \($0)" } ?? ""))
         if let runner { launch(runner, [path]) } else { launch(path, []) }
     case .owoMuxNextAttention:
         log("\(key): focusing next-attention session in OwO Mux")
-        dispatchOwoMuxNextAttention(fallbackToCycle: key == .cycle)
+        dispatchOwoMuxNextAttention(fallbackToCycle: key == .cycle, timeoutMs: timeoutMs)
     case .owoMuxCycleNext:
         log("\(key): cycling to next session in OwO Mux")
-        dispatchOwoMuxCycleNext()
+        dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
     case .focus(let app, let session):
         log("\(key): focusing Session \(session) in \(app)")
         if let spec = scripts[app] {
@@ -841,16 +988,16 @@ if handlerStatus != noErr {
 _ = signal(SIGHUP, SIG_IGN)
 let sighupSource = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
 sighupSource.setEventHandler {
-    reloadHotkeysIfConfigChanged()
+    reloadConfigIfChanged()
 }
 sighupSource.resume()
 
-let initialHotkeys = loadHotkeyConfigFromDisk()
-lastHotkeyConfigState = initialHotkeys.fileState
-if let warning = initialHotkeys.warning {
-    log("ignoring \(macrosDisplayPath): \(warning); using defaults (\(HotkeyConfig.default.hop) / \(HotkeyConfig.default.macros.joined(separator: ",")))")
+let initialConfig = loadConfigFromDisk()
+lastConfigFileState = initialConfig.fileState
+if let warning = initialConfig.warning {
+    log("ignoring \(macrosDisplayPath): \(warning); using defaults (\(MacrosConfig.default.hopHotkey) / \(MacrosConfig.default.keypadProfile.rawValue))")
 }
-registerHotkeys(using: initialHotkeys.config)
+registerHotkeys(using: initialConfig.config)
 
 if !AXIsProcessTrusted() {
     log("no Accessibility permission yet; enable OwO Macros in System Settings so Macro keys can type")
