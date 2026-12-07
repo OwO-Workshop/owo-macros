@@ -1652,3 +1652,32 @@ struct StageDockerPlanner: Equatable {
         return .noop
     }
 }
+
+/// Target `owo ui` surface for headless daemon lifecycle events (first run, login-item autostart, relaunch).
+enum LaunchSurface: Equatable {
+    case none
+    case macros
+    case macrosSetup
+}
+
+/// Canonical install command shown in macOS notifications when `owo` CLI is absent.
+let missingOwoInstallCommand = "brew install OwO-Workshop/tap/owo"
+
+/// Notification body shown when the user triggers `owo ui macros` without `owo` installed.
+let missingOwoNotificationBody = "Install the OwO CLI to configure hotkeys: \(missingOwoInstallCommand)"
+
+/// Pure headless lifecycle rule: relaunch opens `macros`, login-item autostart stays silent, interactive first run opens `macros/setup`.
+func decideLaunchSurface(isFirstRun: Bool, isLoginItemLaunch: Bool, isRelaunch: Bool) -> LaunchSurface {
+    if isRelaunch { return .macros }
+    if isLoginItemLaunch { return .none }
+    return isFirstRun ? .macrosSetup : .none
+}
+
+/// Maps a `LaunchSurface` to detached `owo` CLI arguments (`nil` when no UI should open).
+func owoUILaunchArguments(for surface: LaunchSurface) -> [String]? {
+    switch surface {
+    case .none: return nil
+    case .macros: return ["ui", "macros", "--detach"]
+    case .macrosSetup: return ["ui", "macros/setup", "--detach"]
+    }
+}

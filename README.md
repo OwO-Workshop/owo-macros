@@ -44,8 +44,8 @@ type = "no"
 ```
 
 - Stored at `~/.config/owo/macros.toml` (mode `0600` inside `0700` `~/.config/owo/`), validated strictly against `.owo-spec/schemas/v1/macros.schema.json`.
-- Send `SIGHUP` (or press any bound key) to reload hotkey and config changes immediately without restarting.
-- Relaunching `OwO Macros.app` while running opens `owo ui macros --detach` (when `owo` is installed).
+- Edits to `~/.config/owo/macros.toml` hot-reload automatically via `kqueue` (`0%` idle CPU, zero polling); `SIGHUP` is also supported.
+- Interactive first run opens `owo ui macros/setup --detach` (login-item autostart stays silent), and relaunching `OwO Macros.app` while running opens `owo ui macros --detach`; if `owo` is absent, a macOS notification shows `brew install OwO-Workshop/tap/owo`.
 
 ## Automatic Migration from Legacy Installs
 
