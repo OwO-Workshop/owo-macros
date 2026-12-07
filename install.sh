@@ -4,13 +4,12 @@
 #   ./install.sh                 install or update into ~/Applications
 #   ./install.sh uninstall       remove app from ~/Applications and /Applications, keep ~/.config/owo/
 #   ./install.sh build           build OwO Macros.app only, install nothing
-#   ./install.sh dmg             build OwOMacros.dmg for Apple Silicon Macs, install nothing
+#   ./install.sh dmg             build OwO-Macros-<version>-arm64.dmg for Apple Silicon Macs, install nothing
 #   ./install.sh test            run the Swift core unit tests
-#   ./install.sh release <tag>   maintainer only: build OwOMacros.dmg and publish a GitHub release
 #
-# Optional release signing & notarization environment variables:
+# Optional local signing & notarization environment variables:
 #   CODESIGN_IDENTITY   Developer ID Application identity (default: "-" ad-hoc)
-#   NOTARY_PROFILE      xcrun notarytool keychain profile name (dmg/release only; requires CODESIGN_IDENTITY)
+#   NOTARY_PROFILE      xcrun notarytool keychain profile name (dmg only; requires CODESIGN_IDENTITY)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
@@ -28,9 +27,10 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 # Build outside the git checkout so iCloud/sync extended attributes never break codesign.
 TMP_ROOT="${TMPDIR:-/tmp}"
 TMP_ROOT="${TMP_ROOT%/}"
+VERSION="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
 BUILD="$TMP_ROOT/owo-macros-build"
 BUILT="$BUILD/$NAME.app"
-DMG="$BUILD/$EXE.dmg"
+DMG="$BUILD/OwO-Macros-${VERSION}-arm64.dmg"
 APP="$HOME/Applications/$NAME.app"
 DMG_APP="/Applications/$NAME.app"
 CONFIG="$HOME/.config/owo/macros.toml"
@@ -204,12 +204,14 @@ EOF
     cleanup_dmg
     trap - EXIT INT TERM
 
+    local dmg_name
+    dmg_name="$(basename "$DMG")"
     if [ "$SIGN_IDENTITY" != "-" ]; then
-        say "signing $EXE.dmg"
+        say "signing $dmg_name"
         codesign --force --timestamp --sign "$SIGN_IDENTITY" -- "$DMG"
     fi
     if [ -n "$NOTARY_PROFILE" ]; then
-        say "notarizing $EXE.dmg via xcrun notarytool"
+        say "notarizing $dmg_name via xcrun notarytool"
         local notary_out
         notary_out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)"
         printf '%s\n' "$notary_out"
@@ -217,7 +219,7 @@ EOF
             say "notarization did not succeed (expected status: Accepted); inspect the submission id above with xcrun notarytool log"
             exit 1
         fi
-        say "stapling notarization ticket to $EXE.dmg"
+        say "stapling notarization ticket to $dmg_name"
         xcrun stapler staple "$DMG"
     fi
 }
@@ -343,33 +345,11 @@ dmg)
     dmg
     say "built $DMG; nothing was installed"
     ;;
-release)
-    TAG="${2:-}"
-    if [ -z "$TAG" ]; then
-        say "usage: ./install.sh release <tag>"
-        exit 1
-    fi
-    case "$TAG" in
-        -*|*[!A-Za-z0-9._-]*)
-            say "invalid release tag: $TAG"
-            exit 1
-            ;;
-    esac
-    if ! command -v gh >/dev/null 2>&1; then
-        say "release requires the GitHub CLI (gh)"
-        exit 1
-    fi
-    dmg
-    gh release create "$TAG" "$DMG" --target "$(git rev-parse HEAD)" --title "$NAME $TAG" --notes "talk. hop. confirm.
-
-Download OwOMacros.dmg, drag OwO Macros into Applications, and open it from Applications.
-Apple Silicon (arm64) Macs running macOS 15 or newer. Strictly headless, zero telemetry, zero network calls."
-    ;;
 test)
     run_tests
     ;;
 *)
-    say "usage: ./install.sh [uninstall | build | dmg | test | release <tag>]"
+    say "usage: ./install.sh [uninstall | build | dmg | test]"
     exit 1
     ;;
 esac

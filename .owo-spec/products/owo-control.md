@@ -20,7 +20,7 @@ Running **`owo ui <surface>[/<path>]`** (one of the [canonical surfaces](#canoni
 A standalone, zero-network `~2 MB` `arm64` Rust MCP stdio router (`< 5 ms` cold start) living strictly **outside** `OwO Mux.app`. It routes underscore-named wire tools (`owo_<service>_<action>`) over `0600` `AF_UNIX` sockets governed by a fail-closed, human-only `~/.config/owo/mcp-policy.toml`. For desk hardware on macOS, a `launchd` socket-activated Rust daemon (**`owo-hw-broker`**) holds exclusive ownership of USB CDC Port 2 (`VID 0x303A`) and IOKit Vial HID (`0xFF60/0x61`) with `0%` idle CPU/RAM when unplugged, replacing the `60-90 MB` per-agent Node.js `@owo-workshop/mcp` bridge.
 
 ### 3-Zone Modular Installer (`owo-fetch` + Offline Verifier)
-An à-la-carte package manager and add-on installer backed by `OwO-Workshop/homebrew-tap` and offline `.owo-pkg` air-gap bundles. It splits runtime UI/TCC/vaults (**Zone B1**, zero network), network download (**Zone B2**, `owo-fetch`, zero TCC), and cryptographic verification (**Zone B3**, offline SHA-256 + SLSA + notarization + zero-network entitlements lint) into separate OS trust boundaries.
+An à-la-carte package manager and add-on installer backed by `OwO-Workshop/homebrew-owo` and offline `.owo-pkg` air-gap bundles. It splits runtime UI/TCC/vaults (**Zone B1**, zero network), network download (**Zone B2**, `owo-fetch`, zero TCC), and cryptographic verification (**Zone B3**, offline SHA-256 + SLSA + notarization + zero-network entitlements lint) into separate OS trust boundaries.
 
 ### Who It Is For
 - Apple Silicon developers using one or more products in The OwO Line who want one crisp, theme-synced control plane for shared themes, profiles, MCP permissions, hardware tuning, and verified add-ons — via CLI, as an `OwO Mux` webview session, or in any browser — without installing a second heavyweight desktop `.app` or turning `OwO Mux` into a bloated "everything app."
@@ -136,7 +136,7 @@ The OwO Line is **headless**: `OwO Mux.app` is the one app window (keeping its s
 
 ### Headless Daemon Lifecycle
 - **Relaunch opens settings:** On first run, and whenever the user relaunches an already-running headless daemon (`OwO Macros`, `OwO Speak`; e.g. opening the app again from Finder or Spotlight), the daemon opens its settings with `owo ui <surface> --detach` (`macros` / `macros/setup` or `speak`). Login-item autostart opens nothing.
-- **`owo` absent:** The daemon posts a macOS notification with the install command `brew install OwO-Workshop/tap/owo`. No fallback window, UI, or transport.
+- **`owo` absent:** The daemon posts a macOS notification with the install command `brew install OwO-Workshop/owo/owo`. No fallback window, UI, or transport.
 
 ### Mux Webview Sessions
 - **Sessions, not overlays:** Inside `OwO Mux`, each opened surface is a **webview session**: a sidebar session like any other (folders, title, Buddy), several open at once, persisted in `sessions.json`.

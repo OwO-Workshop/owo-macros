@@ -1268,7 +1268,7 @@ let watcher = ConfigWatcher(directoryPath: owoFolder, filePath: macrosFile) {
 watcher.start()
 configWatcher = watcher
 
-let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
 let rpcServer = ControlSocketServer(version: appVersion)
 if rpcServer.start() {
     controlSocketServer = rpcServer
