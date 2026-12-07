@@ -830,7 +830,278 @@ enum Tests {
             }
         }
 
+        // Service RPC v1 & Pillar 5 owo_macros_* MCP tests
+        runRpcCoreTests()
+
         print(failed == 0 ? "all good" : "\(failed) FAILED")
         exit(failed == 0 ? 0 : 1)
+    }
+
+    static func decodeRpcJSON(_ data: Data) -> [String: Any]? {
+        guard data.last == 0x0A else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data.dropLast())) as? [String: Any]
+    }
+
+    static func decodeToolCallPayload(_ resp: [String: Any]) -> [String: Any]? {
+        guard let result = resp["result"] as? [String: Any],
+              let content = result["content"] as? [[String: Any]],
+              let text = content.first?["text"] as? String else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    }
+
+    static func runRpcCoreTests() {
+        // 1. Socket path validation
+        expect("validateControlSocketPath accepts canonical path",
+               validateControlSocketPath("/var/folders/x/owo/macros/control.sock"), nil)
+        expect("validateControlSocketPath rejects empty path",
+               validateControlSocketPath("") != nil, true)
+        expect("validateControlSocketPath rejects traversal",
+               validateControlSocketPath("/tmp/../owo/control.sock") != nil, true)
+        expect("validateControlSocketPath rejects control characters",
+               validateControlSocketPath("/tmp/owo\n/control.sock") != nil, true)
+        expect("validateControlSocketPath rejects >103 byte sun_path",
+               validateControlSocketPath("/" + String(repeating: "a", count: 104)) != nil, true)
+
+        // 2. MCP policy evaluation (fail-closed)
+        expect("missing mcp-policy.toml defaults to read-only",
+               evaluateMacrosMcpPolicy(.missing).tier, .readOnly)
+        expect("unusable mcp-policy.toml fails closed to off",
+               evaluateMacrosMcpPolicy(.unusable("world-writable")).tier, .off)
+        expect("malformed mcp-policy.toml fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("not valid toml [[[")).tier, .off)
+        expect("wrong schema_version fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("schema_version = 2\ndefault_action = \"allow\"\n")).tier, .off)
+        expect("allow_unapproved_writes = true fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "off"
+               [services.macros]
+               mode = "allow"
+               allow_unapproved_writes = true
+               """)).tier, .off)
+        expect("allow_unapproved_exec = true fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "off"
+               [services.macros]
+               mode = "allow"
+               allow_unapproved_exec = true
+               """)).tier, .off)
+        expect("valid mcp-policy.toml with services.macros mode = read-only",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "off"
+               fail_closed_on_invalid = true
+               immutable_via_mcp = true
+               [services.macros]
+               mode = "read-only"
+               allow_unapproved_writes = false
+               allow_unapproved_exec = false
+               """)).tier, .readOnly)
+        expect("valid mcp-policy.toml without services.macros falls back to default_action off",
+               evaluateMacrosMcpPolicy(.loaded("schema_version = 1\ndefault_action = \"off\"\n")).tier, .off)
+
+        // 3. Framing & malformed payload handling
+        func expectFrameErr(_ label: String, _ data: Data, _ want: RpcFrameError) {
+            if case .failure(let got) = parseRpcRequestFrame(data) {
+                expect(label, got, want)
+            } else {
+                failed += 1
+                print("FAIL  \(label): expected failure \(want)")
+            }
+        }
+        expectFrameErr("parseRpcRequestFrame rejects empty frame", Data("   \n".utf8), .emptyFrame)
+        expectFrameErr("parseRpcRequestFrame rejects oversized frame",
+                       Data(repeating: 0x20, count: maxRpcFrameBytes + 1),
+                       .frameTooLarge(maxBytes: maxRpcFrameBytes))
+        expectFrameErr("parseRpcRequestFrame rejects invalid JSON", Data("{not json}".utf8), .invalidJSON)
+        let deepJson = String(repeating: "{\"a\":", count: 70) + "1" + String(repeating: "}", count: 70)
+        expectFrameErr("parseRpcRequestFrame rejects excessive JSON nesting depth",
+                       Data(deepJson.utf8), .jsonTooDeep(maxDepth: maxRpcJsonDepth))
+        if case .failure(.invalidRequest) = parseRpcRequestFrame(Data(#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#.utf8)) {
+            print("ok    parseRpcRequestFrame rejects non-2.0 jsonrpc")
+        } else {
+            failed += 1
+            print("FAIL  parseRpcRequestFrame should reject non-2.0 jsonrpc")
+        }
+        if case .failure(.invalidRequest) = parseRpcRequestFrame(Data(#"{"jsonrpc":"2.0","method":"ping"}"#.utf8)) {
+            print("ok    parseRpcRequestFrame rejects missing id")
+        } else {
+            failed += 1
+            print("FAIL  parseRpcRequestFrame should reject missing id")
+        }
+
+        // Base snapshot for dispatch tests
+        var baseConfig = MacrosConfig.default
+        baseConfig.actions = [
+            .f16: MacroAction(label: "New Agent", kind: .script("examples/new-agent-session.sh")),
+            .f17: MacroAction(label: "Yes", kind: .type("yes")),
+            .f18: MacroAction(label: "Say Hi", kind: .run(["/usr/bin/say", "hi"])),
+        ]
+        let baseSnapshot = RpcRuntimeSnapshot(
+            version: "1.0.0",
+            pid: 4242,
+            uptimeSecs: 120,
+            nowEpochSecs: 1_700_000_000,
+            config: baseConfig,
+            configWarning: nil,
+            registeredHotkeyCount: 4,
+            policy: MacrosMcpPolicy(tier: .readOnly, reason: nil),
+            accessibilityGranted: true,
+            automationPermissions: [
+                "com.mitchellh.ghostty": "granted",
+                "com.googlecode.iterm2": "not_determined",
+                "com.apple.Terminal": "not_running",
+            ]
+        )
+        let fixedId: () -> String = { "apr_0123456789abcdef" }
+
+        // 4. ping, health, service/describe
+        let pingOut = dispatchRpcFrame(Data(#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#.utf8),
+                                       snapshot: baseSnapshot, nextApprovalId: fixedId)
+        let pingJson = decodeRpcJSON(pingOut.responseData)
+        let pingRes = pingJson?["result"] as? [String: Any]
+        expect("ping returns ok=true", pingRes?["ok"] as? Bool, true)
+        expect("ping returns service=macros", pingRes?["service"] as? String, "macros")
+        expect("ping returns pid=4242", (pingRes?["pid"] as? NSNumber)?.uint32Value, 4242)
+        expect("ping has no side effect", pingOut.sideEffect, .none)
+
+        let healthOut = dispatchRpcFrame(Data(#"{"jsonrpc":"2.0","id":2,"method":"health","params":{}}"#.utf8),
+                                         snapshot: baseSnapshot, nextApprovalId: fixedId)
+        let healthRes = decodeRpcJSON(healthOut.responseData)?["result"] as? [String: Any]
+        expect("health returns status=ok when healthy", healthRes?["status"] as? String, "ok")
+        expect("health returns uptime_secs=120", (healthRes?["uptime_secs"] as? NSNumber)?.uint64Value, 120)
+
+        var degradedSnap = baseSnapshot
+        degradedSnap.accessibilityGranted = false
+        let degradedRes = decodeRpcJSON(dispatchRpcFrame(Data(#"{"jsonrpc":"2.0","id":3,"method":"health","params":{}}"#.utf8),
+                                                         snapshot: degradedSnap, nextApprovalId: fixedId).responseData)?["result"] as? [String: Any]
+        expect("health returns degraded when Accessibility missing", degradedRes?["status"] as? String, "degraded")
+
+        let descOut = dispatchRpcFrame(Data(#"{"jsonrpc":"2.0","id":"d1","method":"service/describe","params":{}}"#.utf8),
+                                       snapshot: baseSnapshot, nextApprovalId: fixedId)
+        let descRes = decodeRpcJSON(descOut.responseData)?["result"] as? [String: Any]
+        expect("service/describe returns protocol_version=1", (descRes?["protocol_version"] as? NSNumber)?.intValue, 1)
+        let descTools = (descRes?["tools"] as? [[String: Any]]) ?? []
+        expect("service/describe advertises all 11 owo_macros_* tools", descTools.count, 11)
+        let advertisedNames = Set(descTools.compactMap { $0["name"] as? String })
+        let expectedNames: Set<String> = [
+            "owo_macros_get_status", "owo_macros_list_actions", "owo_macros_get_profile",
+            "owo_macros_permission_status", "owo_macros_request_permission", "owo_macros_open_permission_settings",
+            "owo_macros_set_action", "owo_macros_remove_action", "owo_macros_set_profile",
+            "owo_macros_set_hop_hotkey", "owo_macros_run_action",
+        ]
+        expect("service/describe tool names match spec exactly", advertisedNames, expectedNames)
+
+        // 5. Read-only tools
+        for toolName in ["owo_macros_get_status", "get_status", "owo_macros_list_actions", "owo_macros_get_profile", "owo_macros_permission_status"] {
+            let req = #"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"\#(toolName)","arguments":{}}}"#
+            let out = dispatchRpcFrame(Data(req.utf8), snapshot: baseSnapshot, nextApprovalId: fixedId)
+            let resp = decodeRpcJSON(out.responseData) ?? [:]
+            let result = resp["result"] as? [String: Any]
+            expect("\(toolName) succeeds without error", result?["isError"] as? Bool, false)
+            expect("\(toolName) produces valid JSON text payload", decodeToolCallPayload(resp) != nil, true)
+            expect("\(toolName) has no side effect", out.sideEffect, .none)
+        }
+
+        // 6. Policy off denies tools/call fail-closed (-32003)
+        var offSnap = baseSnapshot
+        offSnap.policy = MacrosMcpPolicy(tier: .off, reason: "policy disabled")
+        let offOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#.utf8),
+            snapshot: offSnap, nextApprovalId: fixedId
+        )
+        let offErr = decodeRpcJSON(offOut.responseData)?["error"] as? [String: Any]
+        expect("policy off rejects tools/call with -32003", (offErr?["code"] as? NSNumber)?.intValue, -32003)
+
+        // 7. In-process TCC permission tools
+        let reqAccOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"accessibility"}}}"#.utf8),
+            snapshot: baseSnapshot, nextApprovalId: fixedId
+        )
+        expect("request_permission(accessibility) emits .requestAccessibilityPermission",
+               reqAccOut.sideEffect, .requestAccessibilityPermission)
+
+        let reqAutoOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"automation","target_bundle_id":"com.mitchellh.ghostty"}}}"#.utf8),
+            snapshot: baseSnapshot, nextApprovalId: fixedId
+        )
+        expect("request_permission(automation, ghostty) emits .requestAutomationPermission",
+               reqAutoOut.sideEffect, .requestAutomationPermission(bundleID: "com.mitchellh.ghostty"))
+
+        let badAutoOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"automation","target_bundle_id":"com.evil.app"}}}"#.utf8),
+            snapshot: baseSnapshot, nextApprovalId: fixedId
+        )
+        let badAutoErr = decodeRpcJSON(badAutoOut.responseData)?["error"] as? [String: Any]
+        expect("request_permission rejects non-allowlisted bundle id with -32602",
+               (badAutoErr?["code"] as? NSNumber)?.intValue, -32602)
+
+        let openSetOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"owo_macros_open_permission_settings","arguments":{"permission":"accessibility"}}}"#.utf8),
+            snapshot: baseSnapshot, nextApprovalId: fixedId
+        )
+        expect("open_permission_settings(accessibility) emits Privacy_Accessibility URL",
+               openSetOut.sideEffect,
+               .openSystemSettings(url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))
+
+        // 8. Mutating/exec tools ALWAYS resolve to prompt-user Micro-Approval Card (even under policy tier = .allow)
+        var allowSnap = baseSnapshot
+        allowSnap.policy = MacrosMcpPolicy(tier: .allow, reason: nil)
+
+        let mutatingCalls: [(String, String, Bool)] = [
+            ("owo_macros_set_action", #"{"slot":"f17","label":"Confirm","type":"ok"}"#, false),
+            ("owo_macros_remove_action", #"{"slot":"f17"}"#, false),
+            ("owo_macros_set_profile", #"{"keypad_profile":"wooting-uwu"}"#, false),
+            ("owo_macros_set_hop_hotkey", #"{"hop_hotkey":"F14"}"#, false),
+            ("owo_macros_run_action", #"{"slot":"f17"}"#, true),
+        ]
+        for (tool, argsJson, wantDanger) in mutatingCalls {
+            let req = #"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(argsJson)}}"#
+            let out = dispatchRpcFrame(Data(req.utf8), snapshot: allowSnap, nextApprovalId: fixedId)
+            let resp = decodeRpcJSON(out.responseData) ?? [:]
+            let payload = decodeToolCallPayload(resp)
+            expect("\(tool) returns approval_required even under allow tier",
+                   payload?["status"] as? String, "approval_required")
+            expect("\(tool) returns policy_tier=prompt-user",
+                   payload?["policy_tier"] as? String, "prompt-user")
+            expect("\(tool) returns approval_id",
+                   payload?["approval_id"] as? String, "apr_0123456789abcdef")
+            if case .stageApproval(let card) = out.sideEffect {
+                expect("\(tool) stages Micro-Approval Card with expected danger flag", card.danger, wantDanger)
+                expect("\(tool) staged card has non-empty diffLines", !card.diffLines.isEmpty, true)
+            } else {
+                failed += 1
+                print("FAIL  \(tool) must emit .stageApproval side effect, got \(out.sideEffect)")
+            }
+        }
+
+        // 9. Validation errors on mutating/exec tools fail before staging
+        let invalidMutatingCalls: [(String, String, String)] = [
+            ("set_action ambiguous kind", "owo_macros_set_action", #"{"slot":"f16","type":"hi","script":"a.sh"}"#),
+            ("set_action traversal script", "owo_macros_set_action", #"{"slot":"f16","script":"../evil.sh"}"#),
+            ("set_action invalid slot", "owo_macros_set_action", #"{"slot":"f99","type":"hi"}"#),
+            ("set_profile unknown", "owo_macros_set_profile", #"{"keypad_profile":"magic"}"#),
+            ("set_hop_hotkey collision", "owo_macros_set_hop_hotkey", #"{"hop_hotkey":"F16"}"#),
+            ("run_action unbound slot", "owo_macros_run_action", #"{"slot":"macro_8"}"#),
+        ]
+        for (label, tool, argsJson) in invalidMutatingCalls {
+            let req = #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(argsJson)}}"#
+            let out = dispatchRpcFrame(Data(req.utf8), snapshot: allowSnap, nextApprovalId: fixedId)
+            let err = decodeRpcJSON(out.responseData)?["error"] as? [String: Any]
+            expect("\(label) rejects with -32602", (err?["code"] as? NSNumber)?.intValue, -32602)
+            expect("\(label) stages no approval card", out.sideEffect, .none)
+        }
+
+        // 10. Unknown method & unknown tool
+        let badMethod = dispatchRpcFrame(Data(#"{"jsonrpc":"2.0","id":50,"method":"unknown/method","params":{}}"#.utf8),
+                                         snapshot: baseSnapshot, nextApprovalId: fixedId)
+        expect("unknown method returns -32601",
+               ((decodeRpcJSON(badMethod.responseData)?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, -32601)
+
+        let badTool = dispatchRpcFrame(Data(#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"owo_macros_nope","arguments":{}}}"#.utf8),
+                                       snapshot: baseSnapshot, nextApprovalId: fixedId)
+        expect("unknown tool returns -32602",
+               ((decodeRpcJSON(badTool.responseData)?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, -32602)
     }
 }
