@@ -699,22 +699,40 @@ enum Tests {
                validateRunArgv(["/"]) != nil, true)
         expect("validateRunArgv rejects trailing slash program",
                validateRunArgv(["/usr/bin/"]) != nil, true)
-        expect("macros.toml rejects relative run program",
-               parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nrun = [\"./evil\"]\n") != .success(.default), true)
+        expect("validateRunArgv rejects trailing dot segment /.",
+               validateRunArgv(["/."]) != nil, true)
+        expect("validateRunArgv rejects combining mark grapheme bypass after slash",
+               validateRunArgv(["../\u{0301}evil"]) != nil, true)
+        expect("validateRunArgv rejects absolute combining mark traversal",
+               validateRunArgv(["/usr/bin/../\u{0301}evil"]) != nil, true)
+        expect("validateScriptPath rejects combining mark traversal",
+               validateScriptPath("../\u{0301}evil.sh") != nil, true)
         if case .failure(.invalidAction(.f16, _)) = parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nrun = [\"./evil\"]\n") {
             print("ok    macros.toml returns invalidAction for relative run program")
         } else {
             failed += 1
             print("FAIL  macros.toml should return invalidAction for relative run program")
         }
+        if case .failure(.invalidAction(.f16, _)) = parseMacrosToml("schema_version = 1\n[macros.actions.f16]\nscript = \"../evil.sh\"\n") {
+            print("ok    macros.toml returns invalidAction for traversal script path")
+        } else {
+            failed += 1
+            print("FAIL  macros.toml should return invalidAction for traversal script path")
+        }
+        expect("legacy actions.json supports explicit argv array",
+               decide(.slot(.f16), World(actions: #"[{"run": ["say", "owo"]}]"#)),
+               .run(["say", "owo"]))
 
-        let execBins: Set<String> = ["/usr/bin/say", "/opt/homebrew/bin/jq", "/bin/echo"]
+        let execBins: Set<String> = ["/usr/bin/say", "/opt/homebrew/bin/jq", "/bin/echo", "/usr/sbin/screencapture"]
         expect("resolveRunProgram resolves bare binary via allowedRunSearchPaths",
                resolveRunProgram("jq", isExecutable: { execBins.contains($0) }),
                "/opt/homebrew/bin/jq")
         expect("resolveRunProgram resolves /usr/bin binary via allowedRunSearchPaths",
                resolveRunProgram("say", isExecutable: { execBins.contains($0) }),
                "/usr/bin/say")
+        expect("resolveRunProgram resolves /usr/sbin binary via allowedRunSearchPaths",
+               resolveRunProgram("screencapture", isExecutable: { execBins.contains($0) }),
+               "/usr/sbin/screencapture")
         expect("resolveRunProgram prefers earlier allowedRunSearchPaths entry",
                resolveRunProgram("say", isExecutable: { $0 == "/opt/homebrew/bin/say" || $0 == "/usr/bin/say" }),
                "/opt/homebrew/bin/say")

@@ -882,29 +882,48 @@ private func scriptNodeMeta(from st: stat) -> ScriptNodeMeta {
     )
 }
 
-/// Inspects a script and its parent directory via `lstat()` without following symlinks, delegating policy to `classifyScriptFile`.
+/// Inspects a single path with `lstat()` without following symlinks; returns `(nil, nil)` on `ENOENT`.
+private func lstatNodeMeta(at path: String, errorLabel: String) -> (meta: ScriptNodeMeta?, error: String?) {
+    var st = stat()
+    if lstat(path, &st) == 0 {
+        return (scriptNodeMeta(from: st), nil)
+    }
+    if errno == ENOENT {
+        return (nil, nil)
+    }
+    return (nil, "couldn't inspect \(errorLabel)")
+}
+
+/// Returns true when `path` resolves to an executable regular file (never a directory).
+private func isExecutableRegularFile(_ path: String) -> Bool {
+    var st = stat()
+    guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+    return access(path, X_OK) == 0
+}
+
+/// Inspects a script and its ancestor/parent directories via `lstat()` without following symlinks, delegating policy to `classifyScriptFile`.
+/// shortcut: macOS lacks `fexecve`, so `Process.run` executes by path after `lstat` validation; upgrade if Apple adds fd-based exec.
 func inspectScriptFile(at path: String) -> File {
     let parent = (path as NSString).deletingLastPathComponent
-    var parentStat = stat()
-    let parentMeta: ScriptNodeMeta?
-    if lstat(parent, &parentStat) == 0 {
-        parentMeta = scriptNodeMeta(from: parentStat)
-    } else if errno == ENOENT {
-        parentMeta = nil
-    } else {
-        return .rejected("couldn't inspect parent directory for \(path)")
+    var ancestor = (parent as NSString).deletingLastPathComponent
+    while !ancestor.isEmpty && ancestor != "/" {
+        if isSymlink(ancestor) {
+            return .rejected("refusing script under symlink ancestor directory for \(path)")
+        }
+        let next = (ancestor as NSString).deletingLastPathComponent
+        if next == ancestor { break }
+        ancestor = next
     }
+
+    let parentProbe = lstatNodeMeta(at: parent, errorLabel: "parent directory for \(path)")
+    if let error = parentProbe.error { return .rejected(error) }
+    let parentMeta = parentProbe.meta
 
     let fileMeta: ScriptNodeMeta?
     if let parentMeta, parentMeta.isDirectory, !parentMeta.isSymlink {
-        var fileStat = stat()
-        if lstat(path, &fileStat) == 0 {
-            fileMeta = scriptNodeMeta(from: fileStat)
-        } else if errno == ENOENT {
-            fileMeta = nil
-        } else {
-            return .rejected("couldn't inspect script at \(path)")
-        }
+        let fileProbe = lstatNodeMeta(at: path, errorLabel: "script at \(path)")
+        if let error = fileProbe.error { return .rejected(error) }
+        fileMeta = fileProbe.meta
     } else {
         fileMeta = nil
     }
@@ -927,7 +946,7 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
             return
         }
         guard let program = argv.first,
-              let resolved = resolveRunProgram(program, isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+              let resolved = resolveRunProgram(program, isExecutable: isExecutableRegularFile) else {
             log("\(key): refusing unresolved or non-executable run program")
             return
         }

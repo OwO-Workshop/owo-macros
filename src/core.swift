@@ -226,7 +226,26 @@ enum Key: Equatable, CustomStringConvertible {
 }
 
 /// Trusted directories searched in order when resolving a bare binary name for a `run` macro.
-let allowedRunSearchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+let allowedRunSearchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin"]
+
+/// Returns true if `path` contains a `..` component at the UTF-8 byte level (immune to grapheme-cluster combining marks).
+private func hasDotDotPathSegment(_ path: String) -> Bool {
+    path.utf8.split(separator: UInt8(ascii: "/")).contains { $0.elementsEqual("..".utf8) }
+}
+
+/// Validates a `script` macro path, returning an error string if invalid or `nil` if safe.
+func validateScriptPath(_ path: String) -> String? {
+    guard !path.isEmpty && path.count <= 512 else {
+        return "script must be 1..512 characters"
+    }
+    if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+        return "invalid control character in script path"
+    }
+    if hasDotDotPathSegment(path) {
+        return "path traversal ('..') is not allowed in script path"
+    }
+    return nil
+}
 
 /// Validates a `run` macro argv array, returning an error string if invalid or `nil` if safe.
 func validateRunArgv(_ argv: [String]) -> String? {
@@ -241,11 +260,14 @@ func validateRunArgv(_ argv: [String]) -> String? {
     if program.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
         return "run program must not contain control characters"
     }
-    if program.split(separator: "/").contains("..") {
+    if hasDotDotPathSegment(program) {
         return "run program must not contain '..' path traversal"
     }
-    let isAbsolute = program.hasPrefix("/") && program.count > 1 && !program.hasSuffix("/")
-    let isBareName = !program.contains("/") && program != "." && program != ".."
+    let bytes = program.utf8
+    let slash = UInt8(ascii: "/")
+    let isAbsolute = bytes.first == slash && bytes.count > 1 && bytes.last != slash
+        && bytes.split(separator: slash).last.map({ !$0.elementsEqual(".".utf8) }) == true
+    let isBareName = !bytes.contains(slash) && program != "."
     guard isAbsolute || isBareName else {
         return "run program must be an absolute path or bare binary name"
     }
@@ -255,18 +277,12 @@ func validateRunArgv(_ argv: [String]) -> String? {
 /// Resolves a validated `run` program to an executable absolute path without invoking `/usr/bin/env` or a shell.
 func resolveRunProgram(_ program: String, isExecutable: (String) -> Bool) -> String? {
     guard validateRunArgv([program]) == nil else { return nil }
-    if program.hasPrefix("/") {
+    if program.utf8.first == UInt8(ascii: "/") {
         return isExecutable(program) ? program : nil
     }
-    if !program.contains("/") {
-        for dir in allowedRunSearchPaths {
-            let candidate = dir + "/" + program
-            if isExecutable(candidate) {
-                return candidate
-            }
-        }
-    }
-    return nil
+    return allowedRunSearchPaths.lazy
+        .map { $0 + "/" + program }
+        .first(where: isExecutable)
 }
 
 /// Shell metacharacters rejected when parsing legacy string `run` commands into direct argv arrays.
@@ -274,14 +290,12 @@ private let legacyRunShellMetacharacters = Set<UnicodeScalar>(";|&$`<>(){}\\'\"*
 
 /// Parses a legacy single-string `run` command into a direct argv array, rejecting shell metacharacters and control chars.
 func parseLegacyRunArgv(_ command: String) -> [String]? {
-    for scalar in command.unicodeScalars {
-        if (scalar.value < 0x20 && scalar.value != 0x09) || scalar.value == 0x7F {
-            return nil
-        }
-        if legacyRunShellMetacharacters.contains(scalar) {
-            return nil
-        }
+    let hasForbiddenScalar = command.unicodeScalars.contains { scalar in
+        (scalar.value < 0x20 && scalar.value != 0x09)
+            || scalar.value == 0x7F
+            || legacyRunShellMetacharacters.contains(scalar)
     }
+    guard !hasForbiddenScalar else { return nil }
     let argv = command.split(omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
     guard validateRunArgv(argv) == nil else { return nil }
     return argv
@@ -488,8 +502,8 @@ func validateMacrosConfig(_ config: MacrosConfig) -> Result<MacrosConfig, Macros
                 return .failure(.invalidAction(slot, reason))
             }
         case .script(let path):
-            guard !path.isEmpty && path.count <= 512 else {
-                return .failure(.invalidAction(slot, "script must be 1..512 characters"))
+            if let reason = validateScriptPath(path) {
+                return .failure(.invalidAction(slot, reason))
             }
         }
     }
@@ -1123,11 +1137,7 @@ func decide(_ key: Key, _ world: World) -> Effect {
 private func effectForAction(_ action: MacroAction, world: World) -> Effect {
     switch action.kind {
     case .type(let text): return .type(text)
-    case .run(let argv):
-        if let reason = validateRunArgv(argv) {
-            return .nothing(reason)
-        }
-        return .run(argv)
+    case .run(let argv): return .run(argv)
     case .script(let path): return script(path, world)
     }
 }
@@ -1181,14 +1191,12 @@ func parseOwoMuxFocusResult(_ data: Data, expectedId: Int = 1) -> Bool {
 
 /// Resolves a script macro path, rejecting empty paths, control characters, and `..` traversal components.
 func script(_ path: String, _ world: World) -> Effect {
-    guard !path.isEmpty else { return .nothing("empty script path") }
-    if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-        return .nothing("invalid control character in script path")
+    if let reason = validateScriptPath(path) {
+        return .nothing(reason)
     }
-    if path.split(separator: "/").contains("..") {
-        return .nothing("path traversal ('..') is not allowed in script path")
-    }
-    let full = path.hasPrefix("/") ? path : path.hasPrefix("~/") ? world.home + path.dropFirst() : world.folder + "/" + path
+    let full = path.utf8.first == UInt8(ascii: "/") ? path
+        : path.hasPrefix("~/") ? world.home + path.dropFirst()
+        : world.folder + "/" + path
     let file = world.file(full)
     switch file {
     case .missing:
