@@ -150,6 +150,23 @@ dmg() {
         exit 1
     fi
     build
+    if [ -n "$NOTARY_PROFILE" ]; then
+        local app_zip="$BUILD/owo-macros-app-$$.zip"
+        rm -f -- "$app_zip"
+        ditto -c -k --keepParent -- "$BUILT" "$app_zip"
+        say "notarizing $NAME.app via xcrun notarytool"
+        local app_notary_out app_notary_rc=0
+        app_notary_out="$(xcrun notarytool submit "$app_zip" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)" || app_notary_rc=$?
+        rm -f -- "$app_zip"
+        printf '%s\n' "$app_notary_out"
+        if [ "$app_notary_rc" -ne 0 ] || ! grep -q "status: Accepted" <<< "$app_notary_out"; then
+            say ".app notarization did not succeed (expected status: Accepted); inspect the submission id above with xcrun notarytool log"
+            exit 1
+        fi
+        say "stapling notarization ticket to $NAME.app"
+        xcrun stapler staple "$BUILT"
+        xcrun stapler validate "$BUILT"
+    fi
     local volume="/Volumes/$NAME"
     if [ -e "$volume" ]; then
         say "eject the $NAME disk first (Finder cannot tell two mounted copies apart)"
@@ -230,6 +247,7 @@ EOF
         fi
         say "stapling notarization ticket to $dmg_name"
         xcrun stapler staple "$DMG"
+        xcrun stapler validate "$DMG"
     fi
 }
 
