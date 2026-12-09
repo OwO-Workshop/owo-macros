@@ -629,30 +629,6 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     log("reloaded config (profile=\(loaded.config.keypadProfile.rawValue), enabled=\(loaded.config.enabled), keys=\(boundNames))")
 }
 
-/// Verifies `path` is a non-symlink `0600` Unix domain socket owned by the current UID in a safe owned directory.
-/// When `requirePrivateParent` is `true`, the parent directory must also be `0700` (no group/other bits).
-func isSafeLocalSocket(_ path: String, requirePrivateParent: Bool = false) -> Bool {
-    let sunPathCapacity = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
-    guard path.utf8.count < sunPathCapacity else { return false }
-    let parent = (path as NSString).deletingLastPathComponent
-    var parentStat = stat()
-    let forbiddenParentBits: mode_t = requirePrivateParent ? 0o077 : 0o022
-    guard lstat(parent, &parentStat) == 0,
-          (parentStat.st_mode & S_IFMT) == S_IFDIR,
-          parentStat.st_uid == getuid(),
-          (parentStat.st_mode & forbiddenParentBits) == 0 else {
-        return false
-    }
-    var sockStat = stat()
-    guard lstat(path, &sockStat) == 0,
-          (sockStat.st_mode & S_IFMT) == S_IFSOCK,
-          sockStat.st_uid == getuid(),
-          (sockStat.st_mode & 0o077) == 0 else {
-        return false
-    }
-    return true
-}
-
 func remainingMs(until deadline: DispatchTime) -> Int32 {
     let now = DispatchTime.now().uptimeNanoseconds
     let end = deadline.uptimeNanoseconds
@@ -676,7 +652,7 @@ func waitSocket(_ fd: Int32, events: Int16, until deadline: DispatchTime) -> Boo
 /// Sends one newline-delimited JSON-RPC 2.0 request to OwO Mux's local `control.sock` within a strict total timeout.
 func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Data? {
     let socketPath = owoMuxSocketPath
-    guard isSafeLocalSocket(socketPath) else { return nil }
+    guard isSafeLocalSocket(socketPath, requirePrivateParent: true) else { return nil }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
     defer { _ = Darwin.close(fd) }
@@ -710,6 +686,11 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
         var soError: Int32 = 0
         var soLen = socklen_t(MemoryLayout<Int32>.size)
         guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else { return nil }
+    }
+
+    if case .failure(let err) = verifyLocalUnixPeer(fd) {
+        log("owoMuxRequest rejecting peer: \(err.message)")
+        return nil
     }
 
     let payload = Array((jsonLine + "\n").utf8)

@@ -91,4 +91,6 @@ jobs:
           ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh scripts/ examples/
           ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml owo-component.json scripts/ examples/ | grep -v -E "migrate|legacy|retire"
           ! grep -rnE '"/bin/sh"|"/usr/bin/env"' src/
-          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ install.sh owo-component.json README.md
+          ! grep -rnE "try!|as!|\)!" src/
+          swiftc -typecheck -swift-version 5 -target arm64-apple-macos15.0 src/icon.swift
+          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ install.sh owo-component.json README.md AGENTS.md

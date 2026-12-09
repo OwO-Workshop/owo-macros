@@ -37,6 +37,7 @@ CONFIG="$HOME/.config/owo/macros.toml"
 
 # Script-global cleanup targets (bash 3.2 EXIT traps cannot read function-local variables under set -u).
 CLEANUP_TEST_DIR=""
+CLEANUP_IPC_DIR=""
 CLEANUP_DMG_STAGE=""
 CLEANUP_DMG_RW=""
 CLEANUP_DMG_VOL=""
@@ -136,6 +137,10 @@ cleanup_tests() {
     if [ -n "$CLEANUP_TEST_DIR" ]; then
         rm -rf -- "$CLEANUP_TEST_DIR"
         CLEANUP_TEST_DIR=""
+    fi
+    if [ -n "$CLEANUP_IPC_DIR" ]; then
+        rm -rf -- "$CLEANUP_IPC_DIR"
+        CLEANUP_IPC_DIR=""
     fi
 }
 
@@ -305,10 +310,15 @@ run_tests() {
     need_tools
     ensure_build_dir
     CLEANUP_TEST_DIR="$(mktemp -d "$BUILD/tests.XXXXXX")"
+    CLEANUP_IPC_DIR="$(mktemp -d "$TMP_ROOT/om.XXXXXX")"
+    chmod -- 700 "$CLEANUP_IPC_DIR"
     trap cleanup_tests EXIT INT TERM
     swiftc -swift-version 5 -target arm64-apple-macos15.0 \
         src/core.swift src/rpc_core.swift src/ctl_core.swift tests/tests.swift -o "$CLEANUP_TEST_DIR/tests"
     "$CLEANUP_TEST_DIR/tests" macros.toml owo-component.json .owo-spec/schemas/v1/macros.schema.json
+    swiftc -swift-version 5 -target arm64-apple-macos15.0 \
+        src/core.swift src/rpc_core.swift src/ctl_core.swift src/rpc_server.swift src/ctl_client.swift tests/ipc_tests.swift -o "$CLEANUP_TEST_DIR/ipc_tests"
+    "$CLEANUP_TEST_DIR/ipc_tests" "$CLEANUP_IPC_DIR"
     cleanup_tests
     trap - EXIT INT TERM
 }
