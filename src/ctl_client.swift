@@ -5,8 +5,6 @@
 import Darwin
 import Foundation
 
-private let ctlLocalPeerPidOption: Int32 = 0x002
-private let ctlLocalPeerTokenOption: Int32 = 0x006
 private let ctlHandshakeTimeoutSecs = 2
 private let ctlWriteTimeoutSecs = 2
 private let ctlInitialBackoffMs: UInt64 = 250
@@ -34,57 +32,9 @@ func darwinUserTempDirectory() -> String? {
     return String(cString: buf)
 }
 
-/// Verifies `audit_token_t` is neither all-zero nor `[UInt32.max; 8]` and matches expected UID and PID.
-private func validatePeerAuditToken(_ token: audit_token_t, expectedUid: uid_t, expectedPid: pid_t) -> Bool {
-    let words: [UInt32] = [
-        token.val.0, token.val.1, token.val.2, token.val.3,
-        token.val.4, token.val.5, token.val.6, token.val.7,
-    ]
-    if words.allSatisfy({ $0 == 0 }) { return false }
-    if words.allSatisfy({ $0 == UInt32.max }) { return false }
-    guard token.val.1 == expectedUid else { return false }
-    let tokenPid = pid_t(bitPattern: token.val.5)
-    guard tokenPid > 0, tokenPid == expectedPid else { return false }
-    return true
-}
-
-private struct PeerAuthError: Error {
-    let message: String
-}
-
 /// Fail-closed peer authentication on a connected `owod.sock` descriptor before reading byte 0.
-private func verifyOwodPeer(_ fd: Int32) -> Result<pid_t, PeerAuthError> {
-    var peerUid: uid_t = 0
-    var peerGid: gid_t = 0
-    guard getpeereid(fd, &peerUid, &peerGid) == 0 else {
-        return .failure(PeerAuthError(message: "getpeereid() failed (errno \(errno))"))
-    }
-    let expectedUid = geteuid()
-    guard peerUid == expectedUid else {
-        return .failure(PeerAuthError(message: "peer uid \(peerUid) != expected \(expectedUid)"))
-    }
-
-    var peerPid: pid_t = 0
-    var pidLen = socklen_t(MemoryLayout<pid_t>.size)
-    let pidRc = withUnsafeMutablePointer(to: &peerPid) { ptr in
-        getsockopt(fd, SOL_LOCAL, ctlLocalPeerPidOption, ptr, &pidLen)
-    }
-    guard pidRc == 0, Int(pidLen) == MemoryLayout<pid_t>.size, peerPid > 0 else {
-        return .failure(PeerAuthError(message: "LOCAL_PEERPID verification failed (errno \(errno))"))
-    }
-
-    var token = audit_token_t()
-    var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
-    let tokenRc = withUnsafeMutablePointer(to: &token) { ptr in
-        getsockopt(fd, SOL_LOCAL, ctlLocalPeerTokenOption, ptr, &tokenLen)
-    }
-    guard tokenRc == 0,
-          Int(tokenLen) == MemoryLayout<audit_token_t>.size,
-          validatePeerAuditToken(token, expectedUid: expectedUid, expectedPid: peerPid) else {
-        return .failure(PeerAuthError(message: "LOCAL_PEERTOKEN verification failed (all-zero, invalid, or uid/pid mismatch)"))
-    }
-
-    return .success(peerPid)
+private func verifyOwodPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAuthError> {
+    verifyLocalUnixPeer(fd)
 }
 
 /// Checks socket parent directory and socket node permissions without following symlinks.
@@ -605,28 +555,44 @@ final class OwoCtlClient {
             let method = envelope["method"] as? String
             let needsConfig = (method == "command.invoke" || method == "abilities.get")
             let needsAutomation: Bool
+            let serializeMutation: Bool
             if method == "command.invoke",
                let params = envelope["params"] as? [String: Any],
                let cmd = params["command"] as? String {
                 needsAutomation = (cmd == "macros.permission_status" || cmd == "macros.request_permission")
+                if cmd.hasPrefix("macros."),
+                   let tool = MacrosTool.resolve(String(cmd.dropFirst("macros.".count))) {
+                    serializeMutation = tool.isDestructive
+                } else {
+                    serializeMutation = false
+                }
             } else {
                 needsAutomation = false
+                serializeMutation = false
             }
 
-            let snapshot = captureSnapshot(needsConfig, needsAutomation)
-            let lastBlake3: String? = {
-                stateLock.lock()
-                defer { stateLock.unlock() }
-                return lastConfigBlake3
-            }()
-
-            let outcome = dispatchOwoCtlInbound(
-                envelope: envelope,
-                snapshot: snapshot,
-                isMacroExecuting: isMacroExecuting(),
-                lastConfigBlake3: lastBlake3,
-                nextApprovalId: nextApprovalId
-            )
+            let dispatchAndRun: () -> (OwoCtlInboundOutcome, String?) = {
+                let snapshot = self.captureSnapshot(needsConfig, needsAutomation)
+                let lastBlake3: String? = {
+                    self.stateLock.lock()
+                    defer { self.stateLock.unlock() }
+                    return self.lastConfigBlake3
+                }()
+                let outcome = dispatchOwoCtlInbound(
+                    envelope: envelope,
+                    snapshot: snapshot,
+                    isMacroExecuting: self.isMacroExecuting(),
+                    lastConfigBlake3: lastBlake3,
+                    nextApprovalId: self.nextApprovalId,
+                    consumeApprovalToken: consumeOnDiskApprovalToken
+                )
+                if case .rpcSideEffect(let rpcEffect) = outcome.sideEffect {
+                    let errMsg = self.executeRpcSideEffect(rpcEffect, snapshot.nowEpochSecs)
+                    return (outcome, errMsg)
+                }
+                return (outcome, nil)
+            }
+            let (outcome, rpcSideEffectErr) = serializeMutation ? withConfigMutationLock(dispatchAndRun) : dispatchAndRun()
 
             switch outcome.sideEffect {
             case .none:
@@ -634,8 +600,8 @@ final class OwoCtlClient {
                     sendAsyncEnvelope(reply)
                 }
 
-            case .rpcSideEffect(let rpcEffect):
-                if let errMsg = executeRpcSideEffect(rpcEffect, snapshot.nowEpochSecs) {
+            case .rpcSideEffect:
+                if let errMsg = rpcSideEffectErr {
                     if let reqId = jsonStrictInt64(envelope["id"]) {
                         sendAsyncEnvelope([
                             "type": "res",

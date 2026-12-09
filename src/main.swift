@@ -402,6 +402,18 @@ func openMacrosConfigUI(surface: LaunchSurface = .macros, synchronousNotificatio
     launch(owoBin, args)
 }
 
+/// Opens the Pillar 5 Micro-Approval surface (`owo ui approve --detach`) when `owo` is installed.
+func openApprovalUI() {
+    let args = ["ui", "approve", "--detach"]
+    guard let owoBin = findOwoCLI() else {
+        log("owo CLI not found; install with `\(missingOwoInstallCommand)` and run `owo ui approve`")
+        postMissingOwoNotification(synchronous: false)
+        return
+    }
+    log("opening owo \(args.joined(separator: " "))")
+    launch(owoBin, args)
+}
+
 // `--uninstall` removes only the login item; install.sh uninstall handles app bundles and defaults.
 if CommandLine.arguments.contains("--uninstall") {
     do { try SMAppService.mainApp.unregister(); log("removed from login items") }
@@ -1032,6 +1044,21 @@ private func emitTriggerMetadataIfSlot(_ key: Key, fallbackKind: MacroActionKind
     guard case .slot(let slot) = key else { return }
     let action = activeConfig.actions[slot] ?? MacroAction(label: nil, kind: fallbackKind)
     owoCtlClient?.emitMacrosTrigger(slot: slot, action: action)
+}
+
+/// Executes an already-approved `MacroAction` directly without re-reading `macros.toml` (avoiding TOCTOU).
+func executeApprovedMacroAction(slot: MacroSlot, action: MacroAction) {
+    switch action.kind {
+    case .type(let text):
+        act(.type(text), .slot(slot))
+    case .run(let argv):
+        act(.run(argv), .slot(slot))
+    case .script:
+        var single = MacrosConfig.default
+        single.actions = [slot: action]
+        let toml = formatMacrosToml(single)
+        act(decide(.slot(slot), actionWorld(macrosToml: toml, actions: nil)), .slot(slot))
+    }
 }
 
 func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.muxProbeTimeoutMs)) {

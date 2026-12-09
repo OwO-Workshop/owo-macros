@@ -1,5 +1,6 @@
 // Pure Service RPC v1 framing, mcp-policy.toml evaluation, and Pillar 5 owo_macros_* MCP dispatcher.
-// Foundation-only: zero disk, socket, clock, or AppKit I/O so tests.swift exercises every branch directly.
+// Foundation + CryptoKit only: zero disk, socket, clock, or AppKit I/O so tests.swift exercises every branch directly.
+import CryptoKit
 import Foundation
 
 /// OwO Service RPC protocol version (matches `owo-ipc::SERVICE_RPC_VERSION`).
@@ -14,14 +15,260 @@ let maxRpcJsonDepth = 64
 /// Default lifetime (10 minutes) for a staged Concept C Micro-Approval Card.
 let approvalCardTtlSecs: UInt64 = 600
 
+/// Strict single-use lifetime (60 seconds) for an approved Pillar 5 `approval_token`.
+let approvalTokenTtlSecs: UInt64 = 60
+
 /// Maximum concurrent pending Micro-Approval Cards (anti-DoS bound).
 let maxPendingApprovalCards = 64
+
+/// JSON-RPC 2.0 server error codes mapped to stable `owo-ctl/v1` error codes.
+let rpcErrorUnauthorized = -32001
+let rpcErrorPolicyDenied = -32003
+let rpcErrorSecretRejected = -32004
 
 /// Canonical service identity reported over Service RPC v1.
 let macrosServiceName = "macros"
 let macrosBundleIdentifier = "dev.constdecimalserrno.owo-macros"
 let macrosSocketDisplayPath = "~/Library/Application Support/owo/macros/control.sock"
 let mcpPolicyDisplayPath = "~/.config/owo/mcp-policy.toml"
+
+/// Decoded kernel peer identity extracted from a verified 32-byte Mach `audit_token_t`.
+struct VerifiedPeerAuditIdentity: Equatable {
+    let euid: UInt32
+    let pid: Int32
+    let pidVersion: Int32
+    let auditTokenWords: [UInt32]
+}
+
+/// Purely validates a 32-byte Mach `audit_token_t` (8 x `UInt32`) against expected UID and PID.
+/// Rejects wrong word counts, all-zero tokens, `INVALID_AUDIT_TOKEN` (`[UInt32.max; 8]`),
+/// non-positive PIDs, mismatched `euid` (`val.1`), and mismatched `pid` (`val.5`).
+func validateAuditTokenWords(
+    _ words: [UInt32],
+    expectedUid: UInt32,
+    expectedPid: Int32
+) -> VerifiedPeerAuditIdentity? {
+    guard words.count == 8 else { return nil }
+    if words.allSatisfy({ $0 == 0 }) { return nil }
+    if words.allSatisfy({ $0 == UInt32.max }) { return nil }
+    guard expectedPid > 0 else { return nil }
+    let euid = words[1]
+    let pid = Int32(bitPattern: words[5])
+    let pidVersion = Int32(bitPattern: words[7])
+    guard euid == expectedUid, pid > 0, pid == expectedPid else { return nil }
+    return VerifiedPeerAuditIdentity(
+        euid: euid,
+        pid: pid,
+        pidVersion: pidVersion,
+        auditTokenWords: words
+    )
+}
+
+/// Precompiled `RULE-036` secret detection patterns (pure Foundation regexes; never echo matched text).
+private let rule036SecretRegexes: [NSRegularExpression] = {
+    let patterns = [
+        #"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----"#,
+        #"(?i)authorization\s*[:=]\s*(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"#,
+        #"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"#,
+        #"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b"#,
+        #"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"#,
+        #"\bgithub_pat_[A-Za-z0-9_]{20,}\b"#,
+        #"\bsk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b"#,
+        #"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"#,
+        #"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"#,
+        #"\bAIza[0-9A-Za-z_-]{35}\b"#,
+        #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#,
+        #"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|password)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?"#,
+    ]
+    return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+}()
+
+/// Returns `true` if `text` matches any `RULE-036` secret pattern.
+func containsSecretPattern(_ text: String) -> Bool {
+    guard !text.isEmpty else { return false }
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    for regex in rule036SecretRegexes {
+        if regex.firstMatch(in: text, options: [], range: range) != nil {
+            return true
+        }
+    }
+    return false
+}
+
+/// Recursively scans any JSON value (strings, arrays, dictionary keys & values) for `RULE-036` secret patterns.
+/// Fails closed (returns `true`) if nesting exceeds `maxDepth`.
+func containsSecretInJSON(_ value: Any, maxDepth: Int = maxRpcJsonDepth) -> Bool {
+    guard maxDepth >= 0 else { return true }
+    if let str = value as? String {
+        return containsSecretPattern(str)
+    }
+    if let array = value as? [Any] {
+        return array.contains { containsSecretInJSON($0, maxDepth: maxDepth - 1) }
+    }
+    if let dict = value as? [String: Any] {
+        for (key, nested) in dict {
+            if containsSecretPattern(key) || containsSecretInJSON(nested, maxDepth: maxDepth - 1) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+/// Validates Pillar 5 `approval_token` format (`^apr_[0-9a-f]{16,64}$`).
+func isValidApprovalTokenFormat(_ token: String) -> Bool {
+    guard token.hasPrefix("apr_") else { return false }
+    let hex = token.dropFirst(4)
+    guard hex.count >= 16, hex.count <= 64 else { return false }
+    return hex.unicodeScalars.allSatisfy {
+        ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f")
+    }
+}
+
+/// Computes deterministic lowercase hex SHA-256 of canonical sorted-keys JSON arguments.
+func canonicalArgumentsSha256(_ arguments: [String: Any]) -> String? {
+    guard JSONSerialization.isValidJSONObject(arguments),
+          let data = try? JSONSerialization.data(
+              withJSONObject: arguments,
+              options: [.sortedKeys, .withoutEscapingSlashes]
+          ) else {
+        return nil
+    }
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+/// Request context passed to a Pillar 5 `approval_token` verifier/consumer.
+struct ApprovalVerificationRequest: Equatable {
+    let token: String
+    let command: String
+    let tool: String
+    let argumentsSha256: String
+    let nowEpochSecs: UInt64
+}
+
+/// Outcome of verifying and atomically consuming a single-use Pillar 5 `approval_token`.
+enum ApprovalVerificationResult: Equatable {
+    case approved
+    case unauthorized(String)
+}
+
+/// Default fail-closed token consumer when no backing approval store is supplied.
+func defaultFailClosedApprovalConsumer(_ request: ApprovalVerificationRequest) -> ApprovalVerificationResult {
+    .unauthorized("approval token store unavailable")
+}
+
+/// Parses a strict non-negative JSON integer (`0...UInt64.max`), rejecting booleans, strings, negatives, and fractions.
+func parseStrictNonNegativeUInt64(_ raw: Any) -> UInt64? {
+    guard let num = raw as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID() else {
+        return nil
+    }
+    let dbl = num.doubleValue
+    guard dbl.isFinite, dbl >= 0, floor(dbl) == dbl else {
+        return nil
+    }
+    if num.int64Value < 0 {
+        return nil
+    }
+    return num.uint64Value
+}
+
+/// Purely validates a persisted Pillar 5 approval card JSON record against `request`
+/// (`status == "approved"`, single-use, `60 s` token TTL, and exact `command + arguments_sha256` binding).
+func evaluateApprovalTokenRecord(
+    _ data: Data,
+    request: ApprovalVerificationRequest
+) -> ApprovalVerificationResult {
+    guard isValidApprovalTokenFormat(request.token) else {
+        return .unauthorized("malformed approval_token format")
+    }
+    guard let root = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+        return .unauthorized("malformed approval record")
+    }
+
+    let recordToken = (root["approval_token"] as? String) ?? (root["id"] as? String)
+    guard recordToken == request.token else {
+        return .unauthorized("approval token identifier mismatch")
+    }
+
+    guard let status = root["status"] as? String, status == "approved" else {
+        return .unauthorized("approval token is not in approved state")
+    }
+
+    if let rawConsumed = root["consumed"] {
+        guard let consumedNum = rawConsumed as? NSNumber,
+              CFGetTypeID(consumedNum) == CFBooleanGetTypeID() else {
+            return .unauthorized("approval record has invalid consumed flag")
+        }
+        if consumedNum.boolValue {
+            return .unauthorized("approval token already consumed")
+        }
+    }
+
+    if let command = root["command"] as? String {
+        guard command == request.command else {
+            return .unauthorized("approval token command mismatch")
+        }
+    } else if let tool = root["tool"] as? String {
+        guard tool == request.tool else {
+            return .unauthorized("approval token tool mismatch")
+        }
+    } else {
+        return .unauthorized("approval record missing command binding")
+    }
+
+    guard let recordArgsSha = root["arguments_sha256"] as? String,
+          recordArgsSha == request.argumentsSha256 else {
+        return .unauthorized("approval token arguments digest mismatch")
+    }
+
+    var approvedAt: UInt64?
+    if let rawApprovedAt = root["approved_at_secs"] {
+        guard let parsed = parseStrictNonNegativeUInt64(rawApprovedAt) else {
+            return .unauthorized("approval record has invalid approved_at_secs")
+        }
+        approvedAt = parsed
+    }
+
+    var tokenExpiresAt: UInt64?
+    if let rawTokenExp = root["token_expires_at_secs"] {
+        guard let parsed = parseStrictNonNegativeUInt64(rawTokenExp) else {
+            return .unauthorized("approval record has invalid token_expires_at_secs")
+        }
+        tokenExpiresAt = parsed
+    }
+
+    var cardExpiresAt: UInt64?
+    if let rawCardExp = root["expires_at_secs"] {
+        guard let parsed = parseStrictNonNegativeUInt64(rawCardExp) else {
+            return .unauthorized("approval record has invalid expires_at_secs")
+        }
+        cardExpiresAt = parsed
+    }
+
+    guard approvedAt != nil || tokenExpiresAt != nil else {
+        return .unauthorized("approval record missing token expiry timestamp")
+    }
+    if let approvedAt {
+        guard request.nowEpochSecs >= approvedAt,
+              request.nowEpochSecs - approvedAt < approvalTokenTtlSecs else {
+            return .unauthorized("approval token expired")
+        }
+    }
+    if let tokenExpiresAt {
+        guard request.nowEpochSecs < tokenExpiresAt else {
+            return .unauthorized("approval token expired")
+        }
+    }
+    if let cardExpiresAt {
+        guard request.nowEpochSecs < cardExpiresAt else {
+            return .unauthorized("approval card expired")
+        }
+    }
+
+    return .approved
+}
 
 /// Validates a Unix socket path against emptiness, traversal (`..`), NUL/control bytes, and `sun_path` cap.
 func validateControlSocketPath(_ path: String) -> String? {
@@ -627,14 +874,16 @@ struct RpcRuntimeSnapshot {
     var automationPermissions: [String: String]
 }
 
-/// Concept C Micro-Approval Card staged for human confirmation in `owo ui macros`.
+/// Concept C Micro-Approval Card staged for human confirmation in `owo ui approve`.
 struct StagedApprovalCard: Equatable {
     let id: String
     let title: String
     let badge: String
     let summary: String
     let scope: String
+    let command: String
     let tool: String
+    let argumentsSha256: String
     let diffLines: [String]
     let danger: Bool
     let createdAtSecs: UInt64
@@ -648,7 +897,9 @@ struct StagedApprovalCard: Equatable {
             "id": id,
             "status": "pending",
             "service": macrosServiceName,
+            "command": command,
             "tool": tool,
+            "arguments_sha256": argumentsSha256,
             "title": title,
             "badge": badge,
             "summary": summary,
@@ -658,7 +909,8 @@ struct StagedApprovalCard: Equatable {
             "high_risk": danger,
             "created_at_secs": createdAtSecs,
             "expires_at_secs": expiresAtSecs,
-            "ui_command": "owo ui macros",
+            "ui_surface": "approve",
+            "ui_command": "owo ui approve",
         ]
         if let proposedToml { dict["proposed_toml"] = proposedToml }
         if let slot { dict["slot"] = slot }
@@ -673,6 +925,8 @@ enum RpcSideEffect: Equatable {
     case requestAutomationPermission(bundleID: String)
     case openSystemSettings(url: String)
     case stageApproval(StagedApprovalCard)
+    case applyConfigToml(toml: String, summary: String)
+    case executeMacroAction(slot: MacroSlot, action: MacroAction)
 }
 
 /// Pure result of dispatching a single Service RPC v1 NDJSON frame.
@@ -771,16 +1025,30 @@ private func buildApprovalRequiredOutcome(id: RpcId, card: StagedApprovalCard) -
         "policy_tier": McpPolicyTier.promptUser.rawValue,
         "approval_id": card.id,
         "service": macrosServiceName,
+        "command": card.command,
         "tool": card.tool,
+        "arguments_sha256": card.argumentsSha256,
         "title": card.title,
         "summary": card.summary,
         "scope": card.scope,
         "diff_lines": card.diffLines,
         "danger": card.danger,
         "expires_at_secs": card.expiresAtSecs,
-        "ui_command": "owo ui macros",
-        "approval_hint": "Approve or deny this action via the 1-click Micro-Approval Card in `owo ui macros`.",
+        "ui_surface": "approve",
+        "ui_command": "owo ui approve",
+        "approval_hint": "Approve or deny this action via the 1-click Micro-Approval Card in `owo ui approve`.",
     ]
+    if containsSecretInJSON(payload) || containsSecretInJSON(card.toJSONDictionary()) {
+        return RpcDispatchOutcome(
+            id: id,
+            responseData: encodeRpcError(
+                id: id,
+                code: rpcErrorSecretRejected,
+                message: "SECRET_REJECTED: staged approval payload contains a secret pattern (RULE-036)"
+            ),
+            sideEffect: .none
+        )
+    }
     return RpcDispatchOutcome(
         id: id,
         responseData: encodeRpcSuccess(id: id, result: encodeToolResult(payload, isError: false)),
@@ -792,7 +1060,8 @@ private func buildApprovalRequiredOutcome(id: RpcId, card: StagedApprovalCard) -
 func dispatchRpcFrame(
     _ frameData: Data,
     snapshot: RpcRuntimeSnapshot,
-    nextApprovalId: () -> String
+    nextApprovalId: () -> String,
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult = defaultFailClosedApprovalConsumer
 ) -> RpcDispatchOutcome {
     let request: RpcRequest
     switch parseRpcRequestFrame(frameData) {
@@ -852,7 +1121,12 @@ func dispatchRpcFrame(
         )
 
     case "tools/call":
-        return dispatchToolCall(request: request, snapshot: snapshot, nextApprovalId: nextApprovalId)
+        return dispatchToolCall(
+            request: request,
+            snapshot: snapshot,
+            nextApprovalId: nextApprovalId,
+            consumeApprovalToken: consumeApprovalToken
+        )
 
     default:
         return RpcDispatchOutcome(
@@ -877,35 +1151,78 @@ private func approvalExpiryEpochSecs(now: UInt64) -> UInt64 {
     return overflow ? UInt64.max : sum
 }
 
+private enum ParsedApprovalToken {
+    case absent
+    case malformed
+    case present(String)
+}
+
+/// Extracts optional `approval_token` from `params["approval_token"]` (or legacy `arguments["approval_token"]`),
+/// returning the cleaned arguments dictionary without `approval_token`.
+private func extractApprovalToken(
+    params: [String: Any],
+    arguments: [String: Any]
+) -> (token: ParsedApprovalToken, cleanArguments: [String: Any]) {
+    var cleanArgs = arguments
+    let rawToken: Any?
+    if let topLevel = params["approval_token"], !(topLevel is NSNull) {
+        rawToken = topLevel
+        cleanArgs.removeValue(forKey: "approval_token")
+    } else if let nested = arguments["approval_token"], !(nested is NSNull) {
+        rawToken = nested
+        cleanArgs.removeValue(forKey: "approval_token")
+    } else {
+        cleanArgs.removeValue(forKey: "approval_token")
+        return (.absent, cleanArgs)
+    }
+
+    guard let tokenStr = rawToken as? String, isValidApprovalTokenFormat(tokenStr) else {
+        return (.malformed, cleanArgs)
+    }
+    return (.present(tokenStr), cleanArgs)
+}
+
 /// Dispatches `tools/call` for the 11 `owo_macros_*` tools under fail-closed `mcp-policy.toml` gating.
 private func dispatchToolCall(
     request: RpcRequest,
     snapshot: RpcRuntimeSnapshot,
-    nextApprovalId: () -> String
+    nextApprovalId: () -> String,
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult
 ) -> RpcDispatchOutcome {
     func rpcErr(_ code: Int, _ message: String) -> RpcDispatchOutcome {
         RpcDispatchOutcome(id: request.id, responseData: encodeRpcError(id: request.id, code: code, message: message), sideEffect: .none)
     }
     func rpcOk(_ payload: [String: Any], sideEffect: RpcSideEffect = .none) -> RpcDispatchOutcome {
-        RpcDispatchOutcome(id: request.id, responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)), sideEffect: sideEffect)
+        if containsSecretInJSON(payload) {
+            return rpcErr(rpcErrorSecretRejected, "SECRET_REJECTED: response payload contains a secret pattern (RULE-036)")
+        }
+        return RpcDispatchOutcome(id: request.id, responseData: encodeRpcSuccess(id: request.id, result: encodeToolResult(payload)), sideEffect: sideEffect)
     }
 
     guard let rawToolName = request.params["name"] as? String, !rawToolName.isEmpty else {
         return rpcErr(-32602, "tools/call requires string 'name'")
     }
-    let arguments: [String: Any]
+    let rawArguments: [String: Any]
     if let rawArgs = request.params["arguments"], !(rawArgs is NSNull) {
         guard let dict = rawArgs as? [String: Any] else {
             return rpcErr(-32602, "tools/call 'arguments' must be a JSON object")
         }
-        arguments = dict
+        rawArguments = dict
     } else {
-        arguments = [:]
+        rawArguments = [:]
     }
+
+    // Fail-closed RULE-036 secret scan on full inbound params (including arguments and approval_token) before policy or staging.
+    if containsSecretInJSON(request.params) {
+        return rpcErr(rpcErrorSecretRejected, "SECRET_REJECTED: request payload contains a secret pattern (RULE-036)")
+    }
+
+    let extracted = extractApprovalToken(params: request.params, arguments: rawArguments)
+    let arguments = extracted.cleanArguments
 
     guard snapshot.policy.tier.isEnabled else {
         let why = snapshot.policy.reason ?? "services.macros is disabled in \(mcpPolicyDisplayPath)"
-        return rpcErr(-32003, "tool '\(rawToolName)' denied by mcp-policy: \(why)")
+        return rpcErr(rpcErrorPolicyDenied, "tool '\(rawToolName)' denied by mcp-policy: \(why)")
     }
 
     guard let tool = MacrosTool.resolve(rawToolName) else {
@@ -914,10 +1231,40 @@ private func dispatchToolCall(
 
     // Fail-closed read-only enforcement: non-read-only tools require `prompt-user` or `allow` in mcp-policy.toml.
     if snapshot.policy.tier == .readOnly && !tool.isReadOnly {
-        return rpcErr(-32003, "tool '\(tool.rawValue)' denied by mcp-policy: services.macros is read-only")
+        return rpcErr(rpcErrorPolicyDenied, "tool '\(tool.rawValue)' denied by mcp-policy: services.macros is read-only")
     }
 
     let expiresAt = approvalExpiryEpochSecs(now: snapshot.nowEpochSecs)
+    let canonicalCommand = "\(macrosServiceName).\(tool.rawValue.dropFirst("owo_macros_".count))"
+
+    func gateDestructiveAction(
+        buildCard: (_ argsSha: String) -> StagedApprovalCard,
+        onApproved: () -> RpcDispatchOutcome
+    ) -> RpcDispatchOutcome {
+        guard let argsSha = canonicalArgumentsSha256(arguments) else {
+            return rpcErr(-32603, "failed to canonicalize arguments for approval binding")
+        }
+        switch extracted.token {
+        case .absent:
+            return buildApprovalRequiredOutcome(id: request.id, card: buildCard(argsSha))
+        case .malformed:
+            return rpcErr(rpcErrorUnauthorized, "UNAUTHORIZED: malformed approval_token")
+        case .present(let token):
+            let req = ApprovalVerificationRequest(
+                token: token,
+                command: canonicalCommand,
+                tool: tool.rawValue,
+                argumentsSha256: argsSha,
+                nowEpochSecs: snapshot.nowEpochSecs
+            )
+            switch consumeApprovalToken(req) {
+            case .approved:
+                return onApproved()
+            case .unauthorized(let why):
+                return rpcErr(rpcErrorUnauthorized, "UNAUTHORIZED: \(why)")
+            }
+        }
+    }
 
     switch tool {
     case .getStatus:
@@ -1052,26 +1399,41 @@ private func dispatchToolCall(
         case .failure(let err):
             return rpcErr(-32602, err.description)
         case .success(let valid):
+            let updatedToml = formatMacrosToml(valid)
             var diff: [String] = []
             if let previous {
                 diff.append("- [macros.actions.\(parsed.0.rawValue)] \(describeActionForDiff(previous))")
             }
             diff.append("+ [macros.actions.\(parsed.0.rawValue)] \(describeActionForDiff(parsed.1))")
-            let card = StagedApprovalCard(
-                id: nextApprovalId(),
-                title: "Update macro action \(parsed.0.rawValue)",
-                badge: McpPolicyTier.promptUser.rawValue,
-                summary: "Set \(parsed.0.rawValue) in \(macrosDisplayPath)",
-                scope: macrosDisplayPath,
-                tool: tool.rawValue,
-                diffLines: diff,
-                danger: false,
-                createdAtSecs: snapshot.nowEpochSecs,
-                expiresAtSecs: expiresAt,
-                proposedToml: formatMacrosToml(valid),
-                slot: parsed.0.rawValue
+            return gateDestructiveAction(
+                buildCard: { argsSha in
+                    StagedApprovalCard(
+                        id: nextApprovalId(),
+                        title: "Update macro action \(parsed.0.rawValue)",
+                        badge: McpPolicyTier.promptUser.rawValue,
+                        summary: "Set \(parsed.0.rawValue) in \(macrosDisplayPath)",
+                        scope: macrosDisplayPath,
+                        command: canonicalCommand,
+                        tool: tool.rawValue,
+                        argumentsSha256: argsSha,
+                        diffLines: diff,
+                        danger: false,
+                        createdAtSecs: snapshot.nowEpochSecs,
+                        expiresAtSecs: expiresAt,
+                        proposedToml: updatedToml,
+                        slot: parsed.0.rawValue
+                    )
+                },
+                onApproved: {
+                    rpcOk([
+                        "status": "applied",
+                        "service": macrosServiceName,
+                        "tool": tool.rawValue,
+                        "slot": parsed.0.rawValue,
+                        "config_path": macrosDisplayPath,
+                    ], sideEffect: .applyConfigToml(toml: updatedToml, summary: "set_action \(parsed.0.rawValue)"))
+                }
             )
-            return buildApprovalRequiredOutcome(id: request.id, card: card)
         }
 
     case .removeAction:
@@ -1087,21 +1449,36 @@ private func dispatchToolCall(
         }
         var candidate = snapshot.config
         candidate.actions.removeValue(forKey: slot)
-        let card = StagedApprovalCard(
-            id: nextApprovalId(),
-            title: "Remove macro action \(slot.rawValue)",
-            badge: McpPolicyTier.promptUser.rawValue,
-            summary: "Remove \(slot.rawValue) from \(macrosDisplayPath)",
-            scope: macrosDisplayPath,
-            tool: tool.rawValue,
-            diffLines: ["- [macros.actions.\(slot.rawValue)] \(describeActionForDiff(existing))"],
-            danger: false,
-            createdAtSecs: snapshot.nowEpochSecs,
-            expiresAtSecs: expiresAt,
-            proposedToml: formatMacrosToml(candidate),
-            slot: slot.rawValue
+        let updatedToml = formatMacrosToml(candidate)
+        return gateDestructiveAction(
+            buildCard: { argsSha in
+                StagedApprovalCard(
+                    id: nextApprovalId(),
+                    title: "Remove macro action \(slot.rawValue)",
+                    badge: McpPolicyTier.promptUser.rawValue,
+                    summary: "Remove \(slot.rawValue) from \(macrosDisplayPath)",
+                    scope: macrosDisplayPath,
+                    command: canonicalCommand,
+                    tool: tool.rawValue,
+                    argumentsSha256: argsSha,
+                    diffLines: ["- [macros.actions.\(slot.rawValue)] \(describeActionForDiff(existing))"],
+                    danger: false,
+                    createdAtSecs: snapshot.nowEpochSecs,
+                    expiresAtSecs: expiresAt,
+                    proposedToml: updatedToml,
+                    slot: slot.rawValue
+                )
+            },
+            onApproved: {
+                rpcOk([
+                    "status": "applied",
+                    "service": macrosServiceName,
+                    "tool": tool.rawValue,
+                    "slot": slot.rawValue,
+                    "config_path": macrosDisplayPath,
+                ], sideEffect: .applyConfigToml(toml: updatedToml, summary: "remove_action \(slot.rawValue)"))
+            }
         )
-        return buildApprovalRequiredOutcome(id: request.id, card: card)
 
     case .setProfile:
         if let err = rejectUnknownArgs(arguments, allowed: ["keypad_profile"], tool: tool) { return rpcErr(-32602, err) }
@@ -1118,24 +1495,39 @@ private func dispatchToolCall(
         case .failure(let err):
             return rpcErr(-32602, err.description)
         case .success(let valid):
-            let card = StagedApprovalCard(
-                id: nextApprovalId(),
-                title: "Switch keypad profile to \(profile.rawValue)",
-                badge: McpPolicyTier.promptUser.rawValue,
-                summary: "Update keypad_profile in \(macrosDisplayPath)",
-                scope: macrosDisplayPath,
-                tool: tool.rawValue,
-                diffLines: [
-                    "- keypad_profile = \"\(snapshot.config.keypadProfile.rawValue)\"",
-                    "+ keypad_profile = \"\(profile.rawValue)\"",
-                ],
-                danger: false,
-                createdAtSecs: snapshot.nowEpochSecs,
-                expiresAtSecs: expiresAt,
-                proposedToml: formatMacrosToml(valid),
-                slot: nil
+            let updatedToml = formatMacrosToml(valid)
+            return gateDestructiveAction(
+                buildCard: { argsSha in
+                    StagedApprovalCard(
+                        id: nextApprovalId(),
+                        title: "Switch keypad profile to \(profile.rawValue)",
+                        badge: McpPolicyTier.promptUser.rawValue,
+                        summary: "Update keypad_profile in \(macrosDisplayPath)",
+                        scope: macrosDisplayPath,
+                        command: canonicalCommand,
+                        tool: tool.rawValue,
+                        argumentsSha256: argsSha,
+                        diffLines: [
+                            "- keypad_profile = \"\(snapshot.config.keypadProfile.rawValue)\"",
+                            "+ keypad_profile = \"\(profile.rawValue)\"",
+                        ],
+                        danger: false,
+                        createdAtSecs: snapshot.nowEpochSecs,
+                        expiresAtSecs: expiresAt,
+                        proposedToml: updatedToml,
+                        slot: nil
+                    )
+                },
+                onApproved: {
+                    rpcOk([
+                        "status": "applied",
+                        "service": macrosServiceName,
+                        "tool": tool.rawValue,
+                        "keypad_profile": profile.rawValue,
+                        "config_path": macrosDisplayPath,
+                    ], sideEffect: .applyConfigToml(toml: updatedToml, summary: "set_profile \(profile.rawValue)"))
+                }
             )
-            return buildApprovalRequiredOutcome(id: request.id, card: card)
         }
 
     case .setHopHotkey:
@@ -1152,24 +1544,39 @@ private func dispatchToolCall(
         case .failure(let err):
             return rpcErr(-32602, err.description)
         case .success(let valid):
-            let card = StagedApprovalCard(
-                id: nextApprovalId(),
-                title: "Change hop hotkey to \(valid.hopHotkey)",
-                badge: McpPolicyTier.promptUser.rawValue,
-                summary: "Update hop_hotkey in \(macrosDisplayPath)",
-                scope: macrosDisplayPath,
-                tool: tool.rawValue,
-                diffLines: [
-                    "- hop_hotkey = \"\(snapshot.config.hopHotkey)\"",
-                    "+ hop_hotkey = \"\(valid.hopHotkey)\"",
-                ],
-                danger: false,
-                createdAtSecs: snapshot.nowEpochSecs,
-                expiresAtSecs: expiresAt,
-                proposedToml: formatMacrosToml(valid),
-                slot: nil
+            let updatedToml = formatMacrosToml(valid)
+            return gateDestructiveAction(
+                buildCard: { argsSha in
+                    StagedApprovalCard(
+                        id: nextApprovalId(),
+                        title: "Change hop hotkey to \(valid.hopHotkey)",
+                        badge: McpPolicyTier.promptUser.rawValue,
+                        summary: "Update hop_hotkey in \(macrosDisplayPath)",
+                        scope: macrosDisplayPath,
+                        command: canonicalCommand,
+                        tool: tool.rawValue,
+                        argumentsSha256: argsSha,
+                        diffLines: [
+                            "- hop_hotkey = \"\(snapshot.config.hopHotkey)\"",
+                            "+ hop_hotkey = \"\(valid.hopHotkey)\"",
+                        ],
+                        danger: false,
+                        createdAtSecs: snapshot.nowEpochSecs,
+                        expiresAtSecs: expiresAt,
+                        proposedToml: updatedToml,
+                        slot: nil
+                    )
+                },
+                onApproved: {
+                    rpcOk([
+                        "status": "applied",
+                        "service": macrosServiceName,
+                        "tool": tool.rawValue,
+                        "hop_hotkey": valid.hopHotkey,
+                        "config_path": macrosDisplayPath,
+                    ], sideEffect: .applyConfigToml(toml: updatedToml, summary: "set_hop_hotkey \(valid.hopHotkey)"))
+                }
             )
-            return buildApprovalRequiredOutcome(id: request.id, card: card)
         }
 
     case .runAction:
@@ -1180,20 +1587,40 @@ private func dispatchToolCall(
         guard let action = snapshot.config.actions[slot] else {
             return rpcErr(-32602, "no action configured for slot '\(slot.rawValue)'")
         }
-        let card = StagedApprovalCard(
-            id: nextApprovalId(),
-            title: "Execute macro \(slot.rawValue)",
-            badge: McpPolicyTier.promptUser.rawValue,
-            summary: "Run configured macro \(slot.rawValue): \(describeActionForDiff(action))",
-            scope: "macros.actions.\(slot.rawValue)",
-            tool: tool.rawValue,
-            diffLines: ["! execute \(slot.rawValue): \(describeActionForDiff(action))"],
-            danger: true,
-            createdAtSecs: snapshot.nowEpochSecs,
-            expiresAtSecs: expiresAt,
-            proposedToml: nil,
-            slot: slot.rawValue
+        let kindStr: String
+        switch action.kind {
+        case .type: kindStr = "type"
+        case .run: kindStr = "run"
+        case .script: kindStr = "script"
+        }
+        return gateDestructiveAction(
+            buildCard: { argsSha in
+                StagedApprovalCard(
+                    id: nextApprovalId(),
+                    title: "Execute macro \(slot.rawValue)",
+                    badge: McpPolicyTier.promptUser.rawValue,
+                    summary: "Run configured macro \(slot.rawValue): \(describeActionForDiff(action))",
+                    scope: "macros.actions.\(slot.rawValue)",
+                    command: canonicalCommand,
+                    tool: tool.rawValue,
+                    argumentsSha256: argsSha,
+                    diffLines: ["! execute \(slot.rawValue): \(describeActionForDiff(action))"],
+                    danger: true,
+                    createdAtSecs: snapshot.nowEpochSecs,
+                    expiresAtSecs: expiresAt,
+                    proposedToml: nil,
+                    slot: slot.rawValue
+                )
+            },
+            onApproved: {
+                rpcOk([
+                    "status": "executed",
+                    "service": macrosServiceName,
+                    "tool": tool.rawValue,
+                    "slot": slot.rawValue,
+                    "kind": kindStr,
+                ], sideEffect: .executeMacroAction(slot: slot, action: action))
+            }
         )
-        return buildApprovalRequiredOutcome(id: request.id, card: card)
     }
 }

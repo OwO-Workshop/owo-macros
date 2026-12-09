@@ -820,6 +820,9 @@ func buildMacrosTriggerEventEnvelope(
     if let label = action.label, !label.isEmpty {
         payload["label"] = String(label.prefix(64))
     }
+    if containsSecretInJSON(payload) {
+        return nil
+    }
     guard let encoded = try? JSONSerialization.data(withJSONObject: payload, options: []),
           encoded.count <= owoCtlMaxEventPayloadBytes else {
         return nil
@@ -917,7 +920,8 @@ func dispatchOwoCtlInbound(
     snapshot: RpcRuntimeSnapshot,
     isMacroExecuting: Bool,
     lastConfigBlake3: String?,
-    nextApprovalId: () -> String
+    nextApprovalId: () -> String,
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult = defaultFailClosedApprovalConsumer
 ) -> OwoCtlInboundOutcome {
     guard let type = envelope["type"] as? String else {
         return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
@@ -1067,7 +1071,8 @@ func dispatchOwoCtlInbound(
                 id: id,
                 params: params,
                 snapshot: snapshot,
-                nextApprovalId: nextApprovalId
+                nextApprovalId: nextApprovalId,
+                consumeApprovalToken: consumeApprovalToken
             )
 
         default:
@@ -1087,12 +1092,20 @@ private func dispatchOwoCtlCommandInvoke(
     id: Int64,
     params: [String: Any],
     snapshot: RpcRuntimeSnapshot,
-    nextApprovalId: () -> String
+    nextApprovalId: () -> String,
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult
 ) -> OwoCtlInboundOutcome {
     guard let command = params["command"] as? String,
           let arguments = params["arguments"] as? [String: Any] else {
         return OwoCtlInboundOutcome(
             replyEnvelope: ctlErrRes(id: id, code: "INVALID_PARAMS", message: "command.invoke requires string 'command' and object 'arguments'"),
+            sideEffect: .none
+        )
+    }
+
+    if containsSecretInJSON(params) {
+        return OwoCtlInboundOutcome(
+            replyEnvelope: ctlErrRes(id: id, code: "SECRET_REJECTED", message: "request payload contains a secret pattern (RULE-036)"),
             sideEffect: .none
         )
     }
@@ -1128,6 +1141,12 @@ private func dispatchOwoCtlCommandInvoke(
         }
         let report = buildOwoCtlHealthReportEnvelope(snapshot: snapshot, nowMs: snapshot.nowEpochSecs * 1000)
         let output = (report["params"] as? [String: Any]) ?? [:]
+        if containsSecretInJSON(output) {
+            return OwoCtlInboundOutcome(
+                replyEnvelope: ctlErrRes(id: id, code: "SECRET_REJECTED", message: "response payload contains a secret pattern (RULE-036)"),
+                sideEffect: .none
+            )
+        }
         return OwoCtlInboundOutcome(
             replyEnvelope: ctlOkRes(id: id, result: [
                 "command": command,
@@ -1147,14 +1166,18 @@ private func dispatchOwoCtlCommandInvoke(
 
     let action = String(command.dropFirst("macros.".count))
     let rpcToolName = "owo_macros_\(action)"
+    var syntheticParams: [String: Any] = [
+        "name": rpcToolName,
+        "arguments": arguments,
+    ]
+    if let rawApprovalToken = params["approval_token"] {
+        syntheticParams["approval_token"] = rawApprovalToken
+    }
     let syntheticReq: [String: Any] = [
         "jsonrpc": "2.0",
         "id": id,
         "method": "tools/call",
-        "params": [
-            "name": rpcToolName,
-            "arguments": arguments,
-        ],
+        "params": syntheticParams,
     ]
     guard let reqData = try? JSONSerialization.data(withJSONObject: syntheticReq, options: []) else {
         return OwoCtlInboundOutcome(
@@ -1163,7 +1186,12 @@ private func dispatchOwoCtlCommandInvoke(
         )
     }
 
-    let rpcOutcome = dispatchRpcFrame(reqData, snapshot: snapshot, nextApprovalId: nextApprovalId)
+    let rpcOutcome = dispatchRpcFrame(
+        reqData,
+        snapshot: snapshot,
+        nextApprovalId: nextApprovalId,
+        consumeApprovalToken: consumeApprovalToken
+    )
 
     if case .stageApproval(let card) = rpcOutcome.sideEffect {
         return OwoCtlInboundOutcome(
@@ -1174,7 +1202,7 @@ private func dispatchOwoCtlCommandInvoke(
                 retryable: false,
                 approvalId: card.id,
                 data: [
-                    "ui_surface": "macros",
+                    "ui_surface": "approve",
                     "expires_at_secs": card.expiresAtSecs,
                     "high_risk": card.danger,
                 ]
@@ -1196,7 +1224,9 @@ private func dispatchOwoCtlCommandInvoke(
         let msg = (rpcErr["message"] as? String) ?? "command failed"
         let ctlCode: String
         switch rpcCode {
-        case -32003: ctlCode = "POLICY_DENIED"
+        case rpcErrorUnauthorized: ctlCode = "UNAUTHORIZED"
+        case rpcErrorPolicyDenied: ctlCode = "POLICY_DENIED"
+        case rpcErrorSecretRejected: ctlCode = "SECRET_REJECTED"
         case -32601: ctlCode = "METHOD_NOT_FOUND"
         case -32602: ctlCode = "INVALID_PARAMS"
         default: ctlCode = "INTERNAL_ERROR"
