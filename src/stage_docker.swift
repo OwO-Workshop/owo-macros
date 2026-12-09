@@ -95,10 +95,8 @@ private func openWatchStageSocket(socketPath: String, sessionId: String) -> Int3
         }
     }
 
-    var peerUid: uid_t = 0
-    var peerGid: gid_t = 0
-    guard getpeereid(fd, &peerUid, &peerGid) == 0, peerUid == geteuid() else {
-        writeStageError("refusing control socket owned by mismatched peer UID")
+    guard verifyLocalUnixPeer(fd, context: "dock-window") != nil else {
+        writeStageError("refusing control socket: peer failed getpeereid() + LOCAL_PEERPID + LOCAL_PEERTOKEN verification")
         return nil
     }
 

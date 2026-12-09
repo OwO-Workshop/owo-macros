@@ -34,20 +34,6 @@ func darwinUserTempDirectory() -> String? {
     return String(cString: buf)
 }
 
-/// Verifies `audit_token_t` is neither all-zero nor `[UInt32.max; 8]` and matches expected UID and PID.
-private func validatePeerAuditToken(_ token: audit_token_t, expectedUid: uid_t, expectedPid: pid_t) -> Bool {
-    let words: [UInt32] = [
-        token.val.0, token.val.1, token.val.2, token.val.3,
-        token.val.4, token.val.5, token.val.6, token.val.7,
-    ]
-    if words.allSatisfy({ $0 == 0 }) { return false }
-    if words.allSatisfy({ $0 == UInt32.max }) { return false }
-    guard token.val.1 == expectedUid else { return false }
-    let tokenPid = pid_t(bitPattern: token.val.5)
-    guard tokenPid > 0, tokenPid == expectedPid else { return false }
-    return true
-}
-
 private struct PeerAuthError: Error {
     let message: String
 }
@@ -78,13 +64,17 @@ private func verifyOwodPeer(_ fd: Int32) -> Result<pid_t, PeerAuthError> {
     let tokenRc = withUnsafeMutablePointer(to: &token) { ptr in
         getsockopt(fd, SOL_LOCAL, ctlLocalPeerTokenOption, ptr, &tokenLen)
     }
+    let words: [UInt32] = [
+        token.val.0, token.val.1, token.val.2, token.val.3,
+        token.val.4, token.val.5, token.val.6, token.val.7,
+    ]
     guard tokenRc == 0,
           Int(tokenLen) == MemoryLayout<audit_token_t>.size,
-          validatePeerAuditToken(token, expectedUid: expectedUid, expectedPid: peerPid) else {
+          let identity = validateAuditTokenWords(words, expectedUid: expectedUid, expectedPid: peerPid) else {
         return .failure(PeerAuthError(message: "LOCAL_PEERTOKEN verification failed (all-zero, invalid, or uid/pid mismatch)"))
     }
 
-    return .success(peerPid)
+    return .success(identity.pid)
 }
 
 /// Checks socket parent directory and socket node permissions without following symlinks.
@@ -625,7 +615,8 @@ final class OwoCtlClient {
                 snapshot: snapshot,
                 isMacroExecuting: isMacroExecuting(),
                 lastConfigBlake3: lastBlake3,
-                nextApprovalId: nextApprovalId
+                nextApprovalId: nextApprovalId,
+                consumeApprovalToken: consumeOnDiskApprovalToken
             )
 
             switch outcome.sideEffect {

@@ -1554,5 +1554,419 @@ enum Tests {
             failed += 1
             print("FAIL  macros.trigger event failed to build or validate")
         }
+
+        // 18. Ticket #21: Pillar 5 approval_token execution, RULE-036 secret scan, and strict LOCAL_PEERTOKEN auth
+        // 18a. Approval token format validation
+        expect("valid 32-hex approval token accepted", isValidApprovalTokenFormat("apr_0123456789abcdef0123456789abcdef"), true)
+        expect("valid 16-hex approval token accepted", isValidApprovalTokenFormat("apr_0123456789abcdef"), true)
+        expect("valid 64-hex approval token accepted", isValidApprovalTokenFormat("apr_" + String(repeating: "a", count: 64)), true)
+        expect("short approval token rejected", isValidApprovalTokenFormat("apr_0123456789abcde"), false)
+        expect("too-long approval token rejected", isValidApprovalTokenFormat("apr_" + String(repeating: "a", count: 65)), false)
+        expect("uppercase approval token rejected", isValidApprovalTokenFormat("apr_0123456789ABCDEF"), false)
+        expect("traversal approval token rejected", isValidApprovalTokenFormat("apr_../etc/passwd0000"), false)
+        expect("missing prefix approval token rejected", isValidApprovalTokenFormat("0123456789abcdef"), false)
+
+        // 18b. Canonical arguments SHA-256 determinism
+        let argsOrderA: [String: Any] = ["slot": "f16", "type": "hello", "label": "Greet"]
+        let argsOrderB: [String: Any] = ["label": "Greet", "type": "hello", "slot": "f16"]
+        let shaA = canonicalArgumentsSha256(argsOrderA)
+        let shaB = canonicalArgumentsSha256(argsOrderB)
+        expect("canonicalArgumentsSha256 is 64 hex chars", shaA?.count, 64)
+        expect("canonicalArgumentsSha256 is key-order invariant", shaA, shaB)
+
+        // 18c. Pure approval token record evaluation (60s TTL, single-use, command + args hash binding)
+        let validTok = "apr_0123456789abcdef0123456789abcdef"
+        let profArgs: [String: Any] = ["keypad_profile": "wooting-uwu"]
+        let profSha = canonicalArgumentsSha256(profArgs) ?? ""
+        let evalNow: UInt64 = 1_700_000_100
+        let evalReq = ApprovalVerificationRequest(
+            token: validTok,
+            command: "macros.set_profile",
+            tool: "owo_macros_set_profile",
+            argumentsSha256: profSha,
+            nowEpochSecs: evalNow
+        )
+
+        func makeRecordData(_ dict: [String: Any]) -> Data {
+            (try? JSONSerialization.data(withJSONObject: dict, options: [])) ?? Data()
+        }
+
+        let goodRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "command": "macros.set_profile",
+            "tool": "owo_macros_set_profile",
+            "arguments_sha256": profSha,
+            "approved_at_secs": evalNow - 10,
+            "token_expires_at_secs": evalNow + 50,
+            "expires_at_secs": evalNow + 500,
+        ])
+        expect("evaluateApprovalTokenRecord accepts valid approved token",
+               evaluateApprovalTokenRecord(goodRecord, request: evalReq), .approved)
+
+        let pendingRecord = makeRecordData([
+            "id": validTok,
+            "status": "pending",
+            "command": "macros.set_profile",
+            "arguments_sha256": profSha,
+            "approved_at_secs": evalNow - 5,
+            "token_expires_at_secs": evalNow + 55,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(pendingRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects pending card", true, true)
+        } else {
+            failed += 1
+            print("FAIL  pending card should be rejected")
+        }
+
+        let consumedRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "consumed": true,
+            "command": "macros.set_profile",
+            "arguments_sha256": profSha,
+            "approved_at_secs": evalNow - 5,
+            "token_expires_at_secs": evalNow + 55,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(consumedRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects consumed token", true, true)
+        } else {
+            failed += 1
+            print("FAIL  consumed token should be rejected")
+        }
+
+        let expiredTokenRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "command": "macros.set_profile",
+            "arguments_sha256": profSha,
+            "approved_at_secs": evalNow - 61,
+            "token_expires_at_secs": evalNow - 1,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(expiredTokenRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects expired >60s token", true, true)
+        } else {
+            failed += 1
+            print("FAIL  expired token should be rejected")
+        }
+
+        let wrongCmdRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "command": "macros.run_action",
+            "arguments_sha256": profSha,
+            "approved_at_secs": evalNow - 5,
+            "token_expires_at_secs": evalNow + 55,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(wrongCmdRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects mismatched command", true, true)
+        } else {
+            failed += 1
+            print("FAIL  mismatched command should be rejected")
+        }
+
+        let wrongArgsRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "command": "macros.set_profile",
+            "arguments_sha256": String(repeating: "0", count: 64),
+            "approved_at_secs": evalNow - 5,
+            "token_expires_at_secs": evalNow + 55,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(wrongArgsRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects mismatched arguments_sha256", true, true)
+        } else {
+            failed += 1
+            print("FAIL  mismatched arguments_sha256 should be rejected")
+        }
+
+        // 18d. Missing approval_token stages card with ui_surface: "approve" and does not mutate/exec
+        let stagedMutCmd = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 30, "method": "command.invoke", "params": ["command": "macros.set_profile", "arguments": profArgs]],
+            snapshot: promptSnap, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        let stagedErr = stagedMutCmd.replyEnvelope?["error"] as? [String: Any]
+        let stagedData = stagedErr?["data"] as? [String: Any]
+        expect("command.invoke missing token returns APPROVAL_REQUIRED", stagedErr?["code"] as? String, "APPROVAL_REQUIRED")
+        expect("command.invoke APPROVAL_REQUIRED uses ui_surface approve", stagedData?["ui_surface"] as? String, "approve")
+        if case .rpcSideEffect(.stageApproval(let card)) = stagedMutCmd.sideEffect {
+            expect("staged card binds command", card.command, "macros.set_profile")
+            expect("staged card binds arguments_sha256", card.argumentsSha256, profSha)
+            expect("staged card JSON sets ui_surface approve", card.toJSONDictionary()["ui_surface"] as? String, "approve")
+            expect("staged card JSON sets ui_command owo ui approve", card.toJSONDictionary()["ui_command"] as? String, "owo ui approve")
+        } else {
+            failed += 1
+            print("FAIL  expected stageApproval side effect when approval_token absent")
+        }
+
+        // 18e. Valid single-use approval_token applies config mutation once, replay fails closed with UNAUTHORIZED
+        var consumedTokens: Set<String> = []
+        let singleUseStore: (ApprovalVerificationRequest) -> ApprovalVerificationResult = { req in
+            guard req.token == validTok, !consumedTokens.contains(req.token) else {
+                return .unauthorized("token unknown or already consumed")
+            }
+            let record = makeRecordData([
+                "id": validTok,
+                "status": "approved",
+                "command": "macros.set_profile",
+                "tool": "owo_macros_set_profile",
+                "arguments_sha256": profSha,
+                "approved_at_secs": req.nowEpochSecs - 5,
+                "token_expires_at_secs": req.nowEpochSecs + 55,
+            ])
+            let res = evaluateApprovalTokenRecord(record, request: req)
+            if case .approved = res {
+                consumedTokens.insert(req.token)
+            }
+            return res
+        }
+
+        let approvedApply = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 32,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.set_profile",
+                    "arguments": profArgs,
+                    "approval_token": validTok,
+                ],
+            ],
+            snapshot: promptSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId,
+            consumeApprovalToken: singleUseStore
+        )
+        expect("approved command.invoke set_profile succeeds", approvedApply.replyEnvelope?["ok"] as? Bool, true)
+        if case .rpcSideEffect(.applyConfigToml(let toml, _)) = approvedApply.sideEffect {
+            expect("approved set_profile emits updated wooting-uwu TOML", toml.contains("keypad_profile = \"wooting-uwu\""), true)
+        } else {
+            failed += 1
+            print("FAIL  approved set_profile should emit applyConfigToml side effect")
+        }
+
+        let replayApply = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 34,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.set_profile",
+                    "arguments": profArgs,
+                    "approval_token": validTok,
+                ],
+            ],
+            snapshot: promptSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId,
+            consumeApprovalToken: singleUseStore
+        )
+        expect("replayed approval_token fails closed", replayApply.replyEnvelope?["ok"] as? Bool, false)
+        expect("replayed approval_token returns UNAUTHORIZED",
+               (replayApply.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "UNAUTHORIZED")
+        expect("replayed approval_token emits no side effect", replayApply.sideEffect, .none)
+
+        // 18f. Approved run_action executes once via standalone tools/call and replay fails with -32001 UNAUTHORIZED
+        let runTok = "apr_fedcba9876543210fedcba9876543210"
+        let runArgs: [String: Any] = ["slot": "f16"]
+        let runSha = canonicalArgumentsSha256(runArgs) ?? ""
+        var runUsed = false
+        let runVerifier: (ApprovalVerificationRequest) -> ApprovalVerificationResult = { req in
+            guard req.token == runTok, !runUsed else { return .unauthorized("replayed") }
+            guard req.command == "macros.run_action", req.argumentsSha256 == runSha else {
+                return .unauthorized("binding mismatch")
+            }
+            runUsed = true
+            return .approved
+        }
+        let runFrameData = try! JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": [
+                "name": "owo_macros_run_action",
+                "arguments": runArgs,
+                "approval_token": runTok,
+            ],
+        ])
+        let runOnce = dispatchRpcFrame(runFrameData, snapshot: promptSnap, nextApprovalId: fixedId, consumeApprovalToken: runVerifier)
+        if case .executeMacroAction(let slot, _) = runOnce.sideEffect {
+            expect("approved standalone run_action emits executeMacroAction for f16", slot, .f16)
+        } else {
+            failed += 1
+            print("FAIL  approved run_action should emit executeMacroAction side effect")
+        }
+        let runReplay = dispatchRpcFrame(runFrameData, snapshot: promptSnap, nextApprovalId: fixedId, consumeApprovalToken: runVerifier)
+        let runReplayJson = (try? JSONSerialization.jsonObject(with: runReplay.responseData)) as? [String: Any]
+        expect("replayed standalone run_action fails with -32001",
+               ((runReplayJson?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, rpcErrorUnauthorized)
+        expect("replayed standalone run_action emits no side effect", runReplay.sideEffect, .none)
+
+        // 18g. Malformed approval_token fails closed with UNAUTHORIZED
+        let malformedTokOut = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 42,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.set_profile",
+                    "arguments": profArgs,
+                    "approval_token": "not-a-valid-token",
+                ],
+            ],
+            snapshot: promptSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId,
+            consumeApprovalToken: { _ in .approved }
+        )
+        expect("malformed approval_token returns UNAUTHORIZED",
+               (malformedTokOut.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "UNAUTHORIZED")
+        expect("malformed approval_token emits no side effect", malformedTokOut.sideEffect, .none)
+
+        // 18h. mcp-policy.toml off / read-only / malformed / allow_unapproved_writes=true fail closed even with valid token
+        var tokenCheckedUnderDeniedPolicy = false
+        let deniedCheckVerifier: (ApprovalVerificationRequest) -> ApprovalVerificationResult = { _ in
+            tokenCheckedUnderDeniedPolicy = true
+            return .approved
+        }
+        var readOnlySnap = promptSnap
+        readOnlySnap.policy = MacrosMcpPolicy(tier: .readOnly, reason: nil)
+        let roDenied = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 44,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.set_profile",
+                    "arguments": profArgs,
+                    "approval_token": validTok,
+                ],
+            ],
+            snapshot: readOnlySnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId,
+            consumeApprovalToken: deniedCheckVerifier
+        )
+        expect("read-only policy denies mutation even with approval_token",
+               (roDenied.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "POLICY_DENIED")
+        expect("denied policy never consumes approval_token", tokenCheckedUnderDeniedPolicy, false)
+
+        let badConstPolicy = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "prompt-user"
+        [services.macros]
+        mode = "prompt-user"
+        allow_unapproved_writes = true
+        """))
+        expect("allow_unapproved_writes = true evaluates to off", badConstPolicy.tier, .off)
+        var badConstOffSnap = promptSnap
+        badConstOffSnap.policy = badConstPolicy
+        let offDenied = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 46,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.set_profile",
+                    "arguments": profArgs,
+                    "approval_token": validTok,
+                ],
+            ],
+            snapshot: badConstOffSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId,
+            consumeApprovalToken: deniedCheckVerifier
+        )
+        expect("off policy denies mutation even with approval_token",
+               (offDenied.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "POLICY_DENIED")
+
+        // 18i. RULE-036 secret scanner (inbound, outbound, macros.trigger, zero secret echo)
+        let fakeAwsKey = "AKIA" + "IOSFODNN7EXAMPLE"
+        let fakeGhToken = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+        let fakeOpenAiKey = "sk-" + "proj-1234567890abcdefghijklmnop"
+        let fakeSlackTok = "xoxb-" + "123456789012-123456789012-abcdefghijkl"
+        let fakeStripeKey = "sk_live_" + "1234567890abcdefghijklmn"
+        let fakePem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+        let fakeBearer = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijkl"
+
+        expect("secret scanner detects AWS key", containsSecretPattern(fakeAwsKey), true)
+        expect("secret scanner detects GitHub token", containsSecretPattern(fakeGhToken), true)
+        expect("secret scanner detects OpenAI key", containsSecretPattern(fakeOpenAiKey), true)
+        expect("secret scanner detects Slack token", containsSecretPattern(fakeSlackTok), true)
+        expect("secret scanner detects Stripe key", containsSecretPattern(fakeStripeKey), true)
+        expect("secret scanner detects PEM private key", containsSecretPattern(fakePem), true)
+        expect("secret scanner detects Bearer header", containsSecretPattern(fakeBearer), true)
+        expect("secret scanner allows normal text", containsSecretPattern("Run unit tests for OwO Macros"), false)
+        expect("secret scanner allows approval token IDs", containsSecretPattern(validTok), false)
+
+        let secretArgCmd = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 48,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.set_action",
+                    "arguments": ["slot": "f16", "type": "export KEY=\(fakeGhToken)"],
+                ],
+            ],
+            snapshot: promptSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId
+        )
+        let secretArgErr = secretArgCmd.replyEnvelope?["error"] as? [String: Any]
+        expect("secret-bearing inbound command.invoke returns SECRET_REJECTED",
+               secretArgErr?["code"] as? String, "SECRET_REJECTED")
+        expect("SECRET_REJECTED error never echoes secret",
+               (secretArgErr?["message"] as? String)?.contains(fakeGhToken), false)
+        expect("SECRET_REJECTED emits no side effect", secretArgCmd.sideEffect, .none)
+
+        var secretConfigSnap = promptSnap
+        secretConfigSnap.config.actions[.f16] = MacroAction(label: "Safe", kind: .type(fakeAwsKey))
+        let secretOutCmd = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 50,
+                "method": "command.invoke",
+                "params": ["command": "macros.list_actions", "arguments": [:]],
+            ],
+            snapshot: secretConfigSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId
+        )
+        let secretOutErr = secretOutCmd.replyEnvelope?["error"] as? [String: Any]
+        expect("secret-bearing outbound list_actions returns SECRET_REJECTED",
+               secretOutErr?["code"] as? String, "SECRET_REJECTED")
+        expect("outbound SECRET_REJECTED never echoes secret",
+               (secretOutErr?["message"] as? String)?.contains(fakeAwsKey), false)
+
+        let secretLabelAction = MacroAction(label: "use \(fakeGhToken)", kind: .type("ok"))
+        expect("macros.trigger rejects secret-bearing label",
+               buildMacrosTriggerEventEnvelope(slot: .f16, action: secretLabelAction, nowMs: 1_700_000_000_000) == nil, true)
+
+        // 18j. Pure LOCAL_PEERTOKEN audit_token_t validator
+        expect("audit token validator rejects all-zero token",
+               validateAuditTokenWords([0, 0, 0, 0, 0, 0, 0, 0], expectedUid: 501, expectedPid: 1234), nil)
+        expect("audit token validator rejects INVALID_AUDIT_TOKEN [UInt32.max; 8]",
+               validateAuditTokenWords(Array(repeating: UInt32.max, count: 8), expectedUid: 501, expectedPid: 1234), nil)
+        expect("audit token validator rejects wrong word count",
+               validateAuditTokenWords([0, 501, 20, 501, 20, 1234, 1], expectedUid: 501, expectedPid: 1234), nil)
+        expect("audit token validator rejects mismatched euid",
+               validateAuditTokenWords([501, 502, 20, 501, 20, 1234, 100, 7], expectedUid: 501, expectedPid: 1234), nil)
+        expect("audit token validator rejects mismatched pid",
+               validateAuditTokenWords([501, 501, 20, 501, 20, 9999, 100, 7], expectedUid: 501, expectedPid: 1234), nil)
+        expect("audit token validator rejects non-positive expectedPid",
+               validateAuditTokenWords([501, 501, 20, 501, 20, 0, 100, 7], expectedUid: 501, expectedPid: 0), nil)
+        let validAuditWords: [UInt32] = [501, 501, 20, 501, 20, 1234, 100, 42]
+        let parsedPeer = validateAuditTokenWords(validAuditWords, expectedUid: 501, expectedPid: 1234)
+        expect("audit token validator accepts valid token euid", parsedPeer?.euid, 501)
+        expect("audit token validator accepts valid token pid", parsedPeer?.pid, 1234)
+        expect("audit token validator extracts pidVersion", parsedPeer?.pidVersion, 42)
     }
 }
