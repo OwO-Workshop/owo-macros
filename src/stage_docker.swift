@@ -272,7 +272,7 @@ func runDockWindowCLI(_ rawArgs: [String]) -> Int32 {
         return 1
     }
 
-    let socketPath = args.muxSocket.map { ($0 as NSString).expandingTildeInPath } ?? resolveOwoMuxSocketPath()
+    let socketPath = args.muxSocket.map { ($0 as NSString).expandingTildeInPath } ?? owoMuxSocketPath
     guard let sockFd = openWatchStageSocket(socketPath: socketPath, sessionId: args.sessionId) else {
         return 1
     }

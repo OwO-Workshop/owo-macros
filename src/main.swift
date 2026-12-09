@@ -31,11 +31,6 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "dock-window" 
 
 func log(_ line: String) { NSLog("owo-macros: %@", line) }
 
-/// Resolves the canonical standalone OwO Mux `control.sock` path (`~/Library/Application Support/owo/mux/control.sock`).
-func resolveOwoMuxSocketPath() -> String {
-    owoMuxSocketPath
-}
-
 /// Typed result for reading a bounded user config file so missing files and unreadable/rejected files stay distinct.
 enum ConfigFileRead: Equatable {
     case missing
@@ -637,7 +632,7 @@ func waitSocket(_ fd: Int32, events: Int16, until deadline: DispatchTime) -> Boo
 
 /// Sends one newline-delimited JSON-RPC 2.0 request to OwO Mux's local `control.sock` within a strict total timeout.
 func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Data? {
-    let socketPath = resolveOwoMuxSocketPath()
+    let socketPath = owoMuxSocketPath
     guard isSafeLocalSocket(socketPath) else { return nil }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }

@@ -229,7 +229,7 @@ EOF
 stop() {
     local app
     for app in "$APP" "$LEGACY_USER_APP"; do
-        if [ -x "$app/Contents/MacOS/$EXE" ]; then
+        if [ ! -L "$app" ] && [ ! -L "$app/Contents/MacOS/$EXE" ] && [ -x "$app/Contents/MacOS/$EXE" ]; then
             "$app/Contents/MacOS/$EXE" --uninstall >/dev/null 2>&1 || true
         fi
     done
@@ -289,11 +289,7 @@ migrate() {
     done
 
     if [ -e "$LEGACY_USER_APP" ] || [ -L "$LEGACY_USER_APP" ]; then
-        say "retiring legacy $LEGACY_USER_APP (canonical install path is $APP)"
-        if [ -x "$LEGACY_USER_APP/Contents/MacOS/$EXE" ]; then
-            "$LEGACY_USER_APP/Contents/MacOS/$EXE" --uninstall >/dev/null 2>&1 || true
-        fi
-        pkill -x "$EXE" >/dev/null 2>&1 || true
+        say "retiring legacy $LEGACY_USER_APP"
         rm -rf -- "$LEGACY_USER_APP" || say "couldn't remove legacy $LEGACY_USER_APP; drag it to the Trash manually"
     fi
 }
@@ -317,8 +313,8 @@ run_tests() {
 
 case "${1:-install}" in
 install)
-    if [ ! -d /Applications ] || [ ! -w /Applications ]; then
-        say "ERROR: /Applications is not writable; grant write access to /Applications or install via Homebrew/DMG"
+    if [ -L /Applications ] || [ ! -d /Applications ] || [ ! -w /Applications ]; then
+        say "ERROR: /Applications is not a writable directory; grant write access to /Applications or install via Homebrew/DMG"
         exit 1
     fi
     build
@@ -342,9 +338,6 @@ uninstall)
     migrate
     if [ -e "$APP" ] || [ -L "$APP" ]; then
         rm -rf -- "$APP" || say "couldn't remove $APP; drag it to the Trash manually"
-    fi
-    if [ -e "$LEGACY_USER_APP" ] || [ -L "$LEGACY_USER_APP" ]; then
-        rm -rf -- "$LEGACY_USER_APP" || say "couldn't remove $LEGACY_USER_APP; drag it to the Trash manually"
     fi
     reset_grants || true
     defaults delete "$ID" >/dev/null 2>&1 || true
