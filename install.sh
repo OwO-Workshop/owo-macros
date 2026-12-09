@@ -93,9 +93,11 @@ build() {
     ensure_build_dir
     say "building $NAME for Apple Silicon (arm64-apple-macos15.0)"
     rm -rf -- "$BUILT" "$BUILD/AppIcon.iconset"
-    mkdir -p -- "$BUILT/Contents/MacOS" "$BUILT/Contents/Resources"
+    mkdir -p -- "$BUILT/Contents/MacOS" "$BUILT/Contents/Resources" "$BUILT/Contents/Resources/schemas"
     cp -- Info.plist "$BUILT/Contents/Info.plist"
     cp -- macros.toml "$BUILT/Contents/Resources/macros.toml"
+    cp -- owo-component.json "$BUILT/Contents/Resources/owo-component.json"
+    cp -- .owo-spec/schemas/v1/macros.schema.json "$BUILT/Contents/Resources/schemas/macros.schema.json"
     cp -- scripts/uninstall.sh "$BUILT/Contents/Resources/uninstall.sh"
     chmod -- 755 "$BUILT/Contents/Resources/uninstall.sh"
     cp -R -- examples "$BUILT/Contents/Resources/"
@@ -306,7 +308,7 @@ run_tests() {
     trap cleanup_tests EXIT INT TERM
     swiftc -swift-version 5 -target arm64-apple-macos15.0 \
         src/core.swift src/rpc_core.swift src/ctl_core.swift tests/tests.swift -o "$CLEANUP_TEST_DIR/tests"
-    "$CLEANUP_TEST_DIR/tests" macros.toml
+    "$CLEANUP_TEST_DIR/tests" macros.toml owo-component.json .owo-spec/schemas/v1/macros.schema.json
     cleanup_tests
     trap - EXIT INT TERM
 }
