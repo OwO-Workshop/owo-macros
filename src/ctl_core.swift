@@ -47,19 +47,17 @@ private let owoCtlThemePresets: Set<String> = [
     "monochrome_light",
 ]
 
-private let owoCtlEventTopics: Set<String> = [
-    "speak.state.changed",
-    "speak.dictation.committed",
-    "speak.meeting.state",
-    "speak.meeting.detected",
-    "mux.session.attention",
-    "print.job.state",
-    "macros.trigger",
-    "hardware.device.hotplug",
-    "control.approval.staged",
-    "ctl.evicted",
-]
+/// Canonical 6-state `summary_state` enum per `.owo-spec/protocols/owo-ctl/v1/schemas/state.schema.json`.
+enum OwoSummaryState: String, Equatable, CaseIterable {
+    case idle
+    case thinking
+    case working
+    case happy
+    case alert
+    case sleeping
+}
 
+private let owoCtlSummaryStates: Set<String> = Set(OwoSummaryState.allCases.map(\.rawValue))
 private let owoCtlUpdateChannels: Set<String> = ["release", "homebrew", "dev"]
 private let owoCtlHubDrainingReasons: Set<String> = ["self_update", "daemon_drain", "version_mismatch", "shutdown"]
 private let owoCtlHubHandoffModes: Set<String> = ["launchd_fd", "self_bound"]
@@ -138,6 +136,26 @@ private func isValidHex64(_ value: String) -> Bool {
 
 private func isValidApprovalToken(_ value: String) -> Bool {
     matchesAsciiRegex(value, pattern: "^apr_[0-9a-f]{16,64}$")
+}
+
+private func isValidEventTopic(_ value: String) -> Bool {
+    value.count <= 64 && matchesAsciiRegex(value, pattern: "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){1,3}$")
+}
+
+private func isValidTopicPattern(_ value: String) -> Bool {
+    value.count <= 64 && matchesAsciiRegex(value, pattern: "^([a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){1,3}|[a-z][a-z0-9_]*\\.\\*)$")
+}
+
+private func isValidConfigFile(_ value: String) -> Bool {
+    matchesAsciiRegex(value, pattern: "^[a-z0-9][a-z0-9_-]{0,31}\\.toml$")
+}
+
+private func isValidStateKey(_ value: String) -> Bool {
+    matchesAsciiRegex(value, pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$")
+}
+
+private func isValidSurfacePath(_ value: String) -> Bool {
+    value.count <= 64 && matchesAsciiRegex(value, pattern: "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$")
 }
 
 /// Decodes and validates a 4-byte `u32 BE` frame length header before any payload allocation.
@@ -377,6 +395,28 @@ private func validateOwoCtlErrorObject(_ errObj: [String: Any]) -> Result<Void, 
 
 private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -> Result<Void, OwoCtlFrameError> {
     switch method {
+    case "register":
+        guard let sid = params["service_id"] as? String, isValidServiceId(sid) else {
+            return .failure(.schemaViolation("register service_id is invalid"))
+        }
+        if let abilities = params["abilities"] as? [String: Any],
+           let rawSurfaces = abilities["surfaces"] {
+            guard let surfaces = rawSurfaces as? [[String: Any]] else {
+                return .failure(.schemaViolation("register abilities.surfaces must be an array of objects"))
+            }
+            for surface in surfaces {
+                guard let surfId = surface["surface"] as? String, isValidServiceId(surfId) else {
+                    return .failure(.schemaViolation("register surface id is invalid"))
+                }
+                if let path = surface["path"] {
+                    guard let p = path as? String, isValidSurfacePath(p) else {
+                        return .failure(.schemaViolation("register surface path is invalid"))
+                    }
+                }
+            }
+        }
+        return .success(())
+
     case "health.get":
         if let sid = params["service_id"] {
             guard let s = sid as? String, isValidServiceId(s) else {
@@ -392,8 +432,8 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         return .success(())
 
     case "event.emit":
-        guard let topic = params["topic"] as? String, owoCtlEventTopics.contains(topic) else {
-            return .failure(.schemaViolation("unlisted event topic in event.emit"))
+        guard let topic = params["topic"] as? String, isValidEventTopic(topic) else {
+            return .failure(.schemaViolation("invalid event topic in event.emit"))
         }
         guard let sid = params["source_service"] as? String, isValidServiceId(sid) else {
             return .failure(.schemaViolation("invalid source_service in event.emit"))
@@ -405,6 +445,106 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         }
         if encoded.count > owoCtlMaxEventPayloadBytes {
             return .failure(.frameTooLarge("event.emit payload \(encoded.count) exceeds \(owoCtlMaxEventPayloadBytes) byte limit"))
+        }
+        return .success(())
+
+    case "event.subscribe", "event.unsubscribe":
+        guard let topics = params["topics"] as? [String], !topics.isEmpty, topics.count <= 32 else {
+            return .failure(.schemaViolation("\(method) requires 1..32 topic strings"))
+        }
+        guard Set(topics).count == topics.count else {
+            return .failure(.schemaViolation("\(method) topics must be unique"))
+        }
+        for topic in topics where !isValidTopicPattern(topic) {
+            return .failure(.schemaViolation("invalid topic pattern in \(method)"))
+        }
+        return .success(())
+
+    case "config.get":
+        guard let file = params["file"] as? String, isValidConfigFile(file) else {
+            return .failure(.schemaViolation("config.get file must match ^[a-z0-9][a-z0-9_-]{0,31}\\.toml$"))
+        }
+        return .success(())
+
+    case "config.changed":
+        guard let file = params["file"] as? String, isValidConfigFile(file) else {
+            return .failure(.schemaViolation("config.changed file must match ^[a-z0-9][a-z0-9_-]{0,31}\\.toml$"))
+        }
+        guard let gen = jsonStrictInt64(params["generation"]), gen >= 1 else {
+            return .failure(.schemaViolation("config.changed generation must be >= 1"))
+        }
+        guard let blake3 = params["blake3"] as? String, isValidHex64(blake3) else {
+            return .failure(.schemaViolation("config.changed blake3 must be 64 lowercase hex chars"))
+        }
+        guard let changedKeys = params["changed_keys"] as? [String],
+              changedKeys.count <= 128,
+              changedKeys.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) else {
+            return .failure(.schemaViolation("config.changed changed_keys must be 0..128 strings of length 1..128"))
+        }
+        return .success(())
+
+    case "state.publish":
+        guard let sid = params["service_id"] as? String, isValidServiceId(sid) else {
+            return .failure(.schemaViolation("state.publish service_id is invalid"))
+        }
+        guard let key = params["key"] as? String, isValidStateKey(key) else {
+            return .failure(.schemaViolation("state.publish key is invalid"))
+        }
+        if let rawSummary = params["summary_state"] {
+            guard let summary = rawSummary as? String, owoCtlSummaryStates.contains(summary) else {
+                return .failure(.schemaViolation("state.publish summary_state must be one of the 6 canonical states"))
+            }
+        }
+        guard let payload = params["payload"] as? [String: Any],
+              JSONSerialization.isValidJSONObject(payload),
+              let encoded = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return .failure(.schemaViolation("state.publish payload must be a JSON object"))
+        }
+        if encoded.count > owoCtlMaxEventPayloadBytes {
+            return .failure(.frameTooLarge("state.publish payload \(encoded.count) exceeds \(owoCtlMaxEventPayloadBytes) byte limit"))
+        }
+        return .success(())
+
+    case "state.get", "state.watch":
+        if let rawSid = params["service_id"] {
+            guard let sid = rawSid as? String, isValidServiceId(sid) else {
+                return .failure(.schemaViolation("\(method) service_id is invalid"))
+            }
+        }
+        if let rawKey = params["key"] {
+            guard let key = rawKey as? String, isValidStateKey(key) else {
+                return .failure(.schemaViolation("\(method) key is invalid"))
+            }
+        }
+        return .success(())
+
+    case "state.delta":
+        guard let sid = params["service_id"] as? String, isValidServiceId(sid) else {
+            return .failure(.schemaViolation("state.delta service_id is invalid"))
+        }
+        guard let key = params["key"] as? String, isValidStateKey(key) else {
+            return .failure(.schemaViolation("state.delta key is invalid"))
+        }
+        guard jsonStrictBool(params["removed"]) != nil else {
+            return .failure(.schemaViolation("state.delta removed must be a boolean"))
+        }
+        guard let ts = jsonStrictInt64(params["updated_at_unix_ms"]), ts >= 0 else {
+            return .failure(.schemaViolation("state.delta updated_at_unix_ms must be >= 0"))
+        }
+        if let rawSummary = params["summary_state"] {
+            guard let summary = rawSummary as? String, owoCtlSummaryStates.contains(summary) else {
+                return .failure(.schemaViolation("state.delta summary_state is invalid"))
+            }
+        }
+        if let rawPayload = params["payload"] {
+            guard let payload = rawPayload as? [String: Any],
+                  JSONSerialization.isValidJSONObject(payload),
+                  let encoded = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+                return .failure(.schemaViolation("state.delta payload must be a JSON object"))
+            }
+            if encoded.count > owoCtlMaxEventPayloadBytes {
+                return .failure(.frameTooLarge("state.delta payload \(encoded.count) exceeds \(owoCtlMaxEventPayloadBytes) byte limit"))
+            }
         }
         return .success(())
 
@@ -513,6 +653,21 @@ private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void
                 }
                 guard jsonStrictBool(cmd["requires_approval"]) != nil else {
                     return .failure(.schemaViolation("CommandSpec.requires_approval must be a boolean"))
+                }
+            }
+            if let rawSurfaces = abilities["surfaces"] {
+                guard let surfaces = rawSurfaces as? [[String: Any]] else {
+                    return .failure(.schemaViolation("abilities.surfaces must be an array of objects"))
+                }
+                for surface in surfaces {
+                    guard let sid = surface["surface"] as? String, isValidServiceId(sid) else {
+                        return .failure(.schemaViolation("SurfaceAbility.surface is invalid"))
+                    }
+                    if let path = surface["path"] {
+                        guard let p = path as? String, isValidSurfacePath(p) else {
+                            return .failure(.schemaViolation("SurfaceAbility.path is invalid"))
+                        }
+                    }
                 }
             }
         }
@@ -874,6 +1029,289 @@ func parseOwoCtlMuxSessionsOutput(_ output: [String: Any]) -> (live: Bool, hasAt
     return (true, hasAttention)
 }
 
+// MARK: - Brokered Logical Store (StateTable, state.get Hop, config.get, Unified Approvals)
+
+/// Structured live state summary published to `owod` `StateTable` (`service_id = "macros"`, `key = "live"`).
+struct MacrosStateSummary: Equatable {
+    let summaryState: OwoSummaryState
+    let hotkeyListenerStatus: String
+    let activeProfile: String
+    let hopHotkey: String
+    let registeredHotkeyCount: Int
+    let accessibilityGranted: Bool
+    let configWarning: String?
+}
+
+/// Purely derives the canonical 6-state `summary_state` and structured `StateTable` fields for `OwO Macros`.
+func deriveMacrosStateSummary(
+    enabled: Bool,
+    configWarning: String?,
+    registeredHotkeyCount: Int,
+    accessibilityGranted: Bool,
+    activeProfile: KeypadProfile,
+    hopHotkey: String,
+    isMacroExecuting: Bool = false
+) -> MacrosStateSummary {
+    let summaryState: OwoSummaryState
+    let listenerStatus: String
+    if !enabled {
+        summaryState = .sleeping
+        listenerStatus = "disabled"
+    } else if registeredHotkeyCount <= 0 {
+        summaryState = .alert
+        listenerStatus = "failed"
+    } else if !accessibilityGranted || configWarning != nil {
+        summaryState = .alert
+        listenerStatus = "degraded"
+    } else if isMacroExecuting {
+        summaryState = .working
+        listenerStatus = "active"
+    } else {
+        summaryState = .idle
+        listenerStatus = "active"
+    }
+
+    let safeWarning: String?
+    if let warning = configWarning, !warning.isEmpty {
+        safeWarning = containsSecretPattern(warning) ? "configuration error (redacted)" : String(warning.prefix(256))
+    } else {
+        safeWarning = nil
+    }
+
+    return MacrosStateSummary(
+        summaryState: summaryState,
+        hotkeyListenerStatus: listenerStatus,
+        activeProfile: activeProfile.rawValue,
+        hopHotkey: hopHotkey,
+        registeredHotkeyCount: max(0, registeredHotkeyCount),
+        accessibilityGranted: accessibilityGranted,
+        configWarning: safeWarning
+    )
+}
+
+/// Builds a `state.publish` notification envelope for `owod`'s retained `StateTable` (`<= 4 KiB`, `RULE-036`-scanned).
+func buildOwoCtlStatePublishEnvelope(
+    snapshot: RpcRuntimeSnapshot,
+    isMacroExecuting: Bool = false,
+    nowMs: UInt64
+) -> [String: Any]? {
+    let summary = deriveMacrosStateSummary(
+        enabled: snapshot.config.enabled,
+        configWarning: snapshot.configWarning,
+        registeredHotkeyCount: snapshot.registeredHotkeyCount,
+        accessibilityGranted: snapshot.accessibilityGranted,
+        activeProfile: snapshot.config.keypadProfile,
+        hopHotkey: snapshot.config.hopHotkey,
+        isMacroExecuting: isMacroExecuting
+    )
+    var payload: [String: Any] = [
+        "active_profile": summary.activeProfile,
+        "hop_hotkey": summary.hopHotkey,
+        "hotkey_listener_status": summary.hotkeyListenerStatus,
+        "registered_hotkey_count": summary.registeredHotkeyCount,
+        "accessibility_granted": summary.accessibilityGranted,
+    ]
+    if let warning = summary.configWarning {
+        payload["config_warning"] = warning
+    }
+    if containsSecretInJSON(payload) {
+        return nil
+    }
+    guard let encoded = try? JSONSerialization.data(withJSONObject: payload, options: []),
+          encoded.count <= owoCtlMaxEventPayloadBytes else {
+        return nil
+    }
+    return [
+        "type": "notify",
+        "method": "state.publish",
+        "ts_ms": nowMs,
+        "params": [
+            "service_id": macrosServiceName,
+            "key": "live",
+            "summary_state": summary.summaryState.rawValue,
+            "payload": payload,
+        ],
+    ]
+}
+
+/// Builds a `state.get` request envelope to query live product state from `owod`'s `StateTable`.
+func buildOwoCtlStateGetEnvelope(
+    id: UInt64,
+    serviceId: String? = nil,
+    key: String? = nil
+) -> [String: Any] {
+    var params: [String: Any] = [:]
+    if let serviceId { params["service_id"] = serviceId }
+    if let key { params["key"] = key }
+    return [
+        "type": "req",
+        "id": id,
+        "method": "state.get",
+        "params": params,
+    ]
+}
+
+/// Parses `state.get` entries for `service_id == "mux"` into `(live, hasAttention)`.
+/// Returns `nil` when `mux` has no retained entries in `StateTable` so callers fall back cleanly.
+func parseOwoCtlMuxStateGetResult(_ result: [String: Any]) -> (live: Bool, hasAttention: Bool)? {
+    guard let entries = result["entries"] as? [[String: Any]] else { return nil }
+    let muxEntries = entries.filter { ($0["service_id"] as? String) == "mux" }
+    guard !muxEntries.isEmpty else { return nil }
+
+    var anyLive = false
+    var hasAttention = false
+    for entry in muxEntries {
+        let summary = entry["summary_state"] as? String
+        let payload = (entry["payload"] as? [String: Any]) ?? [:]
+        let explicitLive = jsonStrictBool(payload["live"])
+        let sessionCount = jsonStrictInt64(payload["session_count"])
+        if let explicitLive {
+            if explicitLive { anyLive = true }
+        } else if let sessionCount {
+            if sessionCount > 0 { anyLive = true }
+        } else if let summary, summary != OwoSummaryState.sleeping.rawValue {
+            anyLive = true
+        }
+
+        if summary == OwoSummaryState.alert.rawValue {
+            hasAttention = true
+        }
+        if jsonStrictBool(payload["has_attention"]) == true {
+            hasAttention = true
+        }
+        if let attnCount = jsonStrictInt64(payload["attention_count"]), attnCount > 0 {
+            hasAttention = true
+        }
+        if let sessions = payload["sessions"] as? [[String: Any]] {
+            let parsed = parseOwoCtlMuxSessionsOutput(["sessions": sessions])
+            if parsed.live { anyLive = true }
+            if parsed.hasAttention { hasAttention = true }
+        }
+    }
+    return (anyLive, hasAttention)
+}
+
+/// Pure routing decision for `F13` Hop across `owod` (`state.get` + `command.invoke`), direct `mux/control.sock`, and `fallback_terminals`.
+enum OwoMuxHopRoute: Equatable {
+    case owodCommand(primary: String, alias: String, direction: String?)
+    case directControlSock(method: String)
+    case fallbackTerminals
+}
+
+/// Deterministically selects how `F13` Hop dispatches across `owod`, direct `mux/control.sock`, and fallback terminals.
+func resolveOwoMuxHopRoute(
+    owodConnected: Bool,
+    stateTableMux: (live: Bool, hasAttention: Bool)?,
+    directMux: (live: Bool, hasAttention: Bool)?,
+    key: Key
+) -> OwoMuxHopRoute {
+    guard key == .cycle else { return .fallbackTerminals }
+    if owodConnected, let stMux = stateTableMux, stMux.live {
+        if stMux.hasAttention {
+            return .owodCommand(primary: "mux.next_attention", alias: "mux.focus_next_attention", direction: nil)
+        }
+        return .owodCommand(primary: "mux.cycle_sessions", alias: "mux.cycle_session", direction: "next")
+    }
+    if let direct = directMux, direct.live {
+        return .directControlSock(method: direct.hasAttention ? "focus_next_attention" : "cycle_session")
+    }
+    return .fallbackTerminals
+}
+
+/// Builds an `event.subscribe` request envelope (e.g., `["config.macros.changed"]`).
+func buildOwoCtlEventSubscribeEnvelope(id: UInt64, topics: [String]) -> [String: Any] {
+    [
+        "type": "req",
+        "id": id,
+        "method": "event.subscribe",
+        "params": ["topics": topics],
+    ]
+}
+
+/// Builds a `config.get` request envelope for `~/.config/owo/<file>`.
+func buildOwoCtlConfigGetEnvelope(id: UInt64, file: String = "macros.toml") -> [String: Any] {
+    [
+        "type": "req",
+        "id": id,
+        "method": "config.get",
+        "params": ["file": file],
+    ]
+}
+
+/// Validated `macros.toml` payload returned by `owod` `config.get`.
+struct BrokeredMacrosConfig: Equatable {
+    let generation: UInt64
+    let blake3: String
+    let config: MacrosConfig
+}
+
+/// Parses and validates a `config.get` result for `macros.toml` (fail-closed on any schema violation).
+func parseOwoCtlConfigGetResult(_ result: [String: Any]) -> Result<BrokeredMacrosConfig, MacrosTomlError> {
+    guard let file = result["file"] as? String, file == "macros.toml" else {
+        return .failure(.invalidField("config.get result file must be macros.toml"))
+    }
+    guard let gen = jsonStrictInt64(result["generation"]), gen >= 0 else {
+        return .failure(.invalidField("config.get result generation must be a non-negative integer"))
+    }
+    guard let blake3 = result["blake3"] as? String, isValidHex64(blake3) else {
+        return .failure(.invalidField("config.get result blake3 must be 64 lowercase hex chars"))
+    }
+    guard let configObj = result["config"] as? [String: Any] else {
+        return .failure(.invalidField("config.get result config must be a JSON object"))
+    }
+    switch parseMacrosConfigFromJSON(configObj) {
+    case .success(let validConfig):
+        return .success(BrokeredMacrosConfig(generation: UInt64(gen), blake3: blake3, config: validConfig))
+    case .failure(let err):
+        return .failure(err)
+    }
+}
+
+/// Deduplicates brokered `config.get` reloads against the currently active `MacrosConfig`
+/// (allowing valid reverts to a previously seen `blake3` after a local disk edit).
+func shouldApplyBrokeredConfigReload(
+    incomingBlake3: String,
+    incomingConfig: MacrosConfig,
+    lastAppliedBlake3: String?,
+    currentConfig: MacrosConfig
+) -> Bool {
+    if incomingConfig == currentConfig {
+        return false
+    }
+    _ = (incomingBlake3, lastAppliedBlake3)
+    return true
+}
+
+/// Active approval store routing: unified `owod` store when connected, local `~/Library/Application Support/owo/approvals/` fallback when standalone.
+enum OwoApprovalStoreRoute: Equatable {
+    case owodUnified(approvalsDir: String, uiSurface: String)
+    case localUnifiedFallback(approvalsDir: String, uiSurface: String)
+
+    var approvalsDir: String {
+        switch self {
+        case .owodUnified(let dir, _), .localUnifiedFallback(let dir, _):
+            return dir
+        }
+    }
+
+    var uiSurface: String {
+        switch self {
+        case .owodUnified(_, let surface), .localUnifiedFallback(_, let surface):
+            return surface
+        }
+    }
+}
+
+/// Resolves the unified approval store route (never targeting retired `macros/approvals/`).
+func resolveApprovalStoreRoute(owodConnected: Bool, appSupportDir: String) -> OwoApprovalStoreRoute {
+    let trimmed = appSupportDir.hasSuffix("/") ? String(appSupportDir.dropLast()) : appSupportDir
+    let unifiedDir = trimmed + "/approvals"
+    if owodConnected {
+        return .owodUnified(approvalsDir: unifiedDir, uiSurface: "approve")
+    }
+    return .localUnifiedFallback(approvalsDir: unifiedDir, uiSurface: "approve")
+}
+
 // MARK: - Inbound owod.sock Dispatcher
 
 /// Side effect emitted by pure `owo-ctl/v1` inbound message handling.
@@ -971,8 +1409,21 @@ func dispatchOwoCtlInbound(
             return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .evicted)
 
         case "event.emit":
-            if let topic = params["topic"] as? String, topic == "ctl.evicted" {
-                return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .evicted)
+            if let topic = params["topic"] as? String {
+                if topic == "ctl.evicted" {
+                    return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .evicted)
+                }
+                if topic == "config.macros.changed" {
+                    let payload = params["payload"] as? [String: Any]
+                    if let file = payload?["file"] as? String, file != "macros.toml" {
+                        return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
+                    }
+                    let blake3 = (payload?["blake3"] as? String) ?? ""
+                    if !blake3.isEmpty && blake3 == lastConfigBlake3 {
+                        return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
+                    }
+                    return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .reloadConfig(blake3: blake3))
+                }
             }
             return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
 

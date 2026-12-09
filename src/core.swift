@@ -526,6 +526,134 @@ func validateMacrosConfig(_ config: MacrosConfig) -> Result<MacrosConfig, Macros
     return .success(normalized)
 }
 
+/// Parses and validates a brokered `macros.toml` JSON object (from `owod` `config.get`) through `validateMacrosConfig`.
+func parseMacrosConfigFromJSON(_ root: [String: Any]) -> Result<MacrosConfig, MacrosTomlError> {
+    let allowedRootKeys: Set<String> = ["schema_version", "macros"]
+    for key in root.keys.sorted() where !allowedRootKeys.contains(key) {
+        return .failure(.invalidField("unknown root key \"\(sanitizeDiagnosticToken(key))\""))
+    }
+    guard let rawVersion = root["schema_version"] else {
+        return .failure(.missingSchemaVersion)
+    }
+    guard let schemaVersion64 = jsonStrictInt64(rawVersion), let schemaVersion = Int(exactly: schemaVersion64) else {
+        return .failure(.invalidField("schema_version must be an integer"))
+    }
+    guard schemaVersion == 1 else {
+        return .failure(.unsupportedSchemaVersion(schemaVersion))
+    }
+
+    var config = MacrosConfig.default
+    config.schemaVersion = schemaVersion
+
+    guard let rawMacros = root["macros"] else {
+        return validateMacrosConfig(config)
+    }
+    guard let macros = rawMacros as? [String: Any] else {
+        return .failure(.invalidField("[macros] must be an object"))
+    }
+
+    let allowedMacrosKeys: Set<String> = [
+        "enabled", "keypad_profile", "hop_hotkey", "mux_probe_timeout_ms", "fallback_terminals", "actions",
+    ]
+    for key in macros.keys.sorted() where !allowedMacrosKeys.contains(key) {
+        return .failure(.invalidField("unknown key \"\(sanitizeDiagnosticToken(key))\""))
+    }
+
+    if let rawEnabled = macros["enabled"] {
+        guard let enabled = jsonStrictBool(rawEnabled) else {
+            return .failure(.invalidField("enabled must be a boolean"))
+        }
+        config.enabled = enabled
+    }
+    if let rawProfile = macros["keypad_profile"] {
+        guard let str = rawProfile as? String, let profile = KeypadProfile(rawValue: str) else {
+            return .failure(.invalidField("keypad_profile must be owo-pad, wooting-uwu, or custom"))
+        }
+        config.keypadProfile = profile
+    }
+    if let rawHop = macros["hop_hotkey"] {
+        guard let hop = rawHop as? String else {
+            return .failure(.invalidField("hop_hotkey must be a string"))
+        }
+        config.hopHotkey = hop
+    }
+    if let rawTimeout = macros["mux_probe_timeout_ms"] {
+        guard let ms64 = jsonStrictInt64(rawTimeout), let ms = Int(exactly: ms64) else {
+            return .failure(.invalidField("mux_probe_timeout_ms must be an integer"))
+        }
+        config.muxProbeTimeoutMs = ms
+    }
+    if let rawFallbacks = macros["fallback_terminals"] {
+        guard let arr = rawFallbacks as? [Any] else {
+            return .failure(.invalidField("fallback_terminals must be a string array"))
+        }
+        var terminals: [FallbackTerminal] = []
+        for item in arr {
+            guard let s = item as? String, let term = FallbackTerminal(rawValue: s) else {
+                return .failure(.invalidField("fallback_terminals must contain ghostty, iterm2, or terminal"))
+            }
+            terminals.append(term)
+        }
+        config.fallbackTerminals = terminals
+    }
+    if let rawActions = macros["actions"] {
+        guard let actionsDict = rawActions as? [String: Any] else {
+            return .failure(.invalidField("actions must be an object"))
+        }
+        let allowedActionKeys: Set<String> = ["label", "type", "run", "script"]
+        for slotKey in actionsDict.keys.sorted() {
+            guard let slot = MacroSlot(rawValue: slotKey) else {
+                return .failure(.invalidSlot(0, slotKey))
+            }
+            guard let actionDict = actionsDict[slotKey] as? [String: Any] else {
+                return .failure(.invalidAction(slot, "action entry must be an object"))
+            }
+            for k in actionDict.keys.sorted() where !allowedActionKeys.contains(k) {
+                return .failure(.invalidAction(slot, "unknown key \"\(sanitizeDiagnosticToken(k))\""))
+            }
+            var label: String? = nil
+            if let rawLabel = actionDict["label"] {
+                guard let s = rawLabel as? String else {
+                    return .failure(.invalidAction(slot, "label must be a string"))
+                }
+                label = s
+            }
+            var kinds: [MacroActionKind] = []
+            if let rawType = actionDict["type"] {
+                guard let s = rawType as? String else {
+                    return .failure(.invalidAction(slot, "type must be a string"))
+                }
+                kinds.append(.type(s))
+            }
+            if let rawRun = actionDict["run"] {
+                guard let arr = rawRun as? [Any] else {
+                    return .failure(.invalidAction(slot, "run must be a string array"))
+                }
+                var argv: [String] = []
+                for item in arr {
+                    guard let s = item as? String else {
+                        return .failure(.invalidAction(slot, "run argv items must be strings"))
+                    }
+                    argv.append(s)
+                }
+                kinds.append(.run(argv))
+            }
+            if let rawScript = actionDict["script"] {
+                guard let s = rawScript as? String else {
+                    return .failure(.invalidAction(slot, "script must be a string"))
+                }
+                kinds.append(.script(s))
+            }
+            guard kinds.count == 1, let kind = kinds.first else {
+                return .failure(.invalidAction(slot, "must define exactly one of type, run, or script"))
+            }
+            config.actions[slot] = MacroAction(label: label, kind: kind)
+        }
+    }
+
+    return validateMacrosConfig(config)
+}
+
 /// Resolves a `MacrosConfig` into ordered Carbon hotkey registrations; returns `[]` when disabled, `nil` if invalid.
 func resolveCarbonHotkeys(_ config: MacrosConfig) -> [(code: UInt32, name: String, key: Key)]? {
     guard case .success(let valid) = validateMacrosConfig(config) else {

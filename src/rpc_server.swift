@@ -289,7 +289,7 @@ private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Boo
 }
 
 /// Safely prunes expired `apr_*.json` cards from the retired legacy `macros/approvals/` folder if present.
-private func pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64) {
+func pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64) {
     guard verifyPrivateDirectory(legacyMacrosApprovalsFolder),
           let legacyFiles = try? FileManager.default.contentsOfDirectory(atPath: legacyMacrosApprovalsFolder) else {
         return
@@ -308,20 +308,22 @@ private func persistStagedApprovalCard(_ card: StagedApprovalCard, nowEpochSecs:
     approvalsLock.lock()
     defer { approvalsLock.unlock() }
 
+    let route = resolveApprovalStoreRoute(owodConnected: owoCtlClient?.isConnected == true, appSupportDir: owoAppSupportFolder)
+    let approvalsDir = route.approvalsDir
     try ensurePrivateDirectory(owoAppSupportFolder)
     guard verifyPrivateDirectory(owoAppSupportFolder) else {
         throw LocalFileError.permissionFailed(owoAppSupportFolder)
     }
-    try ensurePrivateDirectory(owoApprovalsFolder)
-    guard verifyPrivateDirectory(owoApprovalsFolder) else {
-        throw LocalFileError.permissionFailed(owoApprovalsFolder)
+    try ensurePrivateDirectory(approvalsDir)
+    guard verifyPrivateDirectory(approvalsDir) else {
+        throw LocalFileError.permissionFailed(approvalsDir)
     }
     pruneExpiredLegacyApprovalCards(nowEpochSecs: nowEpochSecs)
 
-    let existingFiles = try FileManager.default.contentsOfDirectory(atPath: owoApprovalsFolder)
+    let existingFiles = try FileManager.default.contentsOfDirectory(atPath: approvalsDir)
     var activeCount = 0
     for name in existingFiles where name.hasPrefix("apr_") && name.hasSuffix(".json") {
-        let fullPath = owoApprovalsFolder + "/" + name
+        let fullPath = approvalsDir + "/" + name
         if isApprovalCardExpired(at: fullPath, nowEpochSecs: nowEpochSecs) {
             _ = unlink(fullPath)
         } else {
@@ -338,7 +340,7 @@ private func persistStagedApprovalCard(_ card: StagedApprovalCard, nowEpochSecs:
           let text = String(data: data, encoding: .utf8) else {
         throw LocalFileError.writeFailed("failed to encode Micro-Approval Card")
     }
-    let targetPath = owoApprovalsFolder + "/" + card.id + ".json"
+    let targetPath = approvalsDir + "/" + card.id + ".json"
     try writePrivateFile(text + "\n", to: targetPath)
 }
 
@@ -351,12 +353,16 @@ func consumeOnDiskApprovalToken(_ request: ApprovalVerificationRequest) -> Appro
     approvalsLock.lock()
     defer { approvalsLock.unlock() }
 
+    let approvalsDir = resolveApprovalStoreRoute(
+        owodConnected: owoCtlClient?.isConnected == true,
+        appSupportDir: owoAppSupportFolder
+    ).approvalsDir
     guard verifyPrivateDirectory(owoAppSupportFolder),
-          verifyPrivateDirectory(owoApprovalsFolder) else {
+          verifyPrivateDirectory(approvalsDir) else {
         return .unauthorized("approvals directory missing or unsafe permissions")
     }
 
-    let targetPath = owoApprovalsFolder + "/" + request.token + ".json"
+    let targetPath = approvalsDir + "/" + request.token + ".json"
     let data: Data
     switch readStrictPrivateRegularFile(at: targetPath, displayPath: "approval record") {
     case .missing:

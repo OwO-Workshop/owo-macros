@@ -537,6 +537,7 @@ func registerHotkeys(using config: MacrosConfig) {
 
     if bindings.isEmpty {
         log("macros disabled in \(macrosDisplayPath); unregistered global hotkeys")
+        owoCtlClient?.publishLiveState()
         return
     }
 
@@ -552,6 +553,7 @@ func registerHotkeys(using config: MacrosConfig) {
             }
         }
     }
+    owoCtlClient?.publishLiveState()
 }
 
 /// Compares two resolved Carbon binding arrays for equality.
@@ -566,6 +568,38 @@ private func bindingsEqual(
     return true
 }
 
+private var lastAppliedBrokeredBlake3: String? = nil
+
+/// Applies a validated brokered `macros.toml` payload from `owod` `config.get`, deduplicating against disk reloads.
+func applyBrokeredConfig(_ brokered: BrokeredMacrosConfig) {
+    guard shouldApplyBrokeredConfigReload(
+        incomingBlake3: brokered.blake3,
+        incomingConfig: brokered.config,
+        lastAppliedBlake3: lastAppliedBrokeredBlake3,
+        currentConfig: activeConfig
+    ) else {
+        lastAppliedBrokeredBlake3 = brokered.blake3
+        return
+    }
+    lastAppliedBrokeredBlake3 = brokered.blake3
+    // Refresh cached disk state so a concurrent ConfigWatcher notification for the same write won't double-reload.
+    let diskState = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
+    if case .loaded(let content) = diskState,
+       case .success(let parsed) = parseMacrosToml(content),
+       parsed == brokered.config {
+        lastConfigFileState = diskState
+    }
+    activeConfig = brokered.config
+    if let nextBindings = resolveCarbonHotkeys(brokered.config),
+       !bindingsEqual(registeredKeys, nextBindings) {
+        registerHotkeys(using: brokered.config)
+        let boundNames = nextBindings.map(\.name).joined(separator: ",")
+        log("reloaded brokered config (gen=\(brokered.generation), profile=\(brokered.config.keypadProfile.rawValue), enabled=\(brokered.config.enabled), keys=\(boundNames))")
+    } else {
+        owoCtlClient?.publishLiveState()
+    }
+}
+
 /// Reloads active config and Carbon hotkeys if `~/.config/owo/macros.toml` changed externally.
 func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     if let prefetchedToml, prefetchedToml != .missing, prefetchedToml == lastConfigFileState {
@@ -576,11 +610,20 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     lastConfigFileState = loaded.fileState
     if let warning = loaded.warning {
         log("ignoring invalid config reload: \(warning)")
+        owoCtlClient?.publishLiveState()
         return
     }
+    if loaded.config == activeConfig {
+        return
+    }
+    lastAppliedBrokeredBlake3 = nil
+    owoCtlClient?.clearLastConfigBlake3()
     activeConfig = loaded.config
     guard let nextBindings = resolveCarbonHotkeys(loaded.config),
-          !bindingsEqual(registeredKeys, nextBindings) else { return }
+          !bindingsEqual(registeredKeys, nextBindings) else {
+        owoCtlClient?.publishLiveState()
+        return
+    }
     registerHotkeys(using: loaded.config)
     let boundNames = nextBindings.map(\.name).joined(separator: ",")
     log("reloaded config (profile=\(loaded.config.keypadProfile.rawValue), enabled=\(loaded.config.enabled), keys=\(boundNames))")
@@ -713,12 +756,24 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
     return nil
 }
 
-/// Probes OwO Mux via `owod.sock` (`command.invoke` -> `mux.list_sessions`) when connected,
+/// Probes OwO Mux via `owod.sock` (`state.get` -> `command.invoke` `mux.list_sessions`) when connected,
 /// falling back transparently to direct `control.sock` within configured `timeoutMs` (`50..2000`, default `500 ms`).
 func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttention: Bool) {
-    if let output = owoCtlClient?.invokeCommand("mux.list_sessions", timeoutMs: Int(timeoutMs)),
-       output["sessions"] is [[String: Any]] {
-        return parseOwoCtlMuxSessionsOutput(output)
+    let connected = owoCtlClient?.isConnected == true
+    let stateTableMux: (live: Bool, hasAttention: Bool)? = {
+        guard connected, let ctl = owoCtlClient else { return nil }
+        if let stateResult = ctl.getState(serviceId: "mux", timeoutMs: Int(timeoutMs)),
+           let parsed = parseOwoCtlMuxStateGetResult(stateResult) {
+            return parsed
+        }
+        if let output = ctl.invokeCommand("mux.list_sessions", timeoutMs: Int(timeoutMs)),
+           output["sessions"] is [[String: Any]] {
+            return parseOwoCtlMuxSessionsOutput(output)
+        }
+        return nil
+    }()
+    if let stateTableMux {
+        return stateTableMux
     }
     let request = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"list_sessions","arguments":{}}}"#
     guard let reply = owoMuxRequest(request, timeoutMs: timeoutMs) else { return (false, false) }
@@ -726,16 +781,25 @@ func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttentio
 }
 
 func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) {
-    if let output = owoCtlClient?.invokeCommand("mux.focus_next_attention", timeoutMs: Int(timeoutMs)) {
-        if jsonStrictBool(output["focused"]) == true {
+    let route = resolveOwoMuxHopRoute(
+        owodConnected: owoCtlClient?.isConnected == true,
+        stateTableMux: (live: true, hasAttention: true),
+        directMux: (live: true, hasAttention: true),
+        key: .cycle
+    )
+    if case .owodCommand(let primary, let alias, _) = route, let ctl = owoCtlClient {
+        if let output = ctl.invokeCommand(primary, timeoutMs: Int(timeoutMs))
+            ?? ctl.invokeCommand(alias, timeoutMs: Int(timeoutMs)) {
+            if jsonStrictBool(output["focused"]) == true {
+                return
+            }
+            if fallbackToCycle {
+                dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
+            } else {
+                log("owo-mux next_attention via owod.sock found no attention/error session to focus")
+            }
             return
         }
-        if fallbackToCycle {
-            dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
-        } else {
-            log("owo-mux focus_next_attention via owod.sock found no attention/error session to focus")
-        }
-        return
     }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"focus_next_attention","arguments":{}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
@@ -754,8 +818,18 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 
 }
 
 func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
-    if owoCtlClient?.invokeCommand("mux.cycle_session", arguments: ["direction": "next"], timeoutMs: Int(timeoutMs)) != nil {
-        return
+    let route = resolveOwoMuxHopRoute(
+        owodConnected: owoCtlClient?.isConnected == true,
+        stateTableMux: (live: true, hasAttention: false),
+        directMux: (live: true, hasAttention: false),
+        key: .cycle
+    )
+    if case .owodCommand(let primary, let alias, let direction) = route, let ctl = owoCtlClient {
+        let args: [String: Any] = direction.map { ["direction": $0] } ?? [:]
+        if ctl.invokeCommand(primary, arguments: args, timeoutMs: Int(timeoutMs)) != nil
+            || ctl.invokeCommand(alias, arguments: args, timeoutMs: Int(timeoutMs)) != nil {
+            return
+        }
     }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"cycle_session","arguments":{"direction":"next"}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
@@ -1285,7 +1359,7 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
 
 private var controlSocketServer: ControlSocketServer?
 private var configWatcher: ConfigWatcher?
-private var owoCtlClient: OwoCtlClient?
+var owoCtlClient: OwoCtlClient?
 
 private func stopAllDaemonSubsystems() {
     owoCtlClient?.stop()
@@ -1356,6 +1430,8 @@ let watcher = ConfigWatcher(directoryPath: owoFolder, filePath: macrosFile) {
 watcher.start()
 configWatcher = watcher
 
+pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64(max(0, Date().timeIntervalSince1970)))
+
 let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
 let rpcServer = ControlSocketServer(version: appVersion)
 if rpcServer.start() {
@@ -1375,6 +1451,9 @@ let ctlClient = OwoCtlClient(
     isMacroExecuting: isAnyMacroExecuting,
     onConfigChanged: {
         reloadConfigIfChanged()
+    },
+    onBrokeredConfig: { brokered in
+        applyBrokeredConfig(brokered)
     },
     onDrainAndExit: { deadlineMs in
         log("owod.sock update.drain received (deadline_ms=\(deadlineMs)); stopping cleanly")
