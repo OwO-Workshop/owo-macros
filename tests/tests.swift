@@ -1223,5 +1223,315 @@ enum Tests {
         expect("owo ui args for .macrosSetup", owoUILaunchArguments(for: .macrosSetup), ["ui", "macros/setup", "--detach"])
         expect("missing owo notification contains brew install command",
                missingOwoNotificationBody.contains("brew install OwO-Workshop/tap/owo"), true)
+
+        // 12. owo-ctl/v1 golden fixture conformance (valid-frames.json & invalid-frames.json)
+        func decodeHex(_ hex: String) -> Data? {
+            let chars = Array(hex.utf8)
+            guard chars.count % 2 == 0 else { return nil }
+            var out = Data(capacity: chars.count / 2)
+            func nibble(_ b: UInt8) -> UInt8? {
+                switch b {
+                case UInt8(ascii: "0")...UInt8(ascii: "9"): return b - UInt8(ascii: "0")
+                case UInt8(ascii: "a")...UInt8(ascii: "f"): return 10 + (b - UInt8(ascii: "a"))
+                case UInt8(ascii: "A")...UInt8(ascii: "F"): return 10 + (b - UInt8(ascii: "A"))
+                default: return nil
+                }
+            }
+            var i = 0
+            while i < chars.count {
+                guard let hi = nibble(chars[i]), let lo = nibble(chars[i + 1]) else { return nil }
+                out.append((hi << 4) | lo)
+                i += 2
+            }
+            return out
+        }
+
+        let validFixturesPath = ".owo-spec/protocols/owo-ctl/v1/fixtures/valid-frames.json"
+        if let validData = try? Data(contentsOf: URL(fileURLWithPath: validFixturesPath)),
+           let validRoot = try? JSONSerialization.jsonObject(with: validData, options: []) as? [String: Any],
+           let validVectors = validRoot["vectors"] as? [[String: Any]] {
+            expect("valid-frames.json loaded non-empty vectors", validVectors.isEmpty, false)
+            for vec in validVectors {
+                let vid = (vec["id"] as? String) ?? "unknown"
+                guard let hex = vec["frame_hex"] as? String, let frame = decodeHex(hex) else {
+                    failed += 1
+                    print("FAIL  valid-frames vector \(vid) missing or invalid frame_hex")
+                    continue
+                }
+                switch decodeOwoCtlFrame(frame) {
+                case .success(let decoded):
+                    expect("valid-frames vector \(vid) decoded", true, true)
+                    if case .success(let reencoded) = encodeOwoCtlFrame(decoded),
+                       case .success = decodeOwoCtlFrame(reencoded) {
+                        expect("valid-frames vector \(vid) round-tripped", true, true)
+                    } else {
+                        failed += 1
+                        print("FAIL  valid-frames vector \(vid) failed round-trip encode/decode")
+                    }
+                case .failure(let err):
+                    failed += 1
+                    print("FAIL  valid-frames vector \(vid) rejected: \(err.code) (\(err.message))")
+                }
+            }
+        } else {
+            failed += 1
+            print("FAIL  could not load \(validFixturesPath)")
+        }
+
+        let invalidFixturesPath = ".owo-spec/protocols/owo-ctl/v1/fixtures/invalid-frames.json"
+        if let invalidData = try? Data(contentsOf: URL(fileURLWithPath: invalidFixturesPath)),
+           let invalidRoot = try? JSONSerialization.jsonObject(with: invalidData, options: []) as? [String: Any],
+           let invalidVectors = invalidRoot["vectors"] as? [[String: Any]] {
+            expect("invalid-frames.json loaded non-empty vectors", invalidVectors.isEmpty, false)
+            for vec in invalidVectors {
+                let vid = (vec["id"] as? String) ?? "unknown"
+                let expectedCode = (vec["expected_error"] as? String) ?? ""
+                let kind = (vec["kind"] as? String) ?? ""
+
+                let actualCode: String?
+                if kind == "wire" {
+                    let wireBytes: Data?
+                    if let hex = vec["frame_hex"] as? String {
+                        wireBytes = decodeHex(hex)
+                    } else if let rawUtf8 = vec["raw_utf8"] as? String {
+                        wireBytes = Data(rawUtf8.utf8)
+                    } else if let declared = (vec["declared_length"] as? NSNumber)?.uint32Value,
+                              let payloadUtf8 = vec["payload_utf8"] as? String {
+                        var lenBE = declared.bigEndian
+                        var d = Data(bytes: &lenBE, count: 4)
+                        d.append(Data(payloadUtf8.utf8))
+                        wireBytes = d
+                    } else if let depth = (vec["nested_depth"] as? NSNumber)?.intValue {
+                        let open = String(repeating: "{\"a\":", count: depth)
+                        let close = String(repeating: "}", count: depth)
+                        let payload = Data((open + "1" + close).utf8)
+                        var lenBE = UInt32(payload.count).bigEndian
+                        var d = Data(bytes: &lenBE, count: 4)
+                        d.append(payload)
+                        wireBytes = d
+                    } else {
+                        wireBytes = nil
+                    }
+                    guard let wireBytes else {
+                        failed += 1
+                        print("FAIL  invalid-frames wire vector \(vid) could not construct wire bytes")
+                        continue
+                    }
+                    switch decodeOwoCtlFrame(wireBytes) {
+                    case .success: actualCode = nil
+                    case .failure(let err): actualCode = err.code
+                    }
+                } else if kind == "schema", let env = vec["envelope"] as? [String: Any] {
+                    switch validateOwoCtlEnvelope(env) {
+                    case .success: actualCode = nil
+                    case .failure(let err): actualCode = err.code
+                    }
+                } else {
+                    actualCode = "UNHANDLED_VECTOR"
+                }
+                expect("invalid-frames vector \(vid) -> \(expectedCode)", actualCode, expectedCode)
+            }
+        } else {
+            failed += 1
+            print("FAIL  could not load \(invalidFixturesPath)")
+        }
+
+        // 13. Odd client-initiated req.id generator (SPEC.md §5.1)
+        var idGen = OwoCtlClientIdGenerator()
+        expect("client req.id 1", idGen.next(), UInt64(1))
+        expect("client req.id 3", idGen.next(), UInt64(3))
+        expect("client req.id 5", idGen.next(), UInt64(5))
+
+        // 14. AbilityManifest schema completeness (11 actions + version + health, events, surfaces)
+        let manifest = buildMacrosAbilityManifest()
+        let manifestCmds = (manifest["commands"] as? [[String: Any]]) ?? []
+        expect("AbilityManifest exposes 13 commands (11 actions + version + health)", manifestCmds.count, 13)
+        let cmdNames = Set(manifestCmds.compactMap { $0["name"] as? String })
+        let expectedCmdNames: Set<String> = [
+            "macros.get_status", "macros.list_actions", "macros.get_profile",
+            "macros.permission_status", "macros.request_permission", "macros.open_permission_settings",
+            "macros.set_action", "macros.remove_action", "macros.set_profile",
+            "macros.set_hop_hotkey", "macros.run_action", "macros.version", "macros.health",
+        ]
+        expect("AbilityManifest command names exact match", cmdNames, expectedCmdNames)
+        let approvalRequiredNames = Set(manifestCmds.compactMap { cmd -> String? in
+            (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
+        })
+        expect("AbilityManifest requires_approval true for exact 5 mutating/exec actions", approvalRequiredNames, [
+            "macros.set_action", "macros.remove_action", "macros.set_profile",
+            "macros.set_hop_hotkey", "macros.run_action",
+        ])
+        for cmd in manifestCmds {
+            let name = (cmd["name"] as? String) ?? "?"
+            expect("command \(name) has non-empty description", ((cmd["description"] as? String) ?? "").isEmpty, false)
+            expect("command \(name) has input_schema object", cmd["input_schema"] is [String: Any], true)
+            expect("command \(name) has output_schema object", cmd["output_schema"] is [String: Any], true)
+            expect("command \(name) has valid risk_tier",
+                   ["read_only", "write", "privileged", "physical"].contains((cmd["risk_tier"] as? String) ?? ""), true)
+        }
+        let manifestEvents = (manifest["events"] as? [[String: Any]]) ?? []
+        expect("AbilityManifest declares macros.trigger event",
+               manifestEvents.contains { ($0["topic"] as? String) == "macros.trigger" }, true)
+        let manifestSurfaces = (manifest["surfaces"] as? [[String: Any]]) ?? []
+        expect("AbilityManifest declares macros and macros/setup surfaces", manifestSurfaces.count, 2)
+        expect("AbilityManifest has macros surface",
+               manifestSurfaces.contains { ($0["surface"] as? String) == "macros" && $0["path"] == nil }, true)
+        expect("AbilityManifest has macros/setup surface",
+               manifestSurfaces.contains { ($0["surface"] as? String) == "macros" && ($0["path"] as? String) == "setup" }, true)
+
+        let regEnv = buildOwoCtlRegisterEnvelope(id: 3, version: "0.1.0", pid: 1234)
+        let regParams = (regEnv["params"] as? [String: Any]) ?? [:]
+        expect("register service_id is macros", regParams["service_id"] as? String, "macros")
+        expect("register direct_socket_path is canonical", regParams["direct_socket_path"] as? String, macrosSocketDisplayPath)
+        expect("register capabilities match", regParams["capabilities"] as? [String], owoCtlCapabilities)
+        if case .success(let regFrame) = encodeOwoCtlFrame(regEnv),
+           case .success = decodeOwoCtlFrame(regFrame) {
+            expect("register frame passes full owo-ctl/v1 codec validation", true, true)
+        } else {
+            failed += 1
+            print("FAIL  register frame failed owo-ctl/v1 codec validation")
+        }
+
+        // 15. Deterministic owod.sock path resolution (SPEC.md §2.1 & SUN_LEN <= 103 fallback)
+        expect("resolveOwoCtlSocketPath prefers $OWO_CTL_SOCK",
+               resolveOwoCtlSocketPath(envCtlSock: "/var/run/custom/owod.sock", envRuntimeDir: "/ignored", homeDir: "/home/a", darwinUserTempDir: "/var/folders/x/T"),
+               .success("/var/run/custom/owod.sock"))
+        if case .failure = resolveOwoCtlSocketPath(envCtlSock: "/var/../etc/owod.sock", envRuntimeDir: nil, homeDir: "/home/a", darwinUserTempDir: "/var/folders/x/T") {
+            expect("resolveOwoCtlSocketPath rejects .. in $OWO_CTL_SOCK", true, true)
+        } else {
+            failed += 1
+            print("FAIL  resolveOwoCtlSocketPath should reject .. in $OWO_CTL_SOCK")
+        }
+        expect("resolveOwoCtlSocketPath uses $OWO_RUNTIME_DIR when set",
+               resolveOwoCtlSocketPath(envCtlSock: nil, envRuntimeDir: "/var/folders/rt", homeDir: "/home/a", darwinUserTempDir: "/var/folders/x/T"),
+               .success("/var/folders/rt/owod.sock"))
+        expect("resolveOwoCtlSocketPath defaults to ~/Library/Application Support/owo/owod.sock",
+               resolveOwoCtlSocketPath(envCtlSock: nil, envRuntimeDir: nil, homeDir: "/home/abc", darwinUserTempDir: "/var/folders/x/T"),
+               .success("/home/abc/Library/Application Support/owo/owod.sock"))
+        let longHome = "/home/" + String(repeating: "a", count: 70)
+        expect("resolveOwoCtlSocketPath falls back to _CS_DARWIN_USER_TEMP_DIR when SUN_LEN > 103",
+               resolveOwoCtlSocketPath(envCtlSock: nil, envRuntimeDir: nil, homeDir: longHome, darwinUserTempDir: "/var/folders/ab/cd/T/"),
+               .success("/var/folders/ab/cd/T/owo/owod.sock"))
+        if case .failure = resolveOwoCtlSocketPath(envCtlSock: nil, envRuntimeDir: nil, homeDir: longHome, darwinUserTempDir: nil) {
+            expect("resolveOwoCtlSocketPath fails closed when SUN_LEN > 103 and no _CS_DARWIN_USER_TEMP_DIR", true, true)
+        } else {
+            failed += 1
+            print("FAIL  resolveOwoCtlSocketPath should fail closed without _CS_DARWIN_USER_TEMP_DIR")
+        }
+
+        // 16. Inbound owod.sock dispatch (ping, abilities.get, command.invoke, config.changed, theme.set, update.prepare/drain, hub.draining)
+        let ctlPingOut = dispatchOwoCtlInbound(
+            envelope: ["type": "ping", "ts_ms": 12345],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("ping replies with pong", ctlPingOut.replyEnvelope?["type"] as? String, "pong")
+        expect("pong echoes ts_ms", (ctlPingOut.replyEnvelope?["ts_ms"] as? NSNumber)?.int64Value, Int64(12345))
+
+        let abilOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 2, "method": "abilities.get", "params": [:]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        if let reply = abilOut.replyEnvelope, case .success = validateOwoCtlEnvelope(reply) {
+            expect("abilities.get reply passes strict schema validation", true, true)
+        } else {
+            failed += 1
+            print("FAIL  abilities.get reply failed schema validation")
+        }
+
+        let verOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 4, "method": "command.invoke", "params": ["command": "macros.version", "arguments": [:]]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("command.invoke macros.version ok", verOut.replyEnvelope?["ok"] as? Bool, true)
+        let verOutput = ((verOut.replyEnvelope?["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
+        expect("command.invoke macros.version returns app version", verOutput["version"] as? String, baseSnapshot.version)
+
+        let hlthOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 6, "method": "command.invoke", "params": ["command": "macros.health", "arguments": [:]]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("command.invoke macros.health ok", hlthOut.replyEnvelope?["ok"] as? Bool, true)
+
+        let statusCmdOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 8, "method": "command.invoke", "params": ["command": "macros.get_status", "arguments": [:]]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("command.invoke macros.get_status ok", statusCmdOut.replyEnvelope?["ok"] as? Bool, true)
+
+        let mutCmdOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 10, "method": "command.invoke", "params": ["command": "macros.set_profile", "arguments": ["keypad_profile": "wooting-uwu"]]],
+            snapshot: promptSnap, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("command.invoke mutating action returns ok:false APPROVAL_REQUIRED",
+               (mutCmdOut.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "APPROVAL_REQUIRED")
+        expect("command.invoke APPROVAL_REQUIRED includes approval_id",
+               (mutCmdOut.replyEnvelope?["error"] as? [String: Any])?["approval_id"] as? String, fixedId())
+
+        let prepIdle = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 12, "method": "update.prepare", "params": ["target_version": "0.2.0"]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("update.prepare ready when idle", (prepIdle.replyEnvelope?["result"] as? [String: Any])?["ready"] as? Bool, true)
+
+        let prepBusy = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 14, "method": "update.prepare", "params": ["target_version": "0.2.0"]],
+            snapshot: baseSnapshot, isMacroExecuting: true, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("update.prepare not ready when macro executing", (prepBusy.replyEnvelope?["result"] as? [String: Any])?["ready"] as? Bool, false)
+        expect("update.prepare busy_reason set", (prepBusy.replyEnvelope?["result"] as? [String: Any])?["busy_reason"] as? String, "active_macro_execution")
+
+        let prepForce = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 16, "method": "update.prepare", "params": ["target_version": "0.2.0", "force": true]],
+            snapshot: baseSnapshot, isMacroExecuting: true, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("update.prepare force:true overrides busy", (prepForce.replyEnvelope?["result"] as? [String: Any])?["ready"] as? Bool, true)
+
+        let drainOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 18, "method": "update.drain", "params": ["target_version": "0.2.0", "deadline_ms": 2000]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("update.drain returns ready:true", (drainOut.replyEnvelope?["result"] as? [String: Any])?["ready"] as? Bool, true)
+        expect("update.drain emits drainAndExit(2000)", drainOut.sideEffect, .drainAndExit(deadlineMs: 2000))
+
+        let hashA = String(repeating: "a", count: 64)
+        let cfgReload = dispatchOwoCtlInbound(
+            envelope: ["type": "notify", "method": "config.changed", "params": ["file": "macros.toml", "generation": 1, "blake3": hashA, "changed_keys": ["macros"]]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("config.changed for macros.toml triggers reloadConfig", cfgReload.sideEffect, .reloadConfig(blake3: hashA))
+        let cfgDup = dispatchOwoCtlInbound(
+            envelope: ["type": "notify", "method": "config.changed", "params": ["file": "macros.toml", "generation": 1, "blake3": hashA, "changed_keys": ["macros"]]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: hashA, nextApprovalId: fixedId
+        )
+        expect("config.changed with unchanged blake3 is deduplicated", cfgDup.sideEffect, .none)
+        let cfgOther = dispatchOwoCtlInbound(
+            envelope: ["type": "notify", "method": "config.changed", "params": ["file": "mux.toml", "generation": 1, "blake3": hashA, "changed_keys": ["mux"]]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("config.changed for other files ignored", cfgOther.sideEffect, .none)
+
+        let themeNoop = dispatchOwoCtlInbound(
+            envelope: ["type": "notify", "method": "theme.set", "params": ["preset": "nord"]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("theme.set notify is headless no-op", themeNoop.sideEffect, .none)
+
+        // 17. macros.trigger event metadata-only & <= 4096 B bounds
+        let secretAction = MacroAction(label: String(repeating: "L", count: 120), kind: .type("SUPER_SECRET_PASSWORD_12345"))
+        if let trigEnv = buildMacrosTriggerEventEnvelope(slot: .f16, action: secretAction, nowMs: 1_700_000_000_000),
+           case .success = validateOwoCtlEnvelope(trigEnv),
+           let trigParams = trigEnv["params"] as? [String: Any],
+           let trigPayload = trigParams["payload"] as? [String: Any],
+           let trigData = try? JSONSerialization.data(withJSONObject: trigPayload, options: []),
+           let trigText = String(data: trigData, encoding: .utf8) {
+            expect("macros.trigger payload <= 4096 B", trigData.count <= owoCtlMaxEventPayloadBytes, true)
+            expect("macros.trigger never leaks typed text", trigText.contains("SUPER_SECRET_PASSWORD"), false)
+            expect("macros.trigger slot is f16", trigPayload["slot"] as? String, "f16")
+            expect("macros.trigger kind is type", trigPayload["kind"] as? String, "type")
+            expect("macros.trigger label truncated to 64 chars", (trigPayload["label"] as? String)?.count, 64)
+        } else {
+            failed += 1
+            print("FAIL  macros.trigger event failed to build or validate")
+        }
     }
 }

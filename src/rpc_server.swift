@@ -30,7 +30,7 @@ private let umaskBindLock = NSLock()
 private let approvalsLock = NSLock()
 
 /// Generates a CSPRNG Concept C approval card identifier (`apr_<32 hex>`).
-private func generateApprovalCardId() -> String {
+func generateApprovalCardId() -> String {
     var bytes = [UInt8](repeating: 0, count: 16)
     arc4random_buf(&bytes, bytes.count)
     let hex = bytes.map { String(format: "%02x", $0) }.joined()
@@ -500,7 +500,7 @@ final class ControlSocketServer {
         }
     }
 
-    private func captureSnapshot(includeConfig: Bool, includeAutomation: Bool) -> RpcRuntimeSnapshot {
+    func captureSnapshot(includeConfig: Bool, includeAutomation: Bool) -> RpcRuntimeSnapshot {
         let nowUptime = DispatchTime.now().uptimeNanoseconds
         let uptimeSecs = nowUptime >= startTimeUptimeNs ? (nowUptime - startTimeUptimeNs) / 1_000_000_000 : 0
         let nowEpochSecs = UInt64(max(0, Int64(Date().timeIntervalSince1970)))
@@ -541,6 +541,48 @@ final class ControlSocketServer {
         )
     }
 
+    /// Executes a side effect produced by pure RPC or `owo-ctl/v1` dispatch. Returns an error message on failure, or `nil` on success.
+    func executeSideEffect(_ sideEffect: RpcSideEffect, nowEpochSecs: UInt64, sourceLabel: String) -> String? {
+        switch sideEffect {
+        case .none:
+            return nil
+
+        case .requestAccessibilityPermission:
+            DispatchQueue.main.async {
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
+            return nil
+
+        case .requestAutomationPermission(let bundleID):
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = checkAutomationPermission(bundleID: bundleID, askUser: true)
+            }
+            return nil
+
+        case .openSystemSettings(let urlStr):
+            if let url = URL(string: urlStr) {
+                DispatchQueue.main.async {
+                    _ = NSWorkspace.shared.open(url)
+                }
+            }
+            return nil
+
+        case .stageApproval(let card):
+            do {
+                try persistStagedApprovalCard(card, nowEpochSecs: nowEpochSecs)
+                log("\(sourceLabel) staged prompt-user Micro-Approval Card \(card.id) for \(card.tool)")
+                DispatchQueue.main.async {
+                    openMacrosConfigUI()
+                }
+                return nil
+            } catch {
+                log("\(sourceLabel) failed to stage Micro-Approval Card for \(card.tool): \(error.localizedDescription)")
+                return "failed to stage Micro-Approval Card: \(error.localizedDescription)"
+            }
+        }
+    }
+
     private func processFrame(_ lineData: Data, fd: Int32, peer: VerifiedRpcPeer) -> Bool {
         let includeConfig: Bool
         let includeAutomation: Bool
@@ -567,49 +609,11 @@ final class ControlSocketServer {
         }
         let snapshot = captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
         let outcome = dispatchRpcFrame(lineData, snapshot: snapshot, nextApprovalId: generateApprovalCardId)
-
-        switch outcome.sideEffect {
-        case .none:
-            return writeAllBytes(fd: fd, data: outcome.responseData)
-
-        case .requestAccessibilityPermission:
-            DispatchQueue.main.async {
-                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(options)
-            }
-            return writeAllBytes(fd: fd, data: outcome.responseData)
-
-        case .requestAutomationPermission(let bundleID):
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = checkAutomationPermission(bundleID: bundleID, askUser: true)
-            }
-            return writeAllBytes(fd: fd, data: outcome.responseData)
-
-        case .openSystemSettings(let urlStr):
-            if let url = URL(string: urlStr) {
-                DispatchQueue.main.async {
-                    _ = NSWorkspace.shared.open(url)
-                }
-            }
-            return writeAllBytes(fd: fd, data: outcome.responseData)
-
-        case .stageApproval(let card):
-            do {
-                try persistStagedApprovalCard(card, nowEpochSecs: snapshot.nowEpochSecs)
-                log("control.sock staged prompt-user Micro-Approval Card \(card.id) for \(card.tool) (peer pid=\(peer.pid.map(String.init) ?? "unknown"))")
-                DispatchQueue.main.async {
-                    openMacrosConfigUI()
-                }
-                return writeAllBytes(fd: fd, data: outcome.responseData)
-            } catch {
-                log("control.sock failed to stage Micro-Approval Card for \(card.tool): \(error.localizedDescription)")
-                let errFrame = encodeRpcError(
-                    id: outcome.id,
-                    code: -32000,
-                    message: "failed to stage Micro-Approval Card: \(error.localizedDescription)"
-                )
-                return writeAllBytes(fd: fd, data: errFrame)
-            }
+        let peerLabel = "control.sock (peer pid=\(peer.pid.map(String.init) ?? "unknown"))"
+        if let errMsg = executeSideEffect(outcome.sideEffect, nowEpochSecs: snapshot.nowEpochSecs, sourceLabel: peerLabel) {
+            let errFrame = encodeRpcError(id: outcome.id, code: -32000, message: errMsg)
+            return writeAllBytes(fd: fd, data: errFrame)
         }
+        return writeAllBytes(fd: fd, data: outcome.responseData)
     }
 }

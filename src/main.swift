@@ -699,14 +699,32 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
     return nil
 }
 
-/// Probes OwO Mux over `control.sock` within configured `timeoutMs` (`50..2000`, default `500 ms`).
+/// Probes OwO Mux via `owod.sock` (`command.invoke` -> `mux.list_sessions`) when connected,
+/// falling back transparently to direct `control.sock` within configured `timeoutMs` (`50..2000`, default `500 ms`).
 func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttention: Bool) {
+    if let output = owoCtlClient?.invokeCommand("mux.list_sessions", timeoutMs: Int(timeoutMs)) {
+        let parsed = parseOwoCtlMuxSessionsOutput(output)
+        if parsed.live {
+            return parsed
+        }
+    }
     let request = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"list_sessions","arguments":{}}}"#
     guard let reply = owoMuxRequest(request, timeoutMs: timeoutMs) else { return (false, false) }
     return parseOwoMuxSessionsResponse(reply, expectedId: 1)
 }
 
 func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) {
+    if let output = owoCtlClient?.invokeCommand("mux.focus_next_attention", timeoutMs: Int(timeoutMs)) {
+        if (output["focused"] as? Bool) == true {
+            return
+        }
+        if fallbackToCycle {
+            dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
+        } else {
+            log("owo-mux focus_next_attention via owod.sock found no attention/error session to focus")
+        }
+        return
+    }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"focus_next_attention","arguments":{}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
         log("owo-mux focus_next_attention request did not complete")
@@ -724,6 +742,9 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 
 }
 
 func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
+    if owoCtlClient?.invokeCommand("mux.cycle_session", arguments: ["direction": "next"], timeoutMs: Int(timeoutMs)) != nil {
+        return
+    }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"cycle_session","arguments":{"direction":"next"}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
         log("owo-mux cycle_session request did not complete")
@@ -975,9 +996,39 @@ func actionWorld(macrosToml: String?, actions: String?) -> World {
     World(macrosToml: macrosToml, actions: actions, folder: owoFolder, home: NSHomeDirectory(), file: inspectScriptFile(at:))
 }
 
+private let macroExecLock = NSLock()
+private var activeMacroExecutionCount = 0
+
+private func beginMacroExecution() {
+    macroExecLock.lock()
+    activeMacroExecutionCount += 1
+    macroExecLock.unlock()
+}
+
+private func endMacroExecution() {
+    macroExecLock.lock()
+    activeMacroExecutionCount = max(0, activeMacroExecutionCount - 1)
+    macroExecLock.unlock()
+}
+
+private func isAnyMacroExecuting() -> Bool {
+    macroExecLock.lock()
+    defer { macroExecLock.unlock() }
+    return activeMacroExecutionCount > 0
+}
+
+private func emitTriggerMetadataIfSlot(_ key: Key, fallbackKind: MacroActionKind) {
+    guard case .slot(let slot) = key else { return }
+    let action = activeConfig.actions[slot] ?? MacroAction(label: nil, kind: fallbackKind)
+    owoCtlClient?.emitMacrosTrigger(slot: slot, action: action)
+}
+
 func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.muxProbeTimeoutMs)) {
     switch effect {
     case .type(let text):
+        emitTriggerMetadataIfSlot(key, fallbackKind: .type(""))
+        beginMacroExecution()
+        defer { endMacroExecution() }
         log("\(key): typing \(text.count) characters")
         typeText(text)
     case .run(let argv):
@@ -990,9 +1041,15 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
             log("\(key): refusing unresolved or non-executable run program")
             return
         }
+        emitTriggerMetadataIfSlot(key, fallbackKind: .run([]))
+        beginMacroExecution()
+        defer { endMacroExecution() }
         log("\(key): running configured argv")
         launch(resolved, Array(argv.dropFirst()))
     case .script(let runner, let path):
+        emitTriggerMetadataIfSlot(key, fallbackKind: .script(""))
+        beginMacroExecution()
+        defer { endMacroExecution() }
         log("\(key): running \(path)" + (runner.map { " with \($0)" } ?? ""))
         if let runner { launch(runner, [path]) } else { launch(path, []) }
     case .owoMuxNextAttention:
@@ -1195,14 +1252,22 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        configWatcher?.stop()
-        configWatcher = nil
-        controlSocketServer?.stop()
+        stopAllDaemonSubsystems()
     }
 }
 
 private var controlSocketServer: ControlSocketServer?
 private var configWatcher: ConfigWatcher?
+private var owoCtlClient: OwoCtlClient?
+
+private func stopAllDaemonSubsystems() {
+    owoCtlClient?.stop()
+    owoCtlClient = nil
+    configWatcher?.stop()
+    configWatcher = nil
+    controlSocketServer?.stop()
+    controlSocketServer = nil
+}
 
 // Register Carbon global hotkeys (zero Accessibility required for detection).
 var pressedSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -1241,13 +1306,11 @@ if let warning = initialConfig.warning {
 }
 registerHotkeys(using: initialConfig.config)
 
-// Clean up config watcher and control.sock on SIGINT / SIGTERM before exiting.
+// Clean up config watcher, control.sock, and owod.sock client on SIGINT / SIGTERM before exiting.
 _ = signal(SIGINT, SIG_IGN)
 let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 sigintSource.setEventHandler {
-    configWatcher?.stop()
-    configWatcher = nil
-    controlSocketServer?.stop()
+    stopAllDaemonSubsystems()
     exit(0)
 }
 sigintSource.resume()
@@ -1255,9 +1318,7 @@ sigintSource.resume()
 _ = signal(SIGTERM, SIG_IGN)
 let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 sigtermSource.setEventHandler {
-    configWatcher?.stop()
-    configWatcher = nil
-    controlSocketServer?.stop()
+    stopAllDaemonSubsystems()
     exit(0)
 }
 sigtermSource.resume()
@@ -1275,6 +1336,29 @@ if rpcServer.start() {
 } else {
     log("control.sock server failed to start; continuing hotkey daemon without RPC socket")
 }
+
+let ctlClient = OwoCtlClient(
+    version: appVersion,
+    captureSnapshot: { includeConfig, includeAutomation in
+        rpcServer.captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
+    },
+    executeRpcSideEffect: { effect, nowEpochSecs in
+        rpcServer.executeSideEffect(effect, nowEpochSecs: nowEpochSecs, sourceLabel: "owod.sock")
+    },
+    isMacroExecuting: isAnyMacroExecuting,
+    onConfigChanged: {
+        reloadConfigIfChanged()
+    },
+    onDrainAndExit: { deadlineMs in
+        log("owod.sock update.drain received (deadline_ms=\(deadlineMs)); stopping cleanly")
+        stopAllDaemonSubsystems()
+        exit(0)
+    },
+    nextApprovalId: generateApprovalCardId,
+    logMessage: log
+)
+ctlClient.start()
+owoCtlClient = ctlClient
 
 if !AXIsProcessTrusted() {
     log("no Accessibility permission yet; enable OwO Macros in System Settings so Macro keys can type")
