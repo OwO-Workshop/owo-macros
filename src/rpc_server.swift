@@ -289,7 +289,7 @@ private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Boo
 }
 
 /// Safely prunes expired `apr_*.json` cards from the retired legacy `macros/approvals/` folder if present.
-private func pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64) {
+func pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64) {
     guard verifyPrivateDirectory(legacyMacrosApprovalsFolder),
           let legacyFiles = try? FileManager.default.contentsOfDirectory(atPath: legacyMacrosApprovalsFolder) else {
         return

@@ -129,6 +129,7 @@ final class OwoCtlClient {
     private let executeRpcSideEffect: (_ effect: RpcSideEffect, _ nowEpochSecs: UInt64) -> String?
     private let isMacroExecuting: () -> Bool
     private let onConfigChanged: () -> Void
+    private let onBrokeredConfig: (_ config: BrokeredMacrosConfig) -> Void
     private let onDrainAndExit: (_ deadlineMs: Int) -> Void
     private let nextApprovalId: () -> String
     private let logMessage: (String) -> Void
@@ -162,6 +163,7 @@ final class OwoCtlClient {
         executeRpcSideEffect: @escaping (_ effect: RpcSideEffect, _ nowEpochSecs: UInt64) -> String?,
         isMacroExecuting: @escaping () -> Bool,
         onConfigChanged: @escaping () -> Void,
+        onBrokeredConfig: @escaping (_ config: BrokeredMacrosConfig) -> Void,
         onDrainAndExit: @escaping (_ deadlineMs: Int) -> Void,
         nextApprovalId: @escaping () -> String,
         logMessage: @escaping (String) -> Void
@@ -172,6 +174,7 @@ final class OwoCtlClient {
         self.executeRpcSideEffect = executeRpcSideEffect
         self.isMacroExecuting = isMacroExecuting
         self.onConfigChanged = onConfigChanged
+        self.onBrokeredConfig = onBrokeredConfig
         self.onDrainAndExit = onDrainAndExit
         self.nextApprovalId = nextApprovalId
         self.logMessage = logMessage
@@ -243,9 +246,22 @@ final class OwoCtlClient {
         sendAsyncEnvelope(envelope)
     }
 
-    /// Invokes a remote command (such as `mux.list_sessions` or `mux.focus_next_attention`) over `owod.sock`.
-    /// Returns the `result["output"]` object on `ok: true`, or `nil` when disconnected/failed so callers fall back cleanly.
-    func invokeCommand(_ command: String, arguments: [String: Any] = [:], timeoutMs: Int = 500) -> [String: Any]? {
+    /// Publishes live `macros` state (`summary_state` + structured metadata) to `owod`'s `StateTable` (no-op standalone).
+    func publishLiveState() {
+        guard isConnected else { return }
+        let snapshot = captureSnapshot(true, false)
+        guard let envelope = buildOwoCtlStatePublishEnvelope(
+            snapshot: snapshot,
+            isMacroExecuting: isMacroExecuting(),
+            nowMs: nowUnixMs()
+        ) else {
+            return
+        }
+        sendAsyncEnvelope(envelope)
+    }
+
+    /// Sends a synchronous `owo-ctl/v1` request and returns its `result` dictionary on `ok: true`, or `nil` on disconnect/error.
+    private func sendRequest(timeoutMs: Int, buildEnvelope: (UInt64) -> [String: Any]) -> [String: Any]? {
         stateLock.lock()
         guard state == .connected, activeFd >= 0 else {
             stateLock.unlock()
@@ -258,12 +274,7 @@ final class OwoCtlClient {
         let maxBytes = negotiatedMaxFrameBytes
         stateLock.unlock()
 
-        let envelope = buildOwoCtlCommandInvokeEnvelope(
-            id: reqId,
-            command: command,
-            arguments: arguments,
-            timeoutMs: timeoutMs
-        )
+        let envelope = buildEnvelope(reqId)
         guard case .success(let frame) = encodeOwoCtlFrame(envelope, maxFrameBytes: maxBytes) else {
             removePendingRequest(reqId)
             return nil
@@ -286,11 +297,52 @@ final class OwoCtlClient {
         guard waitResult == .success,
               let res = waiter.response,
               jsonStrictBool(res["ok"]) == true,
-              let resultObj = res["result"] as? [String: Any],
-              let output = resultObj["output"] as? [String: Any] else {
+              let resultObj = res["result"] as? [String: Any] else {
             return nil
         }
-        return output
+        return resultObj
+    }
+
+    /// Queries `owod`'s `StateTable` via `state.get`; returns `nil` when disconnected or failed.
+    func getState(serviceId: String? = nil, key: String? = nil, timeoutMs: Int = 500) -> [String: Any]? {
+        sendRequest(timeoutMs: timeoutMs) { reqId in
+            buildOwoCtlStateGetEnvelope(id: reqId, serviceId: serviceId, key: key)
+        }
+    }
+
+    /// Fetches and validates `macros.toml` from `owod` via `config.get`; returns `nil` when disconnected or invalid.
+    func fetchBrokeredConfig(timeoutMs: Int = 500) -> BrokeredMacrosConfig? {
+        guard let result = sendRequest(timeoutMs: timeoutMs, buildEnvelope: { reqId in
+            buildOwoCtlConfigGetEnvelope(id: reqId, file: "macros.toml")
+        }) else {
+            return nil
+        }
+        switch parseOwoCtlConfigGetResult(result) {
+        case .success(let brokered):
+            stateLock.lock()
+            lastConfigBlake3 = brokered.blake3
+            stateLock.unlock()
+            return brokered
+        case .failure(let err):
+            logMessage("ignoring invalid brokered config.get payload: \(err.description)")
+            return nil
+        }
+    }
+
+    /// Invokes a remote command (such as `mux.next_attention` or `mux.cycle_sessions`) over `owod.sock`.
+    /// Returns the `result["output"]` object on `ok: true`, or `nil` when disconnected/failed so callers fall back cleanly.
+    func invokeCommand(_ command: String, arguments: [String: Any] = [:], timeoutMs: Int = 500) -> [String: Any]? {
+        guard let resultObj = sendRequest(timeoutMs: timeoutMs, buildEnvelope: { reqId in
+            buildOwoCtlCommandInvokeEnvelope(
+                id: reqId,
+                command: command,
+                arguments: arguments,
+                timeoutMs: timeoutMs
+            )
+        }) else {
+            return nil
+        }
+        return resultObj["output"] as? [String: Any]
     }
 
     private func removePendingRequest(_ id: UInt64) {
@@ -518,9 +570,13 @@ final class OwoCtlClient {
 
         logMessage("connected and registered with owod.sock (service_id=macros, max_frame_bytes=\(negotiatedMax))")
         sendHealthReport()
+        publishLiveState()
         startHeartbeatTimer()
         readQueue.async { [weak self] in
             self?.runReadLoop(fd: fd, maxFrameBytes: negotiatedMax)
+        }
+        lifecycleQueue.async { [weak self] in
+            self?.subscribeAndSyncBrokeredConfig()
         }
     }
 
@@ -624,8 +680,17 @@ final class OwoCtlClient {
                     lastConfigBlake3 = blake3
                     stateLock.unlock()
                 }
-                DispatchQueue.main.async { [onConfigChanged] in
-                    onConfigChanged()
+                lifecycleQueue.async { [weak self] in
+                    guard let self else { return }
+                    if let brokered = self.fetchBrokeredConfig(timeoutMs: 500) {
+                        DispatchQueue.main.async { [onBrokeredConfig = self.onBrokeredConfig] in
+                            onBrokeredConfig(brokered)
+                        }
+                    } else {
+                        DispatchQueue.main.async { [onConfigChanged = self.onConfigChanged] in
+                            onConfigChanged()
+                        }
+                    }
                 }
 
             case .drainAndExit(let deadlineMs):
@@ -696,11 +761,30 @@ final class OwoCtlClient {
         timer.resume()
     }
 
+    private func subscribeAndSyncBrokeredConfig() {
+        guard isConnected else { return }
+        _ = sendRequest(timeoutMs: 1_000) { reqId in
+            buildOwoCtlEventSubscribeEnvelope(id: reqId, topics: ["config.macros.changed"])
+        }
+        if let brokered = fetchBrokeredConfig(timeoutMs: 1_000) {
+            DispatchQueue.main.async { [onBrokeredConfig] in
+                onBrokeredConfig(brokered)
+            }
+        }
+    }
+
     private func sendHealthReport() {
         guard isConnected else { return }
         let snapshot = captureSnapshot(true, false)
         let envelope = buildOwoCtlHealthReportEnvelope(snapshot: snapshot, nowMs: nowUnixMs())
         sendAsyncEnvelope(envelope)
+        if let stateEnv = buildOwoCtlStatePublishEnvelope(
+            snapshot: snapshot,
+            isMacroExecuting: isMacroExecuting(),
+            nowMs: nowUnixMs()
+        ) {
+            sendAsyncEnvelope(stateEnv)
+        }
     }
 
     private func sendAsyncEnvelope(_ envelope: [String: Any]) {

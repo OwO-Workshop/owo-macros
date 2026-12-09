@@ -2039,5 +2039,374 @@ enum Tests {
         expect("audit token validator accepts valid token euid", parsedPeer?.euid, 501)
         expect("audit token validator accepts valid token pid", parsedPeer?.pid, 1234)
         expect("audit token validator extracts pidVersion", parsedPeer?.pidVersion, 42)
+
+        // 19. Brokered Logical Store over owod (#25): StateTable, state.get Hop, config.get/config.macros.changed, unified approvals
+        // 19a. 6-state summary_state derivation across all states + StateTable payload safety
+        let healthySummary = deriveMacrosStateSummary(
+            enabled: true,
+            configWarning: nil,
+            registeredHotkeyCount: 4,
+            accessibilityGranted: true,
+            activeProfile: .owoPad,
+            hopHotkey: "F13",
+            isMacroExecuting: false
+        )
+        expect("healthy macros summary_state is idle", healthySummary.summaryState, .idle)
+        expect("healthy macros listener status is active", healthySummary.hotkeyListenerStatus, "active")
+
+        let workingSummary = deriveMacrosStateSummary(
+            enabled: true,
+            configWarning: nil,
+            registeredHotkeyCount: 4,
+            accessibilityGranted: true,
+            activeProfile: .owoPad,
+            hopHotkey: "F13",
+            isMacroExecuting: true
+        )
+        expect("executing macros summary_state is working", workingSummary.summaryState, .working)
+        expect("executing macros listener status is active", workingSummary.hotkeyListenerStatus, "active")
+
+        let disabledSummary = deriveMacrosStateSummary(
+            enabled: false,
+            configWarning: nil,
+            registeredHotkeyCount: 0,
+            accessibilityGranted: true,
+            activeProfile: .owoPad,
+            hopHotkey: "F13",
+            isMacroExecuting: false
+        )
+        expect("disabled macros summary_state is sleeping", disabledSummary.summaryState, .sleeping)
+        expect("disabled macros listener status is disabled", disabledSummary.hotkeyListenerStatus, "disabled")
+
+        let noAxSummary = deriveMacrosStateSummary(
+            enabled: true,
+            configWarning: nil,
+            registeredHotkeyCount: 4,
+            accessibilityGranted: false,
+            activeProfile: .wootingUwu,
+            hopHotkey: "F13",
+            isMacroExecuting: false
+        )
+        expect("missing accessibility summary_state is alert", noAxSummary.summaryState, .alert)
+        expect("missing accessibility listener status is degraded", noAxSummary.hotkeyListenerStatus, "degraded")
+
+        let warnSummary = deriveMacrosStateSummary(
+            enabled: true,
+            configWarning: "macros.toml syntax error on line 3",
+            registeredHotkeyCount: 4,
+            accessibilityGranted: true,
+            activeProfile: .owoPad,
+            hopHotkey: "F13",
+            isMacroExecuting: false
+        )
+        expect("config warning summary_state is alert", warnSummary.summaryState, .alert)
+        expect("config warning listener status is degraded", warnSummary.hotkeyListenerStatus, "degraded")
+
+        let regFailSummary = deriveMacrosStateSummary(
+            enabled: true,
+            configWarning: nil,
+            registeredHotkeyCount: 0,
+            accessibilityGranted: true,
+            activeProfile: .owoPad,
+            hopHotkey: "F13",
+            isMacroExecuting: false
+        )
+        expect("hotkey registration failure summary_state is alert", regFailSummary.summaryState, .alert)
+        expect("hotkey registration failure listener status is failed", regFailSummary.hotkeyListenerStatus, "failed")
+
+        var typedMacroConfig = MacrosConfig.default
+        typedMacroConfig.actions[.f16] = MacroAction(label: "Secret Macro", kind: .type("super-secret-typed-macro-text"))
+        var stateSnap = baseSnapshot
+        stateSnap.config = typedMacroConfig
+        stateSnap.configWarning = nil
+        stateSnap.registeredHotkeyCount = 4
+        stateSnap.accessibilityGranted = true
+        if let stateEnv = buildOwoCtlStatePublishEnvelope(snapshot: stateSnap, isMacroExecuting: false, nowMs: 1_700_000_000_000) {
+            expect("state.publish method is state.publish", stateEnv["method"] as? String, "state.publish")
+            if case .success = validateOwoCtlEnvelope(stateEnv) {
+                expect("state.publish envelope passes strict schema validation", true, true)
+            } else {
+                failed += 1
+                print("FAIL  state.publish envelope failed schema validation")
+            }
+            let stParams = stateEnv["params"] as? [String: Any]
+            expect("state.publish service_id is macros", stParams?["service_id"] as? String, "macros")
+            expect("state.publish key is live", stParams?["key"] as? String, "live")
+            expect("state.publish summary_state is idle", stParams?["summary_state"] as? String, "idle")
+            let stPayload = stParams?["payload"] as? [String: Any]
+            expect("state.publish payload has active_profile", stPayload?["active_profile"] as? String, "owo-pad")
+            expect("state.publish payload has hop_hotkey", stPayload?["hop_hotkey"] as? String, "F13")
+            expect("state.publish payload has registered_hotkey_count", (stPayload?["registered_hotkey_count"] as? NSNumber)?.intValue, 4)
+            expect("state.publish payload has accessibility_granted", jsonStrictBool(stPayload?["accessibility_granted"]), true)
+            if let encodedState = try? JSONSerialization.data(withJSONObject: stateEnv, options: []),
+               let encodedStr = String(data: encodedState, encoding: .utf8) {
+                expect("state.publish never leaks macro typed text", encodedStr.contains("super-secret-typed-macro-text"), false)
+                expect("state.publish never leaks macro label", encodedStr.contains("Secret Macro"), false)
+            } else {
+                failed += 1
+                print("FAIL  could not serialize state.publish envelope")
+            }
+        } else {
+            failed += 1
+            print("FAIL  buildOwoCtlStatePublishEnvelope returned nil for valid snapshot")
+        }
+
+        var secretWarnSnap = baseSnapshot
+        secretWarnSnap.config = .default
+        secretWarnSnap.configWarning = "bad token \(fakeGhToken)"
+        secretWarnSnap.registeredHotkeyCount = 4
+        secretWarnSnap.accessibilityGranted = true
+        if let redEnv = buildOwoCtlStatePublishEnvelope(snapshot: secretWarnSnap, isMacroExecuting: false, nowMs: 1_700_000_000_000),
+           let encoded = try? JSONSerialization.data(withJSONObject: redEnv, options: []),
+           let str = String(data: encoded, encoding: .utf8) {
+            expect("state.publish scrubs secret in config_warning", str.contains(fakeGhToken), false)
+            let p = (redEnv["params"] as? [String: Any])?["payload"] as? [String: Any]
+            expect("state.publish sets alert summary_state on config warning", (redEnv["params"] as? [String: Any])?["summary_state"] as? String, "alert")
+            expect("state.publish replaces secret warning with safe placeholder", p?["config_warning"] as? String, "configuration error (redacted)")
+        } else {
+            failed += 1
+            print("FAIL  state.publish with secret config_warning should still emit scrubbed alert")
+        }
+
+        // 19b. F13 Hop routing via owod state.get + command.invoke (with Pillar 1 fallback)
+        let stateGetReq = buildOwoCtlStateGetEnvelope(id: 11, serviceId: "mux")
+        if case .success = validateOwoCtlEnvelope(stateGetReq) {
+            expect("state.get request passes schema validation", true, true)
+        } else {
+            failed += 1
+            print("FAIL  state.get request failed schema validation")
+        }
+
+        let muxAlertState = parseOwoCtlMuxStateGetResult([
+            "entries": [
+                [
+                    "service_id": "mux",
+                    "key": "live",
+                    "summary_state": "alert",
+                    "payload": ["attention_count": 2, "session_count": 3],
+                    "updated_at_unix_ms": 1_700_000_000_000,
+                ]
+            ]
+        ])
+        expect("state.get mux alert is live", muxAlertState?.live, true)
+        expect("state.get mux alert hasAttention", muxAlertState?.hasAttention, true)
+
+        let muxIdleState = parseOwoCtlMuxStateGetResult([
+            "entries": [
+                [
+                    "service_id": "mux",
+                    "key": "live",
+                    "summary_state": "idle",
+                    "payload": ["attention_count": 0, "session_count": 2],
+                    "updated_at_unix_ms": 1_700_000_000_000,
+                ]
+            ]
+        ])
+        expect("state.get mux idle is live", muxIdleState?.live, true)
+        expect("state.get mux idle hasAttention is false", muxIdleState?.hasAttention, false)
+
+        let muxEmptyState = parseOwoCtlMuxStateGetResult(["entries": []])
+        expect("state.get empty entries returns nil (triggers fallback)", muxEmptyState == nil, true)
+
+        expect(
+            "F13 hop prefers owod command.invoke mux.next_attention when StateTable shows attention",
+            resolveOwoMuxHopRoute(owodConnected: true, stateTableMux: (live: true, hasAttention: true), directMux: nil, key: .cycle),
+            .owodCommand(primary: "mux.next_attention", alias: "mux.focus_next_attention", direction: nil)
+        )
+        expect(
+            "F13 hop prefers owod command.invoke mux.cycle_sessions when StateTable is live without attention",
+            resolveOwoMuxHopRoute(owodConnected: true, stateTableMux: (live: true, hasAttention: false), directMux: nil, key: .cycle),
+            .owodCommand(primary: "mux.cycle_sessions", alias: "mux.cycle_session", direction: "next")
+        )
+        expect(
+            "F13 hop falls back to direct mux/control.sock focus_next_attention when owod is absent",
+            resolveOwoMuxHopRoute(owodConnected: false, stateTableMux: nil, directMux: (live: true, hasAttention: true), key: .cycle),
+            .directControlSock(method: "focus_next_attention")
+        )
+        expect(
+            "F13 hop falls back to direct mux/control.sock cycle_session when owod is absent and no attention",
+            resolveOwoMuxHopRoute(owodConnected: false, stateTableMux: nil, directMux: (live: true, hasAttention: false), key: .cycle),
+            .directControlSock(method: "cycle_session")
+        )
+        expect(
+            "F13 hop falls back to fallback_terminals when both owod and direct mux are absent",
+            resolveOwoMuxHopRoute(owodConnected: false, stateTableMux: nil, directMux: (live: false, hasAttention: false), key: .cycle),
+            .fallbackTerminals
+        )
+        expect(
+            "F13 hop falls back to direct mux/control.sock when owod is connected but mux StateTable entry is absent",
+            resolveOwoMuxHopRoute(owodConnected: true, stateTableMux: nil, directMux: (live: true, hasAttention: true), key: .cycle),
+            .directControlSock(method: "focus_next_attention")
+        )
+
+        // 19c. Brokered config sync (event.subscribe config.macros.changed + config.get + deduplication)
+        let subReq = buildOwoCtlEventSubscribeEnvelope(id: 13, topics: ["config.macros.changed"])
+        if case .success = validateOwoCtlEnvelope(subReq) {
+            expect("event.subscribe config.macros.changed passes schema validation", true, true)
+        } else {
+            failed += 1
+            print("FAIL  event.subscribe config.macros.changed failed schema validation")
+        }
+
+        let cfgGetReq = buildOwoCtlConfigGetEnvelope(id: 15, file: "macros.toml")
+        if case .success = validateOwoCtlEnvelope(cfgGetReq) {
+            expect("config.get macros.toml passes schema validation", true, true)
+        } else {
+            failed += 1
+            print("FAIL  config.get macros.toml failed schema validation")
+        }
+
+        let cfgBlake3 = String(repeating: "a", count: 64)
+        let cfgEventOut = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "notify",
+                "method": "event.emit",
+                "params": [
+                    "topic": "config.macros.changed",
+                    "source_service": "control",
+                    "payload": [
+                        "file": "macros.toml",
+                        "generation": 2,
+                        "blake3": cfgBlake3,
+                        "changed_keys": ["macros.keypad_profile"],
+                    ],
+                ],
+            ],
+            snapshot: baseSnapshot,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId
+        )
+        expect("config.macros.changed event triggers reloadConfig", cfgEventOut.sideEffect, .reloadConfig(blake3: cfgBlake3))
+
+        let cfgEventDup = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "notify",
+                "method": "event.emit",
+                "params": [
+                    "topic": "config.macros.changed",
+                    "source_service": "control",
+                    "payload": [
+                        "file": "macros.toml",
+                        "generation": 2,
+                        "blake3": cfgBlake3,
+                        "changed_keys": ["macros.keypad_profile"],
+                    ],
+                ],
+            ],
+            snapshot: baseSnapshot,
+            isMacroExecuting: false,
+            lastConfigBlake3: cfgBlake3,
+            nextApprovalId: fixedId
+        )
+        expect("config.macros.changed with unchanged blake3 is deduplicated", cfgEventDup.sideEffect, .none)
+
+        let brokeredConfigJSON: [String: Any] = [
+            "file": "macros.toml",
+            "generation": 3,
+            "blake3": cfgBlake3,
+            "config": [
+                "schema_version": 1,
+                "macros": [
+                    "enabled": true,
+                    "keypad_profile": "wooting-uwu",
+                    "hop_hotkey": "F13",
+                    "mux_probe_timeout_ms": 400,
+                    "fallback_terminals": ["ghostty", "iterm2"],
+                    "actions": [
+                        "macro_1": ["label": "Hi", "type": "hello"]
+                    ],
+                ],
+            ],
+        ]
+        switch parseOwoCtlConfigGetResult(brokeredConfigJSON) {
+        case .success(let brokered):
+            expect("config.get parses keypad_profile", brokered.config.keypadProfile, .wootingUwu)
+            expect("config.get parses mux_probe_timeout_ms", brokered.config.muxProbeTimeoutMs, 400)
+            expect("config.get parses macro_1 action", brokered.config.actions[.macro_1]?.kind, .type("hello"))
+            expect("config.get preserves blake3", brokered.blake3, cfgBlake3)
+            expect(
+                "deduplicator accepts new brokered config",
+                shouldApplyBrokeredConfigReload(
+                    incomingBlake3: brokered.blake3,
+                    incomingConfig: brokered.config,
+                    lastAppliedBlake3: nil,
+                    currentConfig: .default
+                ),
+                true
+            )
+            expect(
+                "deduplicator skips identical blake3",
+                shouldApplyBrokeredConfigReload(
+                    incomingBlake3: brokered.blake3,
+                    incomingConfig: brokered.config,
+                    lastAppliedBlake3: cfgBlake3,
+                    currentConfig: .default
+                ),
+                false
+            )
+            expect(
+                "deduplicator skips identical config even with different blake3",
+                shouldApplyBrokeredConfigReload(
+                    incomingBlake3: String(repeating: "b", count: 64),
+                    incomingConfig: brokered.config,
+                    lastAppliedBlake3: cfgBlake3,
+                    currentConfig: brokered.config
+                ),
+                false
+            )
+        case .failure(let err):
+            failed += 1
+            print("FAIL  parseOwoCtlConfigGetResult rejected valid payload: \(err)")
+        }
+
+        let invalidBrokeredJSON: [String: Any] = [
+            "file": "macros.toml",
+            "generation": 4,
+            "blake3": cfgBlake3,
+            "config": [
+                "schema_version": 1,
+                "macros": [
+                    "hop_hotkey": "F16",
+                    "keypad_profile": "owo-pad",
+                ],
+            ],
+        ]
+        if case .failure = parseOwoCtlConfigGetResult(invalidBrokeredJSON) {
+            expect("config.get fails closed on colliding hop_hotkey", true, true)
+        } else {
+            failed += 1
+            print("FAIL  parseOwoCtlConfigGetResult should reject colliding hop_hotkey")
+        }
+
+        let wrongFileBrokeredJSON: [String: Any] = [
+            "file": "mux.toml",
+            "generation": 4,
+            "blake3": cfgBlake3,
+            "config": ["schema_version": 1],
+        ]
+        if case .failure = parseOwoCtlConfigGetResult(wrongFileBrokeredJSON) {
+            expect("config.get fails closed on non-macros.toml file", true, true)
+        } else {
+            failed += 1
+            print("FAIL  parseOwoCtlConfigGetResult should reject mux.toml")
+        }
+
+        // 19d. Unified approval store routing (owod connected vs local fallback, zero legacy macros/approvals writes)
+        let appSup = "/opt/test-home/Library/Application Support/owo"
+        let connectedRoute = resolveApprovalStoreRoute(owodConnected: true, appSupportDir: appSup)
+        expect(
+            "connected approval route targets unified owod store with ui_surface approve",
+            connectedRoute,
+            .owodUnified(approvalsDir: appSup + "/approvals", uiSurface: "approve")
+        )
+        let standaloneRoute = resolveApprovalStoreRoute(owodConnected: false, appSupportDir: appSup)
+        expect(
+            "standalone approval route falls back to ~/Library/Application Support/owo/approvals",
+            standaloneRoute,
+            .localUnifiedFallback(approvalsDir: appSup + "/approvals", uiSurface: "approve")
+        )
+        expect("connected approval route never uses legacy macros/approvals", connectedRoute.approvalsDir.contains("/macros/approvals"), false)
+        expect("standalone approval route never uses legacy macros/approvals", standaloneRoute.approvalsDir.contains("/macros/approvals"), false)
     }
 }
