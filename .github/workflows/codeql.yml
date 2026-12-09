@@ -67,8 +67,10 @@ jobs:
             -sdk "$(xcrun --show-sdk-path)" \
             "${GITHUB_WORKSPACE}/src/core.swift" \
             "${GITHUB_WORKSPACE}/src/rpc_core.swift" \
+            "${GITHUB_WORKSPACE}/src/ctl_core.swift" \
             "${GITHUB_WORKSPACE}/src/stage_docker.swift" \
             "${GITHUB_WORKSPACE}/src/rpc_server.swift" \
+            "${GITHUB_WORKSPACE}/src/ctl_client.swift" \
             "${GITHUB_WORKSPACE}/src/main.swift"
 
       - name: Perform CodeQL Analysis (Swift)
