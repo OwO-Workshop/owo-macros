@@ -21,6 +21,8 @@ enum Tests {
             exit(2)
         }
         let macrosPath = CommandLine.arguments[1]
+        let manifestPath = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "owo-component.json"
+        let schemaPath = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : ".owo-spec/schemas/v1/macros.schema.json"
         let nothing = Effect.nothing("")
 
         let disk: (String) -> File = { path in
@@ -832,6 +834,9 @@ enum Tests {
 
         // Service RPC v1 & Pillar 5 owo_macros_* MCP tests
         runRpcCoreTests()
+
+        // Drop-in owo-component.json manifest & bundled macros.schema.json invariants
+        runComponentManifestTests(manifestPath: manifestPath, schemaPath: schemaPath)
 
         print(failed == 0 ? "all good" : "\(failed) FAILED")
         exit(failed == 0 ? 0 : 1)
@@ -2420,5 +2425,123 @@ enum Tests {
         )
         expect("connected approval route never uses legacy macros/approvals", connectedRoute.approvalsDir.contains("/macros/approvals"), false)
         expect("standalone approval route never uses legacy macros/approvals", standaloneRoute.approvalsDir.contains("/macros/approvals"), false)
+    }
+
+    static func runComponentManifestTests(manifestPath: String, schemaPath: String) {
+        guard let manifestData = FileManager.default.contents(atPath: manifestPath),
+              let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
+            failed += 1
+            print("FAIL  could not read/parse drop-in manifest at \(manifestPath)")
+            return
+        }
+
+        let allowedTopKeys: Set<String> = [
+            "schema_version", "service_id", "display_name", "binary_path",
+            "direct_socket", "config_file", "config_schema_path", "ui_surface",
+            "default_policy_tier", "purge_metadata", "cold_start",
+        ]
+        expect("owo-component.json has no unknown top-level keys",
+               Set(manifest.keys).isSubset(of: allowedTopKeys), true)
+        expect("owo-component.json schema_version is 1",
+               jsonStrictInt64(manifest["schema_version"]), 1)
+        expect("owo-component.json service_id matches macrosServiceName",
+               manifest["service_id"] as? String, macrosServiceName)
+        expect("owo-component.json display_name is OwO Macros",
+               manifest["display_name"] as? String, "OwO Macros")
+
+        expect("owo-component.json binary_path targets Contents/MacOS/OwOMacros",
+               manifest["binary_path"] as? String, "Contents/MacOS/OwOMacros")
+
+        let directSocket = manifest["direct_socket"] as? String ?? ""
+        expect("owo-component.json direct_socket matches macrosSocketDisplayPath",
+               directSocket, macrosSocketDisplayPath)
+        expect("owo-component.json direct_socket fits within 103-byte SUN_LEN",
+               directSocket.utf8.count <= 103, true)
+
+        expect("owo-component.json config_file matches <service_id>.toml",
+               manifest["config_file"] as? String, "\(macrosServiceName).toml")
+
+        expect("owo-component.json config_schema_path targets schemas/macros.schema.json",
+               manifest["config_schema_path"] as? String, "schemas/macros.schema.json")
+
+        expect("owo-component.json default_policy_tier is fail-closed off",
+               manifest["default_policy_tier"] as? String, "off")
+
+        if let uiSurface = manifest["ui_surface"] as? [String: Any] {
+            let allowedUiKeys: Set<String> = ["surface", "title", "description", "bundle_dir", "icon"]
+            expect("owo-component.json ui_surface has no unknown keys",
+                   Set(uiSurface.keys).isSubset(of: allowedUiKeys), true)
+            expect("owo-component.json ui_surface.surface is macros",
+                   uiSurface["surface"] as? String, macrosServiceName)
+            expect("owo-component.json ui_surface.title is OwO Macros",
+                   uiSurface["title"] as? String, "OwO Macros")
+            let desc = uiSurface["description"] as? String ?? ""
+            expect("owo-component.json ui_surface.description is non-empty",
+                   !desc.isEmpty && desc.count <= 256, true)
+            let bundleDir = uiSurface["bundle_dir"] as? String ?? ""
+            expect("owo-component.json ui_surface.bundle_dir is non-empty without traversal",
+                   !bundleDir.isEmpty && !bundleDir.split(separator: "/").contains(".."), true)
+            if let rawIcon = uiSurface["icon"] {
+                let icon = rawIcon as? String ?? ""
+                expect("owo-component.json ui_surface.icon is non-empty string without traversal",
+                       !icon.isEmpty && !icon.split(separator: "/").contains(".."), true)
+            }
+            if let abilitiesSurfaces = buildMacrosAbilityManifest()["surfaces"] as? [[String: Any]],
+               let primarySurface = abilitiesSurfaces.first {
+                expect("owo-component.json ui_surface.surface matches AbilityManifest primary surface",
+                       uiSurface["surface"] as? String, primarySurface["surface"] as? String)
+                expect("owo-component.json ui_surface.title matches AbilityManifest primary title",
+                       uiSurface["title"] as? String, primarySurface["title"] as? String)
+            } else {
+                failed += 1
+                print("FAIL  buildMacrosAbilityManifest missing primary surface")
+            }
+        } else {
+            failed += 1
+            print("FAIL  owo-component.json missing ui_surface object")
+        }
+
+        if let purge = manifest["purge_metadata"] as? [String: Any] {
+            let allowedPurgeKeys: Set<String> = ["runtime_dir", "bundle_id", "keychain_service", "tcc_reset"]
+            expect("owo-component.json purge_metadata has no unknown keys",
+                   Set(purge.keys).isSubset(of: allowedPurgeKeys), true)
+            expect("owo-component.json purge_metadata.runtime_dir is macros",
+                   purge["runtime_dir"] as? String, macrosServiceName)
+            expect("owo-component.json purge_metadata.bundle_id matches macrosBundleIdentifier",
+                   purge["bundle_id"] as? String, macrosBundleIdentifier)
+            expect("owo-component.json purge_metadata.keychain_service matches macrosBundleIdentifier",
+                   purge["keychain_service"] as? String, macrosBundleIdentifier)
+            expect("owo-component.json purge_metadata.tcc_reset is true",
+                   jsonStrictBool(purge["tcc_reset"]), true)
+        } else {
+            failed += 1
+            print("FAIL  owo-component.json missing purge_metadata object")
+        }
+
+        if let coldStart = manifest["cold_start"] as? [String: Any] {
+            let allowedColdStartKeys: Set<String> = ["kind", "label"]
+            expect("owo-component.json cold_start has no unknown keys",
+                   Set(coldStart.keys).isSubset(of: allowedColdStartKeys), true)
+            expect("owo-component.json cold_start.kind is app_bundle",
+                   coldStart["kind"] as? String, "app_bundle")
+            expect("owo-component.json cold_start.label matches macrosBundleIdentifier",
+                   coldStart["label"] as? String, macrosBundleIdentifier)
+        } else {
+            failed += 1
+            print("FAIL  owo-component.json missing cold_start object")
+        }
+
+        if let schemaData = FileManager.default.contents(atPath: schemaPath),
+           let schema = (try? JSONSerialization.jsonObject(with: schemaData)) as? [String: Any] {
+            expect("bundled macros.schema.json declares Draft 2020-12 $schema",
+                   schema["$schema"] as? String, "https://json-schema.org/draft/2020-12/schema")
+            let props = schema["properties"] as? [String: Any]
+            let sv = props?["schema_version"] as? [String: Any]
+            expect("bundled macros.schema.json requires schema_version const 1",
+                   jsonStrictInt64(sv?["const"]), 1)
+        } else {
+            failed += 1
+            print("FAIL  could not read/parse macros.schema.json at \(schemaPath)")
+        }
     }
 }

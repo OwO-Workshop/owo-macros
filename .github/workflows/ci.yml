@@ -61,6 +61,15 @@ jobs:
           file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns" | grep -q "Mac OS X icon"
           test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
           test -x "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/uninstall.sh"
+          python3 - "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources" ".owo-spec/schemas/v1/macros.schema.json" <<'PY'
+          import json, os, sys
+          res_dir, spec_schema_path = sys.argv[1], sys.argv[2]
+          manifest = json.load(open(os.path.join(res_dir, "owo-component.json"), encoding="utf-8"))
+          rel = manifest["config_schema_path"]
+          assert not os.path.isabs(rel) and ".." not in rel.split("/"), rel
+          bundled = json.load(open(os.path.join(res_dir, rel), encoding="utf-8"))
+          assert bundled == json.load(open(spec_schema_path, encoding="utf-8")), "schema drift"
+          PY
 
       - name: Verify Hardened Runtime and zero-network entitlements
         env:
@@ -80,6 +89,6 @@ jobs:
         run: |
           ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
           ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh scripts/ examples/
-          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml scripts/ examples/ | grep -v -E "migrate|legacy|retire"
+          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml owo-component.json scripts/ examples/ | grep -v -E "migrate|legacy|retire"
           ! grep -rnE '"/bin/sh"|"/usr/bin/env"' src/
-          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ install.sh README.md
+          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ install.sh owo-component.json README.md
