@@ -32,6 +32,16 @@ private let umaskBindLock = NSLock()
 /// Process-wide lock serializing Micro-Approval Card pruning, cap checks, and writes.
 private let approvalsLock = NSLock()
 
+/// Process-wide lock serializing read-modify-write config mutations across `control.sock` and `owod.sock`.
+private let configMutationLock = NSLock()
+
+/// Runs `body` while holding `configMutationLock` to prevent concurrent approved config mutations from clobbering each other.
+func withConfigMutationLock<T>(_ body: () -> T) -> T {
+    configMutationLock.lock()
+    defer { configMutationLock.unlock() }
+    return body()
+}
+
 /// Generates a CSPRNG Concept C approval card identifier (`apr_<32 hex>`).
 func generateApprovalCardId() -> String {
     var bytes = [UInt8](repeating: 0, count: 16)
@@ -64,6 +74,58 @@ private func ensureMacrosRuntimeDirectory() throws {
     }
 }
 
+private enum StrictPrivateFileRead {
+    case missing
+    case loaded(Data)
+    case unusable(String)
+}
+
+/// Reads a bounded `0600` user-owned non-symlink regular file without following symlinks.
+private func readStrictPrivateRegularFile(at path: String, displayPath: String) -> StrictPrivateFileRead {
+    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    if fd < 0 {
+        if errno == ENOENT { return .missing }
+        if errno == ELOOP { return .unusable("refusing symlink at \(displayPath)") }
+        return .unusable("couldn't open \(displayPath)")
+    }
+    defer { _ = Darwin.close(fd) }
+
+    var st = stat()
+    guard fstat(fd, &st) == 0 else {
+        return .unusable("couldn't inspect \(displayPath)")
+    }
+    guard (st.st_mode & S_IFMT) == S_IFREG else {
+        return .unusable("\(displayPath) is not a regular file")
+    }
+    guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else {
+        return .unusable("\(displayPath) must be owned by current user with mode 0600")
+    }
+    guard st.st_size >= 0, Int(st.st_size) <= maxPolicyFileBytes else {
+        return .unusable("\(displayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
+    }
+
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let remaining = (maxPolicyFileBytes + 1) - data.count
+        if remaining <= 0 {
+            return .unusable("\(displayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
+        }
+        let n = Darwin.read(fd, &buf, min(buf.count, remaining))
+        if n > 0 {
+            data.append(contentsOf: buf[0..<n])
+            continue
+        }
+        if n == 0 { break }
+        if errno == EINTR { continue }
+        return .unusable("couldn't read \(displayPath)")
+    }
+    guard data.count <= maxPolicyFileBytes else {
+        return .unusable("\(displayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
+    }
+    return .loaded(data)
+}
+
 /// Reads `~/.config/owo/mcp-policy.toml` with strict `0600` non-symlink verification for fail-closed policy gating.
 private func readStrictMcpPolicySource() -> McpPolicySource {
     let parent = (mcpPolicyFile as NSString).deletingLastPathComponent
@@ -81,49 +143,17 @@ private func readStrictMcpPolicySource() -> McpPolicySource {
         return .unusable("unsafe parent folder permissions for \(mcpPolicyDisplayPath)")
     }
 
-    let fd = Darwin.open(mcpPolicyFile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    if fd < 0 {
-        if errno == ENOENT { return .missing }
-        if errno == ELOOP { return .unusable("refusing symlink at \(mcpPolicyDisplayPath)") }
-        return .unusable("couldn't open \(mcpPolicyDisplayPath)")
-    }
-    defer { _ = Darwin.close(fd) }
-
-    var st = stat()
-    guard fstat(fd, &st) == 0 else {
-        return .unusable("couldn't inspect \(mcpPolicyDisplayPath)")
-    }
-    guard (st.st_mode & S_IFMT) == S_IFREG else {
-        return .unusable("\(mcpPolicyDisplayPath) is not a regular file")
-    }
-    guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else {
-        return .unusable("\(mcpPolicyDisplayPath) must be owned by current user with mode 0600")
-    }
-    guard st.st_size >= 0, Int(st.st_size) <= maxPolicyFileBytes else {
-        return .unusable("\(mcpPolicyDisplayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
-    }
-
-    var data = Data()
-    var buf = [UInt8](repeating: 0, count: 4096)
-    while true {
-        let remaining = (maxPolicyFileBytes + 1) - data.count
-        if remaining <= 0 {
-            return .unusable("\(mcpPolicyDisplayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
+    switch readStrictPrivateRegularFile(at: mcpPolicyFile, displayPath: mcpPolicyDisplayPath) {
+    case .missing:
+        return .missing
+    case .unusable(let reason):
+        return .unusable(reason)
+    case .loaded(let data):
+        guard let text = String(data: data, encoding: .utf8) else {
+            return .unusable("\(mcpPolicyDisplayPath) is invalid UTF-8")
         }
-        let n = Darwin.read(fd, &buf, min(buf.count, remaining))
-        if n > 0 {
-            data.append(contentsOf: buf[0..<n])
-            continue
-        }
-        if n == 0 { break }
-        if errno == EINTR { continue }
-        return .unusable("couldn't read \(mcpPolicyDisplayPath)")
+        return .loaded(text)
     }
-    guard data.count <= maxPolicyFileBytes,
-          let text = String(data: data, encoding: .utf8) else {
-        return .unusable("\(mcpPolicyDisplayPath) is invalid UTF-8 or oversized")
-    }
-    return .loaded(text)
 }
 
 /// Checks AppleEvents Automation permission for a single bundle ID without prompting unless `askUser` is true.
@@ -152,18 +182,21 @@ private func checkAutomationPermission(bundleID: String, askUser: Bool) -> Strin
     }
 }
 
+/// Typed error for fail-closed `AF_UNIX` kernel peer verification.
+struct LocalUnixPeerAuthError: Error {
+    let message: String
+}
+
 /// Fail-closed kernel peer verification (`getpeereid()` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`) on a connected `AF_UNIX` fd.
-func verifyLocalUnixPeer(_ fd: Int32, context: String) -> VerifiedRpcPeer? {
+func verifyLocalUnixPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAuthError> {
     var peerUid: uid_t = 0
     var peerGid: gid_t = 0
     guard getpeereid(fd, &peerUid, &peerGid) == 0 else {
-        log("\(context) rejecting peer: getpeereid() failed (errno \(errno))")
-        return nil
+        return .failure(LocalUnixPeerAuthError(message: "getpeereid() failed (errno \(errno))"))
     }
     let expectedUid = geteuid()
     guard peerUid == expectedUid else {
-        log("\(context) rejecting peer: uid \(peerUid) != expected \(expectedUid)")
-        return nil
+        return .failure(LocalUnixPeerAuthError(message: "peer uid \(peerUid) != expected \(expectedUid)"))
     }
 
     var peerPid: pid_t = 0
@@ -172,8 +205,7 @@ func verifyLocalUnixPeer(_ fd: Int32, context: String) -> VerifiedRpcPeer? {
         getsockopt(fd, SOL_LOCAL, localPeerPidOption, ptr, &pidLen)
     }
     guard pidRc == 0, Int(pidLen) == MemoryLayout<pid_t>.size, peerPid > 0 else {
-        log("\(context) rejecting peer: LOCAL_PEERPID verification failed (errno \(errno))")
-        return nil
+        return .failure(LocalUnixPeerAuthError(message: "LOCAL_PEERPID verification failed (errno \(errno))"))
     }
 
     var token = audit_token_t()
@@ -182,8 +214,7 @@ func verifyLocalUnixPeer(_ fd: Int32, context: String) -> VerifiedRpcPeer? {
         getsockopt(fd, SOL_LOCAL, localPeerTokenOption, ptr, &tokenLen)
     }
     guard tokenRc == 0, Int(tokenLen) == MemoryLayout<audit_token_t>.size else {
-        log("\(context) rejecting peer: LOCAL_PEERTOKEN getsockopt failed (errno \(errno))")
-        return nil
+        return .failure(LocalUnixPeerAuthError(message: "LOCAL_PEERTOKEN getsockopt failed (errno \(errno))"))
     }
 
     let words: [UInt32] = [
@@ -191,10 +222,9 @@ func verifyLocalUnixPeer(_ fd: Int32, context: String) -> VerifiedRpcPeer? {
         token.val.4, token.val.5, token.val.6, token.val.7,
     ]
     guard let identity = validateAuditTokenWords(words, expectedUid: expectedUid, expectedPid: peerPid) else {
-        log("\(context) rejecting peer: LOCAL_PEERTOKEN audit_token validation failed")
-        return nil
+        return .failure(LocalUnixPeerAuthError(message: "LOCAL_PEERTOKEN audit_token validation failed (all-zero, invalid, or uid/pid mismatch)"))
     }
-    return VerifiedRpcPeer(pid: identity.pid, pidVersion: identity.pidVersion, auditToken: token)
+    return .success(VerifiedRpcPeer(pid: identity.pid, pidVersion: identity.pidVersion, auditToken: token))
 }
 
 /// Checks if an existing socket path is actively listened on (non-blocking so a wedged listener never stalls startup).
@@ -251,10 +281,11 @@ private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Boo
     }
     guard let data = FileManager.default.contents(atPath: path),
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          let expNum = obj["expires_at_secs"] as? NSNumber else {
+          let rawExp = obj["expires_at_secs"],
+          let expSecs = parseStrictNonNegativeUInt64(rawExp) else {
         return false
     }
-    return expNum.uint64Value <= nowEpochSecs
+    return expSecs <= nowEpochSecs
 }
 
 /// Safely prunes expired `apr_*.json` cards from the retired legacy `macros/approvals/` folder if present.
@@ -326,41 +357,15 @@ func consumeOnDiskApprovalToken(_ request: ApprovalVerificationRequest) -> Appro
     }
 
     let targetPath = owoApprovalsFolder + "/" + request.token + ".json"
-    let fd = Darwin.open(targetPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    guard fd >= 0 else {
+    let data: Data
+    switch readStrictPrivateRegularFile(at: targetPath, displayPath: "approval record") {
+    case .missing:
         return .unauthorized("approval token unknown or already consumed")
+    case .unusable(let reason):
+        return .unauthorized(reason)
+    case .loaded(let bytes):
+        data = bytes
     }
-
-    var st = stat()
-    guard fstat(fd, &st) == 0,
-          (st.st_mode & S_IFMT) == S_IFREG,
-          st.st_uid == geteuid(),
-          (st.st_mode & 0o077) == 0,
-          st.st_size >= 0,
-          Int(st.st_size) <= maxPolicyFileBytes else {
-        _ = Darwin.close(fd)
-        return .unauthorized("approval record failed 0600 regular-file verification")
-    }
-
-    var data = Data()
-    var buf = [UInt8](repeating: 0, count: 4096)
-    while true {
-        let remaining = (maxPolicyFileBytes + 1) - data.count
-        if remaining <= 0 {
-            _ = Darwin.close(fd)
-            return .unauthorized("approval record exceeds safety size limit")
-        }
-        let n = Darwin.read(fd, &buf, min(buf.count, remaining))
-        if n > 0 {
-            data.append(contentsOf: buf[0..<n])
-            continue
-        }
-        if n == 0 { break }
-        if errno == EINTR { continue }
-        _ = Darwin.close(fd)
-        return .unauthorized("failed to read approval record")
-    }
-    _ = Darwin.close(fd)
 
     let verdict = evaluateApprovalTokenRecord(data, request: request)
     guard case .approved = verdict else {
@@ -557,7 +562,14 @@ final class ControlSocketServer {
         }
 
         // Authenticate peer via getpeereid() + LOCAL_PEERPID + LOCAL_PEERTOKEN BEFORE reading any bytes.
-        guard let peer = verifyLocalUnixPeer(fd, context: "control.sock") else { return }
+        let peer: VerifiedRpcPeer
+        switch verifyLocalUnixPeer(fd) {
+        case .success(let verified):
+            peer = verified
+        case .failure(let err):
+            log("control.sock rejecting peer: \(err.message)")
+            return
+        }
 
         var pending = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -665,7 +677,7 @@ final class ControlSocketServer {
                 try persistStagedApprovalCard(card, nowEpochSecs: nowEpochSecs)
                 log("\(sourceLabel) staged prompt-user Micro-Approval Card \(card.id) for \(card.tool)")
                 DispatchQueue.main.async {
-                    openMacrosConfigUI()
+                    openApprovalUI()
                 }
                 return nil
             } catch {
@@ -690,10 +702,10 @@ final class ControlSocketServer {
                 return "failed to apply approved config mutation: \(error.localizedDescription)"
             }
 
-        case .executeMacroAction(let slot, _):
+        case .executeMacroAction(let slot, let action):
             log("\(sourceLabel) executing approved macro action for \(slot.rawValue)")
             DispatchQueue.main.async {
-                pressed(.slot(slot))
+                executeApprovedMacroAction(slot: slot, action: action)
             }
             return nil
         }
@@ -702,39 +714,48 @@ final class ControlSocketServer {
     private func processFrame(_ lineData: Data, fd: Int32, peer: VerifiedRpcPeer) -> Bool {
         let includeConfig: Bool
         let includeAutomation: Bool
+        let serializeMutation: Bool
         switch parseRpcRequestFrame(lineData) {
         case .failure:
             includeConfig = false
             includeAutomation = false
+            serializeMutation = false
         case .success(let req):
             switch req.method {
             case "ping", "service/describe":
                 includeConfig = false
                 includeAutomation = false
+                serializeMutation = false
             case "tools/call":
                 includeConfig = true
                 if let name = req.params["name"] as? String, let tool = MacrosTool.resolve(name) {
                     includeAutomation = (tool == .permissionStatus || tool == .requestPermission)
+                    serializeMutation = tool.isDestructive
                 } else {
                     includeAutomation = false
+                    serializeMutation = false
                 }
             default:
                 includeConfig = true
                 includeAutomation = false
+                serializeMutation = false
             }
         }
-        let snapshot = captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
-        let outcome = dispatchRpcFrame(
-            lineData,
-            snapshot: snapshot,
-            nextApprovalId: generateApprovalCardId,
-            consumeApprovalToken: consumeOnDiskApprovalToken
-        )
-        let peerLabel = "control.sock (peer pid=\(peer.pid))"
-        if let errMsg = executeSideEffect(outcome.sideEffect, nowEpochSecs: snapshot.nowEpochSecs, sourceLabel: peerLabel) {
-            let errFrame = encodeRpcError(id: outcome.id, code: -32000, message: errMsg)
-            return writeAllBytes(fd: fd, data: errFrame)
+        let execute: () -> Data = {
+            let snapshot = self.captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
+            let outcome = dispatchRpcFrame(
+                lineData,
+                snapshot: snapshot,
+                nextApprovalId: generateApprovalCardId,
+                consumeApprovalToken: consumeOnDiskApprovalToken
+            )
+            let peerLabel = "control.sock (peer pid=\(peer.pid))"
+            if let errMsg = self.executeSideEffect(outcome.sideEffect, nowEpochSecs: snapshot.nowEpochSecs, sourceLabel: peerLabel) {
+                return encodeRpcError(id: outcome.id, code: -32000, message: errMsg)
+            }
+            return outcome.responseData
         }
-        return writeAllBytes(fd: fd, data: outcome.responseData)
+        let responseData = serializeMutation ? withConfigMutationLock(execute) : execute()
+        return writeAllBytes(fd: fd, data: responseData)
     }
 }

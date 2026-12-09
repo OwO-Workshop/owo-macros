@@ -1103,7 +1103,7 @@ private func dispatchOwoCtlCommandInvoke(
         )
     }
 
-    if containsSecretInJSON(arguments) {
+    if containsSecretInJSON(params) {
         return OwoCtlInboundOutcome(
             replyEnvelope: ctlErrRes(id: id, code: "SECRET_REJECTED", message: "request payload contains a secret pattern (RULE-036)"),
             sideEffect: .none
@@ -1245,12 +1245,6 @@ private func dispatchOwoCtlCommandInvoke(
        let textData = text.data(using: .utf8),
        let parsed = try? JSONSerialization.jsonObject(with: textData, options: []) as? [String: Any] {
         outputObj = parsed
-    }
-    if containsSecretInJSON(outputObj) {
-        return OwoCtlInboundOutcome(
-            replyEnvelope: ctlErrRes(id: id, code: "SECRET_REJECTED", message: "response payload contains a secret pattern (RULE-036)"),
-            sideEffect: .none
-        )
     }
 
     return OwoCtlInboundOutcome(

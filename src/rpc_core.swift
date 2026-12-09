@@ -158,6 +158,22 @@ func defaultFailClosedApprovalConsumer(_ request: ApprovalVerificationRequest) -
     .unauthorized("approval token store unavailable")
 }
 
+/// Parses a strict non-negative JSON integer (`0...UInt64.max`), rejecting booleans, strings, negatives, and fractions.
+func parseStrictNonNegativeUInt64(_ raw: Any) -> UInt64? {
+    guard let num = raw as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID() else {
+        return nil
+    }
+    let dbl = num.doubleValue
+    guard dbl.isFinite, dbl >= 0, floor(dbl) == dbl else {
+        return nil
+    }
+    if num.int64Value < 0 {
+        return nil
+    }
+    return num.uint64Value
+}
+
 /// Purely validates a persisted Pillar 5 approval card JSON record against `request`
 /// (`status == "approved"`, single-use, `60 s` token TTL, and exact `command + arguments_sha256` binding).
 func evaluateApprovalTokenRecord(
@@ -180,10 +196,14 @@ func evaluateApprovalTokenRecord(
         return .unauthorized("approval token is not in approved state")
     }
 
-    if let consumedNum = root["consumed"] as? NSNumber,
-       CFGetTypeID(consumedNum) == CFBooleanGetTypeID(),
-       consumedNum.boolValue {
-        return .unauthorized("approval token already consumed")
+    if let rawConsumed = root["consumed"] {
+        guard let consumedNum = rawConsumed as? NSNumber,
+              CFGetTypeID(consumedNum) == CFBooleanGetTypeID() else {
+            return .unauthorized("approval record has invalid consumed flag")
+        }
+        if consumedNum.boolValue {
+            return .unauthorized("approval token already consumed")
+        }
     }
 
     if let command = root["command"] as? String {
@@ -203,14 +223,28 @@ func evaluateApprovalTokenRecord(
         return .unauthorized("approval token arguments digest mismatch")
     }
 
-    let approvedAt = (root["approved_at_secs"] as? NSNumber).flatMap {
-        CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.uint64Value : nil
+    var approvedAt: UInt64?
+    if let rawApprovedAt = root["approved_at_secs"] {
+        guard let parsed = parseStrictNonNegativeUInt64(rawApprovedAt) else {
+            return .unauthorized("approval record has invalid approved_at_secs")
+        }
+        approvedAt = parsed
     }
-    let tokenExpiresAt = (root["token_expires_at_secs"] as? NSNumber).flatMap {
-        CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.uint64Value : nil
+
+    var tokenExpiresAt: UInt64?
+    if let rawTokenExp = root["token_expires_at_secs"] {
+        guard let parsed = parseStrictNonNegativeUInt64(rawTokenExp) else {
+            return .unauthorized("approval record has invalid token_expires_at_secs")
+        }
+        tokenExpiresAt = parsed
     }
-    let cardExpiresAt = (root["expires_at_secs"] as? NSNumber).flatMap {
-        CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.uint64Value : nil
+
+    var cardExpiresAt: UInt64?
+    if let rawCardExp = root["expires_at_secs"] {
+        guard let parsed = parseStrictNonNegativeUInt64(rawCardExp) else {
+            return .unauthorized("approval record has invalid expires_at_secs")
+        }
+        cardExpiresAt = parsed
     }
 
     guard approvedAt != nil || tokenExpiresAt != nil else {
@@ -1004,6 +1038,17 @@ private func buildApprovalRequiredOutcome(id: RpcId, card: StagedApprovalCard) -
         "ui_command": "owo ui approve",
         "approval_hint": "Approve or deny this action via the 1-click Micro-Approval Card in `owo ui approve`.",
     ]
+    if containsSecretInJSON(payload) || containsSecretInJSON(card.toJSONDictionary()) {
+        return RpcDispatchOutcome(
+            id: id,
+            responseData: encodeRpcError(
+                id: id,
+                code: rpcErrorSecretRejected,
+                message: "SECRET_REJECTED: staged approval payload contains a secret pattern (RULE-036)"
+            ),
+            sideEffect: .none
+        )
+    }
     return RpcDispatchOutcome(
         id: id,
         responseData: encodeRpcSuccess(id: id, result: encodeToolResult(payload, isError: false)),
@@ -1167,13 +1212,13 @@ private func dispatchToolCall(
         rawArguments = [:]
     }
 
-    let extracted = extractApprovalToken(params: request.params, arguments: rawArguments)
-    let arguments = extracted.cleanArguments
-
-    // Fail-closed RULE-036 secret scan on inbound arguments before policy or staging.
-    if containsSecretInJSON(arguments) {
+    // Fail-closed RULE-036 secret scan on full inbound params (including arguments and approval_token) before policy or staging.
+    if containsSecretInJSON(request.params) {
         return rpcErr(rpcErrorSecretRejected, "SECRET_REJECTED: request payload contains a secret pattern (RULE-036)")
     }
+
+    let extracted = extractApprovalToken(params: request.params, arguments: rawArguments)
+    let arguments = extracted.cleanArguments
 
     guard snapshot.policy.tier.isEnabled else {
         let why = snapshot.policy.reason ?? "services.macros is disabled in \(mcpPolicyDisplayPath)"

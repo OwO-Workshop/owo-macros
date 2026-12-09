@@ -95,8 +95,8 @@ private func openWatchStageSocket(socketPath: String, sessionId: String) -> Int3
         }
     }
 
-    guard verifyLocalUnixPeer(fd, context: "dock-window") != nil else {
-        writeStageError("refusing control socket: peer failed getpeereid() + LOCAL_PEERPID + LOCAL_PEERTOKEN verification")
+    if case .failure(let err) = verifyLocalUnixPeer(fd) {
+        writeStageError("refusing control socket: \(err.message)")
         return nil
     }
 

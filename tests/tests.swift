@@ -1680,6 +1680,36 @@ enum Tests {
             print("FAIL  mismatched arguments_sha256 should be rejected")
         }
 
+        let negativeTtlRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "command": "macros.set_profile",
+            "arguments_sha256": profSha,
+            "token_expires_at_secs": -1,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(negativeTtlRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects negative token_expires_at_secs", true, true)
+        } else {
+            failed += 1
+            print("FAIL  negative token_expires_at_secs should be rejected")
+        }
+
+        let badConsumedRecord = makeRecordData([
+            "id": validTok,
+            "status": "approved",
+            "consumed": "true",
+            "command": "macros.set_profile",
+            "arguments_sha256": profSha,
+            "approved_at_secs": evalNow - 5,
+            "token_expires_at_secs": evalNow + 55,
+        ])
+        if case .unauthorized = evaluateApprovalTokenRecord(badConsumedRecord, request: evalReq) {
+            expect("evaluateApprovalTokenRecord rejects non-bool consumed flag", true, true)
+        } else {
+            failed += 1
+            print("FAIL  non-bool consumed flag should be rejected")
+        }
+
         // 18d. Missing approval_token stages card with ui_surface: "approve" and does not mutate/exec
         let stagedMutCmd = dispatchOwoCtlInbound(
             envelope: ["type": "req", "id": 30, "method": "command.invoke", "params": ["command": "macros.set_profile", "arguments": profArgs]],
@@ -1781,7 +1811,7 @@ enum Tests {
             runUsed = true
             return .approved
         }
-        let runFrameData = try! JSONSerialization.data(withJSONObject: [
+        if let runFrameData = try? JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0",
             "id": 40,
             "method": "tools/call",
@@ -1790,19 +1820,23 @@ enum Tests {
                 "arguments": runArgs,
                 "approval_token": runTok,
             ],
-        ])
-        let runOnce = dispatchRpcFrame(runFrameData, snapshot: promptSnap, nextApprovalId: fixedId, consumeApprovalToken: runVerifier)
-        if case .executeMacroAction(let slot, _) = runOnce.sideEffect {
-            expect("approved standalone run_action emits executeMacroAction for f16", slot, .f16)
+        ]) {
+            let runOnce = dispatchRpcFrame(runFrameData, snapshot: promptSnap, nextApprovalId: fixedId, consumeApprovalToken: runVerifier)
+            if case .executeMacroAction(let slot, _) = runOnce.sideEffect {
+                expect("approved standalone run_action emits executeMacroAction for f16", slot, .f16)
+            } else {
+                failed += 1
+                print("FAIL  approved run_action should emit executeMacroAction side effect")
+            }
+            let runReplay = dispatchRpcFrame(runFrameData, snapshot: promptSnap, nextApprovalId: fixedId, consumeApprovalToken: runVerifier)
+            let runReplayJson = (try? JSONSerialization.jsonObject(with: runReplay.responseData)) as? [String: Any]
+            expect("replayed standalone run_action fails with -32001",
+                   ((runReplayJson?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, rpcErrorUnauthorized)
+            expect("replayed standalone run_action emits no side effect", runReplay.sideEffect, .none)
         } else {
             failed += 1
-            print("FAIL  approved run_action should emit executeMacroAction side effect")
+            print("FAIL  failed to encode run_action JSON-RPC fixture")
         }
-        let runReplay = dispatchRpcFrame(runFrameData, snapshot: promptSnap, nextApprovalId: fixedId, consumeApprovalToken: runVerifier)
-        let runReplayJson = (try? JSONSerialization.jsonObject(with: runReplay.responseData)) as? [String: Any]
-        expect("replayed standalone run_action fails with -32001",
-               ((runReplayJson?["error"] as? [String: Any])?["code"] as? NSNumber)?.intValue, rpcErrorUnauthorized)
-        expect("replayed standalone run_action emits no side effect", runReplay.sideEffect, .none)
 
         // 18g. Malformed approval_token fails closed with UNAUTHORIZED
         let malformedTokOut = dispatchOwoCtlInbound(
@@ -1949,6 +1983,41 @@ enum Tests {
         let secretLabelAction = MacroAction(label: "use \(fakeGhToken)", kind: .type("ok"))
         expect("macros.trigger rejects secret-bearing label",
                buildMacrosTriggerEventEnvelope(slot: .f16, action: secretLabelAction, nowMs: 1_700_000_000_000) == nil, true)
+
+        let secretStageCmd = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 52,
+                "method": "command.invoke",
+                "params": ["command": "macros.set_profile", "arguments": ["keypad_profile": "wooting-uwu"]],
+            ],
+            snapshot: secretConfigSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId
+        )
+        expect("secret-bearing staged approval card returns SECRET_REJECTED",
+               (secretStageCmd.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "SECRET_REJECTED")
+        expect("secret-bearing staged approval card emits no stageApproval side effect", secretStageCmd.sideEffect, .none)
+
+        let secretTokFieldCmd = dispatchOwoCtlInbound(
+            envelope: [
+                "type": "req",
+                "id": 54,
+                "method": "command.invoke",
+                "params": [
+                    "command": "macros.get_status",
+                    "arguments": [:],
+                    "approval_token": fakeGhToken,
+                ],
+            ],
+            snapshot: promptSnap,
+            isMacroExecuting: false,
+            lastConfigBlake3: nil,
+            nextApprovalId: fixedId
+        )
+        expect("secret in approval_token param returns SECRET_REJECTED",
+               (secretTokFieldCmd.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "SECRET_REJECTED")
 
         // 18j. Pure LOCAL_PEERTOKEN audit_token_t validator
         expect("audit token validator rejects all-zero token",
