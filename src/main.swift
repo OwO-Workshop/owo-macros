@@ -15,10 +15,7 @@ let legacyHardwareFile = owoFolder + "/hardware.toml"
 let legacyActionsFile = owoFolder + "/actions.json"
 let legacyHotkeysFile = owoFolder + "/hotkeys.json"
 let legacyBundleIDs = ["dev.constdecimalserrno.owo-helper", "dev.constdecimalserrno.uwu"]
-let owoMuxSocketCandidates = [
-    NSString(string: "~/Library/Application Support/owo/mux/control.sock").expandingTildeInPath,
-    NSString(string: "~/Library/Application Support/owo-mux/control.sock").expandingTildeInPath,
-]
+let owoMuxSocketPath = NSString(string: "~/Library/Application Support/owo/mux/control.sock").expandingTildeInPath
 let owoHotKeySignature: OSType = 0x6F77_6F21 // "owo!"
 let owoMuxTimeoutMs: Int32 = Int32(defaultMuxProbeTimeoutMs)
 let maxConfigFileBytes = 1_048_576
@@ -34,12 +31,9 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "dock-window" 
 
 func log(_ line: String) { NSLog("owo-macros: %@", line) }
 
-/// Resolves the active OwO Mux `control.sock` path, preferring `owo/mux/control.sock` over legacy `owo-mux/control.sock`.
+/// Resolves the canonical standalone OwO Mux `control.sock` path (`~/Library/Application Support/owo/mux/control.sock`).
 func resolveOwoMuxSocketPath() -> String {
-    for candidate in owoMuxSocketCandidates where isSafeLocalSocket(candidate) {
-        return candidate
-    }
-    return owoMuxSocketCandidates[0]
+    owoMuxSocketPath
 }
 
 /// Typed result for reading a bounded user config file so missing files and unreadable/rejected files stay distinct.
@@ -390,7 +384,7 @@ func postMissingOwoNotification(synchronous: Bool = false) {
 }
 
 /// Opens the headless config surface (`owo ui macros --detach` or `macros/setup`) when `owo` is installed,
-/// or posts a macOS notification with `brew install OwO-Workshop/tap/owo` when absent.
+/// or posts a macOS notification with `brew install OwO-Workshop/owo/owo` when absent.
 func openMacrosConfigUI(surface: LaunchSurface = .macros, synchronousNotification: Bool = false) {
     guard let args = owoUILaunchArguments(for: surface) else { return }
     guard let owoBin = findOwoCLI() else {
