@@ -1270,16 +1270,10 @@ func parseOwoCtlConfigGetResult(_ result: [String: Any]) -> Result<BrokeredMacro
 /// Deduplicates brokered `config.get` reloads against the currently active `MacrosConfig`
 /// (allowing valid reverts to a previously seen `blake3` after a local disk edit).
 func shouldApplyBrokeredConfigReload(
-    incomingBlake3: String,
     incomingConfig: MacrosConfig,
-    lastAppliedBlake3: String?,
     currentConfig: MacrosConfig
 ) -> Bool {
-    if incomingConfig == currentConfig {
-        return false
-    }
-    _ = (incomingBlake3, lastAppliedBlake3)
-    return true
+    incomingConfig != currentConfig
 }
 
 /// Active approval store routing: unified `owod` store when connected, local `~/Library/Application Support/owo/approvals/` fallback when standalone.

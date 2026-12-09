@@ -346,14 +346,7 @@ install)
     say "enable $NAME in Accessibility settings if needed for typing macros or dock-window"
     ;;
 uninstall)
-    stop
-    migrate
-    if [ -e "$APP" ] || [ -L "$APP" ]; then
-        rm -rf -- "$APP" || say "couldn't remove $APP; drag it to the Trash manually"
-    fi
-    reset_grants || true
-    defaults delete "$ID" >/dev/null 2>&1 || true
-    say "$NAME removed; your macros remain in ~/.config/owo/"
+    exec "$SCRIPT_DIR/scripts/uninstall.sh" --yes
     ;;
 build)
     build

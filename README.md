@@ -47,14 +47,14 @@ type = "no"
 - Edits to `~/.config/owo/macros.toml` hot-reload automatically via `kqueue` (`0%` idle CPU, zero polling); `SIGHUP` is also supported.
 - Interactive first run opens `owo ui macros/setup --detach` (login-item autostart stays silent), and relaunching `OwO Macros.app` while running opens `owo ui macros --detach`; if `owo` is absent, a macOS notification shows `brew install OwO-Workshop/owo/owo`.
 
-## One-CLI & Dual-Stack IPC
+## One-CLI, Component Manifest & Dual-Stack IPC
 
-OwO Macros installs at `/Applications/OwO Macros.app` and ships zero `$PATH` CLI binaries. All CLI, UI, and MCP entrypoints live under `owo`:
+OwO Macros installs at `/Applications/OwO Macros.app`, ships a code-signed drop-in `owo-component.json` manifest (plus bundled `schemas/macros.schema.json`), and installs zero `$PATH` CLI binaries. All CLI, UI, and MCP entrypoints live under the One Master CLI (`owo`):
 
 - **CLI:** `owo macros <action>` (dispatched over `owod.sock` via `owo-ctl/v1`)
 - **UI:** `owo ui macros` (and `owo ui macros/setup` on interactive first run)
 - **MCP:** `owo mcp --service macros`
-- **Dual-stack IPC:** Connects opportunistically outbound to `owod.sock` (`owo-ctl/v1`) when the OwO control-plane daemon is running, while also serving its standalone `0600` local socket at `~/Library/Application Support/owo/macros/control.sock` (with `getpeereid` + `LOCAL_PEERTOKEN` peer auth and Pillar 5 `approval_token` enforcement).
+- **Dual-stack IPC & `owod` `StateTable`:** Connects opportunistically outbound to `owod.sock` (`owo-ctl/v1`), publishing live state (`state.publish`) and reading peer `mux` state (`state.get`) from the `owod` `StateTable` when the control-plane daemon is running, while also serving its standalone `0600` local socket at `~/Library/Application Support/owo/macros/control.sock` (with `getpeereid` + `LOCAL_PEERTOKEN` peer auth and Pillar 5 `approval_token` enforcement).
 
 ## Automatic Migration from Legacy Installs
 
@@ -79,7 +79,7 @@ OwO Macros installs at `/Applications/OwO Macros.app` and ships zero `$PATH` CLI
 ## Build, Test, Install & Package
 
 ```bash
-# Run pure Swift unit tests (src/core.swift + tests/tests.swift)
+# Run pure Swift unit tests (src/core.swift, src/rpc_core.swift, src/ctl_core.swift) and AF_UNIX integration tests
 ./install.sh test
 
 # Build OwO Macros.app without installing
@@ -91,7 +91,7 @@ OwO Macros installs at `/Applications/OwO Macros.app` and ships zero `$PATH` CLI
 # Build Apple Silicon OwO-Macros-<version>-arm64.dmg without installing
 ./install.sh dmg
 
-# Uninstall app bundles and login item (keeps ~/.config/owo/)
+# Tier-1 uninstall via scripts/uninstall.sh --yes (keeps ~/.config/owo/ and TCC grants)
 ./install.sh uninstall
 ```
 
