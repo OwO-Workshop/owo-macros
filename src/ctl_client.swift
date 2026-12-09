@@ -159,6 +159,7 @@ final class OwoCtlClient {
 
     init(
         version: String,
+        socketPathOverride: String? = nil,
         captureSnapshot: @escaping (_ includeConfig: Bool, _ includeAutomation: Bool) -> RpcRuntimeSnapshot,
         executeRpcSideEffect: @escaping (_ effect: RpcSideEffect, _ nowEpochSecs: UInt64) -> String?,
         isMacroExecuting: @escaping () -> Bool,
@@ -181,7 +182,7 @@ final class OwoCtlClient {
 
         let env = ProcessInfo.processInfo.environment
         switch resolveOwoCtlSocketPath(
-            envCtlSock: env["OWO_CTL_SOCK"],
+            envCtlSock: socketPathOverride ?? env["OWO_CTL_SOCK"],
             envRuntimeDir: env["OWO_RUNTIME_DIR"],
             homeDir: NSHomeDirectory(),
             darwinUserTempDir: darwinUserTempDirectory()
@@ -199,6 +200,10 @@ final class OwoCtlClient {
         stateLock.lock()
         defer { stateLock.unlock() }
         return state == .connected && activeFd >= 0
+    }
+
+    var clientState: OwoCtlClientState {
+        currentState()
     }
 
     func start() {
@@ -488,7 +493,12 @@ final class OwoCtlClient {
                 dst[idx] = UInt8(bitPattern: b)
             }
         }
-        let addrLen = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + pathBytes.count)
+        guard let sunPathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) else {
+            _ = Darwin.close(fd)
+            enterSecurityHalted("couldn't compute sockaddr_un.sun_path offset")
+            return
+        }
+        let addrLen = socklen_t(sunPathOffset + pathBytes.count)
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(fd, sa, addrLen)

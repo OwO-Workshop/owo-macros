@@ -309,6 +309,9 @@ run_tests() {
     swiftc -swift-version 5 -target arm64-apple-macos15.0 \
         src/core.swift src/rpc_core.swift src/ctl_core.swift tests/tests.swift -o "$CLEANUP_TEST_DIR/tests"
     "$CLEANUP_TEST_DIR/tests" macros.toml owo-component.json .owo-spec/schemas/v1/macros.schema.json
+    swiftc -swift-version 5 -target arm64-apple-macos15.0 \
+        src/core.swift src/rpc_core.swift src/ctl_core.swift src/rpc_server.swift src/ctl_client.swift tests/ipc_tests.swift -o "$CLEANUP_TEST_DIR/ipc_tests"
+    "$CLEANUP_TEST_DIR/ipc_tests" "$CLEANUP_TEST_DIR"
     cleanup_tests
     trap - EXIT INT TERM
 }

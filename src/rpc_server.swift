@@ -182,6 +182,31 @@ private func checkAutomationPermission(bundleID: String, askUser: Bool) -> Strin
     }
 }
 
+/// Verifies `path` is a non-symlink `0600` Unix domain socket owned by the current effective UID in a safe owned directory.
+/// When `requirePrivateParent` is `true`, the parent directory must also be `0700` (no group/other bits).
+func isSafeLocalSocket(_ path: String, requirePrivateParent: Bool = false) -> Bool {
+    let sunPathCapacity = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+    guard path.utf8.count < sunPathCapacity else { return false }
+    let expectedUid = geteuid()
+    let parent = (path as NSString).deletingLastPathComponent
+    var parentStat = stat()
+    let forbiddenParentBits: mode_t = requirePrivateParent ? 0o077 : 0o022
+    guard lstat(parent, &parentStat) == 0,
+          (parentStat.st_mode & S_IFMT) == S_IFDIR,
+          parentStat.st_uid == expectedUid,
+          (parentStat.st_mode & forbiddenParentBits) == 0 else {
+        return false
+    }
+    var sockStat = stat()
+    guard lstat(path, &sockStat) == 0,
+          (sockStat.st_mode & S_IFMT) == S_IFSOCK,
+          sockStat.st_uid == expectedUid,
+          (sockStat.st_mode & 0o077) == 0 else {
+        return false
+    }
+    return true
+}
+
 /// Typed error for fail-closed `AF_UNIX` kernel peer verification.
 struct LocalUnixPeerAuthError: Error {
     let message: String
@@ -409,7 +434,15 @@ final class ControlSocketServer {
             return false
         }
         do {
-            try ensureMacrosRuntimeDirectory()
+            if socketPath == macrosControlSocketPath {
+                try ensureMacrosRuntimeDirectory()
+            } else {
+                let parentDir = (socketPath as NSString).deletingLastPathComponent
+                try ensurePrivateDirectory(parentDir)
+                guard verifyPrivateDirectory(parentDir) else {
+                    throw LocalFileError.permissionFailed(parentDir)
+                }
+            }
         } catch {
             log("control.sock failed to prepare runtime directory: \(error.localizedDescription)")
             return false
