@@ -31,7 +31,7 @@ private func isProcessAlive(_ pid: Int32) -> Bool {
     kill(pid, 0) == 0 || errno == EPERM
 }
 
-/// Connects to `socketPath` (`AF_UNIX`), verifies peer UID matches `geteuid()`, and writes the `ctl/watch_stage` line.
+/// Connects to `socketPath` (`AF_UNIX`), verifies `getpeereid()` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`, and writes the `ctl/watch_stage` line.
 private func openWatchStageSocket(socketPath: String, sessionId: String) -> Int32? {
     guard isSafeLocalSocket(socketPath, requirePrivateParent: true) else {
         writeStageError("refusing unsafe or missing control socket at \(socketPath) (expected 0600 AF_UNIX in 0700 owner-only dir)")
