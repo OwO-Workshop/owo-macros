@@ -1493,6 +1493,27 @@ enum Tests {
         expect("update.drain returns ready:true", (drainOut.replyEnvelope?["result"] as? [String: Any])?["ready"] as? Bool, true)
         expect("update.drain emits drainAndExit(2000)", drainOut.sideEffect, .drainAndExit(deadlineMs: 2000))
 
+        let drainBusy = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 20, "method": "update.drain", "params": ["target_version": "0.2.0", "deadline_ms": 2000]],
+            snapshot: baseSnapshot, isMacroExecuting: true, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("update.drain refuses while macro executing", (drainBusy.replyEnvelope?["result"] as? [String: Any])?["ready"] as? Bool, false)
+        expect("update.drain busy emits no exit", drainBusy.sideEffect, .none)
+
+        let abilFiltered = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 22, "method": "abilities.get", "params": ["service_id": "mux"]],
+            snapshot: baseSnapshot, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        expect("abilities.get filters out non-macros service_id",
+               ((abilFiltered.replyEnvelope?["result"] as? [String: Any])?["products"] as? [[String: Any]])?.isEmpty, true)
+
+        var longWarnSnap = baseSnapshot
+        longWarnSnap.configWarning = String(repeating: "w", count: 400)
+        let longHealthEnv = buildOwoCtlHealthReportEnvelope(snapshot: longWarnSnap, nowMs: 1_700_000_000_000)
+        let longSubsystems = ((longHealthEnv["params"] as? [String: Any])?["subsystems"] as? [[String: Any]]) ?? []
+        let cfgDetail = longSubsystems.first(where: { ($0["name"] as? String) == "config" })?["detail"] as? String
+        expect("health.report caps configWarning detail at 256 chars", cfgDetail?.count, 256)
+
         let hashA = String(repeating: "a", count: 64)
         let cfgReload = dispatchOwoCtlInbound(
             envelope: ["type": "notify", "method": "config.changed", "params": ["file": "macros.toml", "generation": 1, "blake3": hashA, "changed_keys": ["macros"]]],

@@ -193,7 +193,7 @@ final class OwoCtlClient {
     private var negotiatedMaxFrameBytes: Int = owoCtlMaxFrameBytes
     private var idGenerator = OwoCtlClientIdGenerator()
     private var backoffMs: UInt64 = ctlInitialBackoffMs
-    private var fastReconnectPending = false
+    private var fastReconnectMs: UInt64?
     private var lastConfigBlake3: String?
 
     private var dirWatcher: DispatchSourceFileSystemObject?
@@ -263,7 +263,6 @@ final class OwoCtlClient {
         stateLock.lock()
         state = .stopped
         let fd = activeFd
-        activeFd = -1
         let waiters = pendingRequests
         pendingRequests.removeAll()
         stateLock.unlock()
@@ -272,8 +271,8 @@ final class OwoCtlClient {
             waiter.semaphore.signal()
         }
         if fd >= 0 {
+            // Wake the read loop; `handleDisconnect(fd:)` owns `Darwin.close(fd)` after draining writes.
             _ = Darwin.shutdown(fd, SHUT_RDWR)
-            _ = Darwin.close(fd)
         }
         lifecycleQueue.sync {
             self.reconnectWorkItem?.cancel()
@@ -321,7 +320,11 @@ final class OwoCtlClient {
         }
 
         let wrote: Bool = writeQueue.sync {
-            writeExactBytes(fd: fd, data: frame)
+            self.stateLock.lock()
+            let valid = (self.state == .connected && self.activeFd == fd)
+            self.stateLock.unlock()
+            guard valid else { return false }
+            return writeExactBytes(fd: fd, data: frame)
         }
         guard wrote else {
             removePendingRequest(reqId)
@@ -332,7 +335,7 @@ final class OwoCtlClient {
         removePendingRequest(reqId)
         guard waitResult == .success,
               let res = waiter.response,
-              (res["ok"] as? Bool) == true,
+              jsonStrictBool(res["ok"]) == true,
               let resultObj = res["result"] as? [String: Any],
               let output = resultObj["output"] as? [String: Any] else {
             return nil
@@ -354,12 +357,17 @@ final class OwoCtlClient {
 
     private func setState(_ newState: OwoCtlClientState) {
         stateLock.lock()
+        defer { stateLock.unlock() }
+        guard state != .stopped else { return }
         state = newState
-        stateLock.unlock()
     }
 
     private func enterSecurityHalted(_ reason: String) {
-        setState(.securityHalted(reason))
+        stateLock.lock()
+        let wasStopped = (state == .stopped)
+        if !wasStopped { state = .securityHalted(reason) }
+        stateLock.unlock()
+        guard !wasStopped else { return }
         dirWatcher?.cancel()
         dirWatcher = nil
         reconnectWorkItem?.cancel()
@@ -403,7 +411,10 @@ final class OwoCtlClient {
             watchDir = (parent as NSString).deletingLastPathComponent
             fd = Darwin.open(watchDir, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         }
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            scheduleReconnect()
+            return
+        }
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
@@ -431,15 +442,24 @@ final class OwoCtlClient {
             scheduleReconnect()
             return
         }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var hsTimeout = timeval(tv_sec: ctlHandshakeTimeoutSecs, tv_usec: 0)
-        _ = withUnsafePointer(to: &hsTimeout) { ptr in
+        guard withUnsafePointer(to: &hsTimeout, { ptr in
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }) == 0 else {
+            _ = Darwin.close(fd)
+            scheduleReconnect()
+            return
         }
         var wrTimeout = timeval(tv_sec: ctlWriteTimeoutSecs, tv_usec: 0)
-        _ = withUnsafePointer(to: &wrTimeout) { ptr in
+        guard withUnsafePointer(to: &wrTimeout, { ptr in
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }) == 0 else {
+            _ = Darwin.close(fd)
+            scheduleReconnect()
+            return
         }
 
         var addr = sockaddr_un()
@@ -465,7 +485,7 @@ final class OwoCtlClient {
         guard rc == 0 else {
             let err = errno
             _ = Darwin.close(fd)
-            if err == ENOENT || err == ECONNREFUSED {
+            if err == ENOENT {
                 setState(.watching)
                 attachDirectoryWatcher(for: path)
             } else {
@@ -498,17 +518,17 @@ final class OwoCtlClient {
               writeExactBytes(fd: fd, data: helloFrame),
               let helloRes = readSingleFrame(fd: fd, maxFrameBytes: owoCtlMaxFrameBytes),
               (helloRes["type"] as? String) == "res",
-              (helloRes["ok"] as? Bool) == true,
-              let helloResult = helloRes["result"] as? [String: Any] else {
+              jsonStrictInt64(helloRes["id"]) == Int64(helloId),
+              jsonStrictBool(helloRes["ok"]) == true,
+              let helloResult = helloRes["result"] as? [String: Any],
+              jsonStrictInt64(helloResult["negotiated_version"]) == Int64(owoCtlProtocolVersion) else {
             _ = Darwin.close(fd)
             scheduleReconnect()
             return
         }
 
-        let negotiatedMax = min(
-            owoCtlMaxFrameBytes,
-            max(4096, Int((helloResult["max_frame_bytes"] as? NSNumber)?.intValue ?? owoCtlMaxFrameBytes))
-        )
+        let rawMaxBytes = jsonStrictInt64(helloResult["max_frame_bytes"]) ?? Int64(owoCtlMaxFrameBytes)
+        let negotiatedMax = min(owoCtlMaxFrameBytes, max(4096, Int(rawMaxBytes)))
 
         // Step 2: `register` with live AbilityManifest.
         let regEnv = buildOwoCtlRegisterEnvelope(
@@ -520,7 +540,8 @@ final class OwoCtlClient {
               writeExactBytes(fd: fd, data: regFrame),
               let regRes = readSingleFrame(fd: fd, maxFrameBytes: negotiatedMax),
               (regRes["type"] as? String) == "res",
-              (regRes["ok"] as? Bool) == true else {
+              jsonStrictInt64(regRes["id"]) == Int64(regId),
+              jsonStrictBool(regRes["ok"]) == true else {
             _ = Darwin.close(fd)
             scheduleReconnect()
             return
@@ -542,7 +563,7 @@ final class OwoCtlClient {
         negotiatedMaxFrameBytes = negotiatedMax
         state = .connected
         backoffMs = ctlInitialBackoffMs
-        fastReconnectPending = false
+        fastReconnectMs = nil
         stateLock.unlock()
 
         logMessage("connected and registered with owod.sock (service_id=macros, max_frame_bytes=\(negotiatedMax))")
@@ -568,11 +589,11 @@ final class OwoCtlClient {
     }
 
     private func runReadLoop(fd: Int32, maxFrameBytes: Int) {
-        while let envelope = readSingleFrame(fd: fd, maxFrameBytes: maxFrameBytes) {
+        readLoop: while let envelope = readSingleFrame(fd: fd, maxFrameBytes: maxFrameBytes) {
             if (envelope["type"] as? String) == "res",
-               let rawId = (envelope["id"] as? NSNumber)?.uint64Value {
+               let rawId = jsonStrictInt64(envelope["id"]), rawId >= 1 {
                 stateLock.lock()
-                let waiter = pendingRequests.removeValue(forKey: rawId)
+                let waiter = pendingRequests.removeValue(forKey: UInt64(rawId))
                 stateLock.unlock()
                 if let waiter {
                     waiter.response = envelope
@@ -615,7 +636,7 @@ final class OwoCtlClient {
 
             case .rpcSideEffect(let rpcEffect):
                 if let errMsg = executeRpcSideEffect(rpcEffect, snapshot.nowEpochSecs) {
-                    if let reqId = (envelope["id"] as? NSNumber)?.int64Value {
+                    if let reqId = jsonStrictInt64(envelope["id"]) {
                         sendAsyncEnvelope([
                             "type": "res",
                             "id": reqId,
@@ -648,13 +669,20 @@ final class OwoCtlClient {
                 DispatchQueue.main.async { [onDrainAndExit] in
                     onDrainAndExit(deadlineMs)
                 }
-                return
+                break readLoop
 
-            case .hubDraining, .evicted:
+            case .hubDraining(let reconnectAfterMs):
                 stateLock.lock()
-                fastReconnectPending = true
+                fastReconnectMs = UInt64(max(Int(ctlDrainingMinBackoffMs), min(Int(ctlDrainingMaxBackoffMs), reconnectAfterMs)))
                 stateLock.unlock()
-                break
+                break readLoop
+
+            case .evicted:
+                stateLock.lock()
+                let span = ctlDrainingMaxBackoffMs - ctlDrainingMinBackoffMs + 1
+                fastReconnectMs = ctlDrainingMinBackoffMs + UInt64(arc4random_uniform(UInt32(span)))
+                stateLock.unlock()
+                break readLoop
             }
         }
 
@@ -675,6 +703,8 @@ final class OwoCtlClient {
         for waiter in waiters.values {
             waiter.semaphore.signal()
         }
+        // Drain any in-flight writes before closing fd so recycled descriptors are never written to.
+        writeQueue.sync {}
         _ = Darwin.close(fd)
 
         guard !wasStopped else { return }
@@ -718,15 +748,25 @@ final class OwoCtlClient {
         stateLock.unlock()
 
         guard case .success(let frame) = encodeOwoCtlFrame(envelope, maxFrameBytes: maxBytes) else { return }
-        writeQueue.async {
-            _ = writeExactBytes(fd: fd, data: frame)
+        writeQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let valid = (self.state == .connected && self.activeFd == fd)
+            self.stateLock.unlock()
+            guard valid else { return }
+            if !writeExactBytes(fd: fd, data: frame) {
+                self.logMessage("owod.sock write failed; closing connection for reconnect")
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
         }
     }
 
     private func sendSyncEnvelope(_ envelope: [String: Any], fd: Int32, maxFrameBytes: Int) {
         guard case .success(let frame) = encodeOwoCtlFrame(envelope, maxFrameBytes: maxFrameBytes) else { return }
         writeQueue.sync {
-            _ = writeExactBytes(fd: fd, data: frame)
+            if !writeExactBytes(fd: fd, data: frame) {
+                self.logMessage("owod.sock sync write failed")
+            }
         }
     }
 
@@ -737,10 +777,9 @@ final class OwoCtlClient {
 
         stateLock.lock()
         let delayMs: UInt64
-        if fastReconnectPending {
-            fastReconnectPending = false
-            let span = ctlDrainingMaxBackoffMs - ctlDrainingMinBackoffMs + 1
-            delayMs = ctlDrainingMinBackoffMs + UInt64(arc4random_uniform(UInt32(span)))
+        if let fastMs = fastReconnectMs {
+            fastReconnectMs = nil
+            delayMs = fastMs
         } else {
             let jitter = UInt64(arc4random_uniform(UInt32(max(1, backoffMs / 4))))
             delayMs = min(ctlMaxBackoffMs, backoffMs + jitter)

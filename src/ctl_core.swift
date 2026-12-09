@@ -102,16 +102,15 @@ private func isJsonBool(_ value: Any) -> Bool {
 }
 
 /// Extracts a strict JSON boolean, rejecting integers such as `0` or `1`.
-private func jsonStrictBool(_ value: Any?) -> Bool? {
+func jsonStrictBool(_ value: Any?) -> Bool? {
     guard let value, isJsonBool(value), let num = value as? NSNumber else { return nil }
     return num.boolValue
 }
 
-/// Extracts a strict JSON integer, rejecting booleans and fractional numbers.
-private func jsonStrictInt64(_ value: Any?) -> Int64? {
+/// Extracts a strict JSON integer, rejecting booleans and floating-point numbers.
+func jsonStrictInt64(_ value: Any?) -> Int64? {
     guard let value, !isJsonBool(value), let num = value as? NSNumber else { return nil }
-    let d = num.doubleValue
-    guard d.isFinite, floor(d) == d, d >= Double(Int64.min), d <= Double(Int64.max) else { return nil }
+    guard !CFNumberIsFloatType(num) else { return nil }
     return num.int64Value
 }
 
@@ -785,7 +784,7 @@ func buildOwoCtlHealthReportEnvelope(snapshot: RpcRuntimeSnapshot, nowMs: UInt64
         [
             "name": "config",
             "status": snapshot.configWarning == nil ? "healthy" : "degraded",
-            "detail": snapshot.configWarning ?? "loaded",
+            "detail": String((snapshot.configWarning ?? "loaded").prefix(256)),
         ],
     ]
     return [
@@ -985,6 +984,12 @@ func dispatchOwoCtlInbound(
         }
         switch method {
         case "abilities.get":
+            if let requestedService = params["service_id"] as? String, requestedService != macrosServiceName {
+                return OwoCtlInboundOutcome(
+                    replyEnvelope: ctlOkRes(id: id, result: ["products": []]),
+                    sideEffect: .none
+                )
+            }
             let product: [String: Any] = [
                 "service_id": macrosServiceName,
                 "version": snapshot.version,
@@ -1033,6 +1038,18 @@ func dispatchOwoCtlInbound(
             guard let ms = jsonStrictInt64(rawMs), ms >= 500, ms <= 60_000 else {
                 return OwoCtlInboundOutcome(
                     replyEnvelope: ctlErrRes(id: id, code: "INVALID_PARAMS", message: "update.drain requires deadline_ms in 500..60000"),
+                    sideEffect: .none
+                )
+            }
+            let force = jsonStrictBool(params["force"]) ?? false
+            if isMacroExecuting && !force {
+                return OwoCtlInboundOutcome(
+                    replyEnvelope: ctlOkRes(id: id, result: [
+                        "ready": false,
+                        "flushed": false,
+                        "exiting": false,
+                        "busy_reason": "active_macro_execution",
+                    ]),
                     sideEffect: .none
                 )
             }

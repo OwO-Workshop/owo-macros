@@ -514,9 +514,7 @@ final class ControlSocketServer {
             let loaded = loadConfigFromDisk()
             config = loaded.config
             configWarning = loaded.warning
-            DispatchQueue.main.sync {
-                hotkeyCount = registeredKeys.count
-            }
+            hotkeyCount = currentRegisteredHotkeyCount()
         }
 
         let axGranted = includeConfig ? AXIsProcessTrusted() : false

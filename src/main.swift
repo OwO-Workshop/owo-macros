@@ -505,6 +505,16 @@ func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: Macro
 }
 
 /// Replaces all active Carbon global hotkey registrations for `config`.
+private let hotkeyCountLock = NSLock()
+private var cachedRegisteredHotkeyCount = 0
+
+/// Returns the current registered Carbon hotkey count without blocking on `DispatchQueue.main`.
+func currentRegisteredHotkeyCount() -> Int {
+    hotkeyCountLock.lock()
+    defer { hotkeyCountLock.unlock() }
+    return cachedRegisteredHotkeyCount
+}
+
 func registerHotkeys(using config: MacrosConfig) {
     guard let bindings = resolveCarbonHotkeys(config) else {
         log("refusing invalid hotkey config")
@@ -519,6 +529,9 @@ func registerHotkeys(using config: MacrosConfig) {
     }
     registeredHotKeyRefs.removeAll()
     registeredKeys = bindings
+    hotkeyCountLock.lock()
+    cachedRegisteredHotkeyCount = bindings.count
+    hotkeyCountLock.unlock()
     activeConfig = config
 
     if bindings.isEmpty {
@@ -702,11 +715,9 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
 /// Probes OwO Mux via `owod.sock` (`command.invoke` -> `mux.list_sessions`) when connected,
 /// falling back transparently to direct `control.sock` within configured `timeoutMs` (`50..2000`, default `500 ms`).
 func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttention: Bool) {
-    if let output = owoCtlClient?.invokeCommand("mux.list_sessions", timeoutMs: Int(timeoutMs)) {
-        let parsed = parseOwoCtlMuxSessionsOutput(output)
-        if parsed.live {
-            return parsed
-        }
+    if let output = owoCtlClient?.invokeCommand("mux.list_sessions", timeoutMs: Int(timeoutMs)),
+       output["sessions"] is [[String: Any]] {
+        return parseOwoCtlMuxSessionsOutput(output)
     }
     let request = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"list_sessions","arguments":{}}}"#
     guard let reply = owoMuxRequest(request, timeoutMs: timeoutMs) else { return (false, false) }
@@ -715,7 +726,7 @@ func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttentio
 
 func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) {
     if let output = owoCtlClient?.invokeCommand("mux.focus_next_attention", timeoutMs: Int(timeoutMs)) {
-        if (output["focused"] as? Bool) == true {
+        if jsonStrictBool(output["focused"]) == true {
             return
         }
         if fallbackToCycle {
