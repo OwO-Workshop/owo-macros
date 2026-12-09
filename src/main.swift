@@ -1359,7 +1359,7 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
 
 private var controlSocketServer: ControlSocketServer?
 private var configWatcher: ConfigWatcher?
-private var owoCtlClient: OwoCtlClient?
+var owoCtlClient: OwoCtlClient?
 
 private func stopAllDaemonSubsystems() {
     owoCtlClient?.stop()
