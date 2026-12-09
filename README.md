@@ -13,7 +13,7 @@ Per [`.owo-spec/CHARTER.md`](.owo-spec/CHARTER.md), **OwO Macros** is a strictly
 | Hotkey | Default Role | Behavior |
 |---|---|---|
 | `Right Ctrl` | **Talk** | Handled on the keypad directly (pairs with OwO Speak, Wispr Flow, or macOS Dictation) |
-| `F13` | **Hop** | Probes **OwO Mux** (`~/Library/Application Support/owo/mux/control.sock` -> `owo-mux/control.sock`, configurable `mux_probe_timeout_ms` `50..2000`, default `500 ms`) first (`next-attention` for yellow `needs_attention` or red `error` sessions -> `cycle next`), falling back cleanly across configured `fallback_terminals` (`ghostty`, `iterm2`, `terminal`) |
+| `F13` | **Hop** | Routes via `owod.sock` (`owo-ctl/v1`) when connected, otherwise probes **OwO Mux** directly at `~/Library/Application Support/owo/mux/control.sock` (configurable `mux_probe_timeout_ms` `50..2000`, default `500 ms`) for `next-attention` (yellow `needs_attention` or red `error` sessions -> `cycle next`), falling back cleanly across configured `fallback_terminals` (`ghostty`, `iterm2`, `terminal`) |
 | `Return` | **Confirm** | Plain Return directly from the keypad |
 | `F16`–`F18` / `macro_1`–`macro_8` | **Macro slots** | Executes `~/.config/owo/macros.toml` `[macros.actions.<slot>]` entries (`type`, `run` argv array, or `script`, plus optional `label`) for `owo-pad`, `wooting-uwu`, or `custom` profiles |
 
@@ -45,7 +45,16 @@ type = "no"
 
 - Stored at `~/.config/owo/macros.toml` (mode `0600` inside `0700` `~/.config/owo/`), validated strictly against `.owo-spec/schemas/v1/macros.schema.json`.
 - Edits to `~/.config/owo/macros.toml` hot-reload automatically via `kqueue` (`0%` idle CPU, zero polling); `SIGHUP` is also supported.
-- Interactive first run opens `owo ui macros/setup --detach` (login-item autostart stays silent), and relaunching `OwO Macros.app` while running opens `owo ui macros --detach`; if `owo` is absent, a macOS notification shows `brew install OwO-Workshop/tap/owo`.
+- Interactive first run opens `owo ui macros/setup --detach` (login-item autostart stays silent), and relaunching `OwO Macros.app` while running opens `owo ui macros --detach`; if `owo` is absent, a macOS notification shows `brew install OwO-Workshop/owo/owo`.
+
+## One-CLI & Dual-Stack IPC
+
+OwO Macros installs at `/Applications/OwO Macros.app` and ships zero `$PATH` CLI binaries. All CLI, UI, and MCP entrypoints live under `owo`:
+
+- **CLI:** `owo macros <action>` (dispatched over `owod.sock` via `owo-ctl/v1`)
+- **UI:** `owo ui macros` (and `owo ui macros/setup` on interactive first run)
+- **MCP:** `owo mcp --service macros`
+- **Dual-stack IPC:** Connects opportunistically outbound to `owod.sock` (`owo-ctl/v1`) when the OwO control-plane daemon is running, while also serving its standalone `0600` local socket at `~/Library/Application Support/owo/macros/control.sock` (with `getpeereid` + `LOCAL_PEERTOKEN` peer auth and Pillar 5 `approval_token` enforcement).
 
 ## Automatic Migration from Legacy Installs
 
@@ -54,8 +63,10 @@ type = "no"
 
 ## Opt-In Generic `AXUIElement` Stage-Docker (`dock-window`)
 
+`dock-window` is an internal bundle helper invoked directly from `/Applications/OwO Macros.app` (zero `$PATH` CLI binary):
+
 ```bash
-"~/Applications/OwO Macros.app/Contents/MacOS/OwOMacros" dock-window \
+"/Applications/OwO Macros.app/Contents/MacOS/OwOMacros" dock-window \
   --pid <pid> \
   --session-id <id> \
   [--mux-socket <path>]
@@ -74,7 +85,7 @@ type = "no"
 # Build OwO Macros.app without installing
 ./install.sh build
 
-# Build and install into ~/Applications/OwO Macros.app (starts at login)
+# Build and install into /Applications/OwO Macros.app (retires any legacy ~/Applications copy; starts at login)
 ./install.sh
 
 # Build Apple Silicon OwO-Macros-<version>-arm64.dmg without installing

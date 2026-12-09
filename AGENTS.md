@@ -13,7 +13,9 @@ Headless, zero-network Apple Silicon (`arm64-apple-macos15`) macOS global-hotkey
 
 ## Architecture & invariants
 
-- **Strict Headless Line (`.owo-spec/CHARTER.md`):** Zero native settings windows (`NSWindow`, `NSPanel`, `NSAlert`) and zero menu-bar status items (`NSStatusBar`, `NSStatusItem`). Configuration is served via `owo ui macros` WebView, MCP, and OwO Mux Session.
+- **Strict Headless Line (`.owo-spec/CHARTER.md`):** Zero native settings windows (`NSWindow`, `NSPanel`, `NSAlert`) and zero menu-bar status items (`NSStatusBar`, `NSStatusItem`). Configuration and control are served via One-CLI (`owo macros <action>`, `owo ui macros`, `owo mcp --service macros`).
+- **Canonical install & zero `$PATH` binary:** Installs to `/Applications/OwO Macros.app` (`./install.sh` retires any legacy `~/Applications/OwO Macros.app` copy). `dock-window` is an internal helper invoked via `"/Applications/OwO Macros.app/Contents/MacOS/OwOMacros" dock-window`.
+- **Dual-stack local IPC (`owod.sock` + `control.sock`):** Connects opportunistically to `owod.sock` (`owo-ctl/v1`) when present and always serves standalone `~/Library/Application Support/owo/macros/control.sock` (`0600` inside `0700`); Hop routes over `owod.sock` first, falling back to canonical `~/Library/Application Support/owo/mux/control.sock` when standalone.
 - **Pure functional core (`src/core.swift`):** Foundation-only; zero disk, socket, clock, or AppKit I/O. Every branch is unit-tested in `tests/tests.swift` via `./install.sh test`.
-- **Zero-network core:** No `URLSession`, `CFNetwork`, `Network`, `AF_INET`, `AF_INET6`, `curl`, or `wget`. Strictly local `AF_UNIX` IPC (`control.sock`), Carbon `HIToolbox` hotkeys, AppleEvents, and user-configured local scripts.
+- **Zero-network core:** No `URLSession`, `CFNetwork`, `Network`, `AF_INET`, `AF_INET6`, `curl`, or `wget`. Strictly local `AF_UNIX` IPC (`owod.sock` / `control.sock`), Carbon `HIToolbox` hotkeys, AppleEvents, and user-configured local scripts.
 - **Canonical config:** `~/.config/owo/macros.toml` (`0600` inside `0700` `~/.config/owo/`), with non-destructive migration from legacy `~/.config/owo/actions.json` (+ `hotkeys.json`) and `~/.config/uwu/`.

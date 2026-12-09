@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds, tests, packages, and installs OwO Macros for Apple Silicon Macs (arm64-apple-macos15).
 #
-#   ./install.sh                 install or update into ~/Applications
-#   ./install.sh uninstall       remove app from ~/Applications and /Applications, keep ~/.config/owo/
+#   ./install.sh                 install or update into /Applications
+#   ./install.sh uninstall       remove app from /Applications (and any legacy ~/Applications copy), keep ~/.config/owo/
 #   ./install.sh build           build OwO Macros.app only, install nothing
 #   ./install.sh dmg             build OwO-Macros-<version>-arm64.dmg for Apple Silicon Macs, install nothing
 #   ./install.sh test            run the Swift core unit tests
@@ -31,8 +31,8 @@ VERSION="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
 BUILD="$TMP_ROOT/owo-macros-build"
 BUILT="$BUILD/$NAME.app"
 DMG="$BUILD/OwO-Macros-${VERSION}-arm64.dmg"
-APP="$HOME/Applications/$NAME.app"
-DMG_APP="/Applications/$NAME.app"
+APP="/Applications/$NAME.app"
+LEGACY_USER_APP="$HOME/Applications/$NAME.app"
 CONFIG="$HOME/.config/owo/macros.toml"
 
 # Script-global cleanup targets (bash 3.2 EXIT traps cannot read function-local variables under set -u).
@@ -228,15 +228,15 @@ EOF
 
 stop() {
     local app
-    for app in "$APP" "$DMG_APP"; do
-        if [ -x "$app/Contents/MacOS/$EXE" ]; then
+    for app in "$APP" "$LEGACY_USER_APP"; do
+        if [ ! -L "$app" ] && [ ! -L "$app/Contents/MacOS/$EXE" ] && [ -x "$app/Contents/MacOS/$EXE" ]; then
             "$app/Contents/MacOS/$EXE" --uninstall >/dev/null 2>&1 || true
         fi
     done
     pkill -x "$EXE" >/dev/null 2>&1 || true
 }
 
-# Retire legacy OwO Helper.app, UwU Helper.app, and 3-key Claude.app installs so old hotkeys never collide.
+# Retire legacy OwO Helper.app, UwU Helper.app, 3-key Claude.app, and ~/Applications/OwO Macros.app installs so old hotkeys never collide.
 migrate() {
     local legacy_apps=(
         "$HOME/Applications/OwO Helper.app"
@@ -287,6 +287,11 @@ migrate() {
         tccutil reset Accessibility "$legacy_id" >/dev/null 2>&1 || true
         tccutil reset AppleEvents "$legacy_id" >/dev/null 2>&1 || true
     done
+
+    if [ -e "$LEGACY_USER_APP" ] || [ -L "$LEGACY_USER_APP" ]; then
+        say "retiring legacy $LEGACY_USER_APP"
+        rm -rf -- "$LEGACY_USER_APP" || say "couldn't remove legacy $LEGACY_USER_APP; drag it to the Trash manually"
+    fi
 }
 
 reset_grants() {
@@ -308,11 +313,14 @@ run_tests() {
 
 case "${1:-install}" in
 install)
+    if [ -L /Applications ] || [ ! -d /Applications ] || [ ! -w /Applications ]; then
+        say "ERROR: /Applications is not a writable directory; grant write access to /Applications or install via Homebrew/DMG"
+        exit 1
+    fi
     build
     stop
     migrate
     say "installing to $APP"
-    mkdir -p -- "$HOME/Applications"
     rm -rf -- "$APP"
     ditto -- "$BUILT" "$APP"
     # Ad-hoc signing changes the CDHash each build; Developer ID keeps TCC grants intact across updates.
@@ -323,17 +331,13 @@ install)
     open -- "$APP"
     say "$NAME is running headlessly and starts at login"
     say "configure hotkeys and macros via: owo ui macros"
-    if [ -e "$DMG_APP" ]; then
-        say "heads up: another copy exists at $DMG_APP; remove one of the two copies"
-    fi
     say "enable $NAME in Accessibility settings if needed for typing macros or dock-window"
     ;;
 uninstall)
     stop
     migrate
-    rm -rf -- "$APP"
-    if [ -e "$DMG_APP" ]; then
-        rm -rf -- "$DMG_APP" || say "couldn't remove $DMG_APP; drag it to the Trash manually"
+    if [ -e "$APP" ] || [ -L "$APP" ]; then
+        rm -rf -- "$APP" || say "couldn't remove $APP; drag it to the Trash manually"
     fi
     reset_grants || true
     defaults delete "$ID" >/dev/null 2>&1 || true

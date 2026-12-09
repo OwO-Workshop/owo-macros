@@ -1221,8 +1221,10 @@ enum Tests {
         expect("owo ui args for .none is nil", owoUILaunchArguments(for: .none), nil)
         expect("owo ui args for .macros", owoUILaunchArguments(for: .macros), ["ui", "macros", "--detach"])
         expect("owo ui args for .macrosSetup", owoUILaunchArguments(for: .macrosSetup), ["ui", "macros/setup", "--detach"])
+        expect("missing owo install command uses canonical tap",
+               missingOwoInstallCommand, "brew install OwO-Workshop/owo/owo")
         expect("missing owo notification contains brew install command",
-               missingOwoNotificationBody.contains("brew install OwO-Workshop/tap/owo"), true)
+               missingOwoNotificationBody.contains("brew install OwO-Workshop/owo/owo"), true)
 
         // 12. owo-ctl/v1 golden fixture conformance (valid-frames.json & invalid-frames.json)
         func decodeHex(_ hex: String) -> Data? {

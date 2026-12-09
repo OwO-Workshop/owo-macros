@@ -1661,7 +1661,7 @@ enum LaunchSurface: Equatable {
 }
 
 /// Canonical install command shown in macOS notifications when `owo` CLI is absent.
-let missingOwoInstallCommand = "brew install OwO-Workshop/tap/owo"
+let missingOwoInstallCommand = "brew install OwO-Workshop/owo/owo"
 
 /// Notification body shown when the user triggers `owo ui macros` without `owo` installed.
 let missingOwoNotificationBody = "Install the OwO CLI to configure hotkeys: \(missingOwoInstallCommand)"

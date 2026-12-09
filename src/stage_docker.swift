@@ -8,11 +8,11 @@ import Darwin
 /// Total connect + initial write timeout when establishing the local `ctl/watch_stage` stream.
 private let stageConnectTimeoutMs: Int32 = 2_000
 
-/// Prints concise CLI usage for `owo-macros dock-window` to stdout.
+/// Prints concise usage for the internal `dock-window` bundle helper to stdout (zero `$PATH` CLI binary).
 private func printDockWindowUsage() {
     let usage = """
-    Usage:
-      owo-macros dock-window --pid <pid> --session-id <id> [--mux-socket <path>]
+    Usage (internal bundle helper; zero $PATH CLI binary):
+      "/Applications/OwO Macros.app/Contents/MacOS/OwOMacros" dock-window --pid <pid> --session-id <id> [--mux-socket <path>]
 
     Subscribes to OwO Mux's zero-polling watch-stage stream over control.sock and
     positions the target process's window into the active center-stage rect via AXUIElement.
@@ -272,7 +272,7 @@ func runDockWindowCLI(_ rawArgs: [String]) -> Int32 {
         return 1
     }
 
-    let socketPath = args.muxSocket.map { ($0 as NSString).expandingTildeInPath } ?? resolveOwoMuxSocketPath()
+    let socketPath = args.muxSocket.map { ($0 as NSString).expandingTildeInPath } ?? owoMuxSocketPath
     guard let sockFd = openWatchStageSocket(socketPath: socketPath, sessionId: args.sessionId) else {
         return 1
     }
