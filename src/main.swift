@@ -616,6 +616,8 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     if loaded.config == activeConfig {
         return
     }
+    lastAppliedBrokeredBlake3 = nil
+    owoCtlClient?.clearLastConfigBlake3()
     activeConfig = loaded.config
     guard let nextBindings = resolveCarbonHotkeys(loaded.config),
           !bindingsEqual(registeredKeys, nextBindings) else {
@@ -757,7 +759,9 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
 /// Probes OwO Mux via `owod.sock` (`state.get` -> `command.invoke` `mux.list_sessions`) when connected,
 /// falling back transparently to direct `control.sock` within configured `timeoutMs` (`50..2000`, default `500 ms`).
 func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttention: Bool) {
-    if let ctl = owoCtlClient, ctl.isConnected {
+    let connected = owoCtlClient?.isConnected == true
+    let stateTableMux: (live: Bool, hasAttention: Bool)? = {
+        guard connected, let ctl = owoCtlClient else { return nil }
         if let stateResult = ctl.getState(serviceId: "mux", timeoutMs: Int(timeoutMs)),
            let parsed = parseOwoCtlMuxStateGetResult(stateResult) {
             return parsed
@@ -766,6 +770,10 @@ func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttentio
            output["sessions"] is [[String: Any]] {
             return parseOwoCtlMuxSessionsOutput(output)
         }
+        return nil
+    }()
+    if let stateTableMux {
+        return stateTableMux
     }
     let request = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"list_sessions","arguments":{}}}"#
     guard let reply = owoMuxRequest(request, timeoutMs: timeoutMs) else { return (false, false) }
@@ -773,9 +781,15 @@ func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttentio
 }
 
 func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) {
-    if let ctl = owoCtlClient, ctl.isConnected {
-        if let output = ctl.invokeCommand("mux.next_attention", timeoutMs: Int(timeoutMs))
-            ?? ctl.invokeCommand("mux.focus_next_attention", timeoutMs: Int(timeoutMs)) {
+    let route = resolveOwoMuxHopRoute(
+        owodConnected: owoCtlClient?.isConnected == true,
+        stateTableMux: (live: true, hasAttention: true),
+        directMux: (live: true, hasAttention: true),
+        key: .cycle
+    )
+    if case .owodCommand(let primary, let alias, _) = route, let ctl = owoCtlClient {
+        if let output = ctl.invokeCommand(primary, timeoutMs: Int(timeoutMs))
+            ?? ctl.invokeCommand(alias, timeoutMs: Int(timeoutMs)) {
             if jsonStrictBool(output["focused"]) == true {
                 return
             }
@@ -804,9 +818,16 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 
 }
 
 func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
-    if let ctl = owoCtlClient, ctl.isConnected {
-        if ctl.invokeCommand("mux.cycle_sessions", arguments: ["direction": "next"], timeoutMs: Int(timeoutMs)) != nil
-            || ctl.invokeCommand("mux.cycle_session", arguments: ["direction": "next"], timeoutMs: Int(timeoutMs)) != nil {
+    let route = resolveOwoMuxHopRoute(
+        owodConnected: owoCtlClient?.isConnected == true,
+        stateTableMux: (live: true, hasAttention: false),
+        directMux: (live: true, hasAttention: false),
+        key: .cycle
+    )
+    if case .owodCommand(let primary, let alias, let direction) = route, let ctl = owoCtlClient {
+        let args: [String: Any] = direction.map { ["direction": $0] } ?? [:]
+        if ctl.invokeCommand(primary, arguments: args, timeoutMs: Int(timeoutMs)) != nil
+            || ctl.invokeCommand(alias, arguments: args, timeoutMs: Int(timeoutMs)) != nil {
             return
         }
     }

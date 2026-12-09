@@ -246,6 +246,13 @@ final class OwoCtlClient {
         sendAsyncEnvelope(envelope)
     }
 
+    /// Clears cached brokered config hash after a local disk reload so reverts back to a prior hash aren't dropped.
+    func clearLastConfigBlake3() {
+        stateLock.lock()
+        lastConfigBlake3 = nil
+        stateLock.unlock()
+    }
+
     /// Publishes live `macros` state (`summary_state` + structured metadata) to `owod`'s `StateTable` (no-op standalone).
     func publishLiveState() {
         guard isConnected else { return }
@@ -315,6 +322,9 @@ final class OwoCtlClient {
         guard let result = sendRequest(timeoutMs: timeoutMs, buildEnvelope: { reqId in
             buildOwoCtlConfigGetEnvelope(id: reqId, file: "macros.toml")
         }) else {
+            return nil
+        }
+        guard let configObj = result["config"] as? [String: Any], !configObj.isEmpty else {
             return nil
         }
         switch parseOwoCtlConfigGetResult(result) {
@@ -570,7 +580,6 @@ final class OwoCtlClient {
 
         logMessage("connected and registered with owod.sock (service_id=macros, max_frame_bytes=\(negotiatedMax))")
         sendHealthReport()
-        publishLiveState()
         startHeartbeatTimer()
         readQueue.async { [weak self] in
             self?.runReadLoop(fd: fd, maxFrameBytes: negotiatedMax)
@@ -674,12 +683,7 @@ final class OwoCtlClient {
                     sendAsyncEnvelope(reply)
                 }
 
-            case .reloadConfig(let blake3):
-                if !blake3.isEmpty {
-                    stateLock.lock()
-                    lastConfigBlake3 = blake3
-                    stateLock.unlock()
-                }
+            case .reloadConfig:
                 lifecycleQueue.async { [weak self] in
                     guard let self else { return }
                     if let brokered = self.fetchBrokeredConfig(timeoutMs: 500) {
@@ -763,8 +767,10 @@ final class OwoCtlClient {
 
     private func subscribeAndSyncBrokeredConfig() {
         guard isConnected else { return }
-        _ = sendRequest(timeoutMs: 1_000) { reqId in
+        if sendRequest(timeoutMs: 1_000, buildEnvelope: { reqId in
             buildOwoCtlEventSubscribeEnvelope(id: reqId, topics: ["config.macros.changed"])
+        }) == nil {
+            logMessage("event.subscribe config.macros.changed did not complete; local ConfigWatcher fallback remains active")
         }
         if let brokered = fetchBrokeredConfig(timeoutMs: 1_000) {
             DispatchQueue.main.async { [onBrokeredConfig] in

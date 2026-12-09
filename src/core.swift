@@ -528,17 +528,6 @@ func validateMacrosConfig(_ config: MacrosConfig) -> Result<MacrosConfig, Macros
 
 /// Parses and validates a brokered `macros.toml` JSON object (from `owod` `config.get`) through `validateMacrosConfig`.
 func parseMacrosConfigFromJSON(_ root: [String: Any]) -> Result<MacrosConfig, MacrosTomlError> {
-    func strictBool(_ raw: Any?) -> Bool? {
-        guard let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
-        return num.boolValue
-    }
-    func strictInt(_ raw: Any?) -> Int? {
-        guard let num = raw as? NSNumber,
-              CFGetTypeID(num) != CFBooleanGetTypeID(),
-              !CFNumberIsFloatType(num) else { return nil }
-        return num.intValue
-    }
-
     let allowedRootKeys: Set<String> = ["schema_version", "macros"]
     for key in root.keys.sorted() where !allowedRootKeys.contains(key) {
         return .failure(.invalidField("unknown root key \"\(sanitizeDiagnosticToken(key))\""))
@@ -546,7 +535,7 @@ func parseMacrosConfigFromJSON(_ root: [String: Any]) -> Result<MacrosConfig, Ma
     guard let rawVersion = root["schema_version"] else {
         return .failure(.missingSchemaVersion)
     }
-    guard let schemaVersion = strictInt(rawVersion) else {
+    guard let schemaVersion64 = jsonStrictInt64(rawVersion), let schemaVersion = Int(exactly: schemaVersion64) else {
         return .failure(.invalidField("schema_version must be an integer"))
     }
     guard schemaVersion == 1 else {
@@ -571,7 +560,7 @@ func parseMacrosConfigFromJSON(_ root: [String: Any]) -> Result<MacrosConfig, Ma
     }
 
     if let rawEnabled = macros["enabled"] {
-        guard let enabled = strictBool(rawEnabled) else {
+        guard let enabled = jsonStrictBool(rawEnabled) else {
             return .failure(.invalidField("enabled must be a boolean"))
         }
         config.enabled = enabled
@@ -589,7 +578,7 @@ func parseMacrosConfigFromJSON(_ root: [String: Any]) -> Result<MacrosConfig, Ma
         config.hopHotkey = hop
     }
     if let rawTimeout = macros["mux_probe_timeout_ms"] {
-        guard let ms = strictInt(rawTimeout) else {
+        guard let ms64 = jsonStrictInt64(rawTimeout), let ms = Int(exactly: ms64) else {
             return .failure(.invalidField("mux_probe_timeout_ms must be an integer"))
         }
         config.muxProbeTimeoutMs = ms

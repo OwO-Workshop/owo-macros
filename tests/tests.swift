@@ -2208,6 +2208,18 @@ enum Tests {
         let muxEmptyState = parseOwoCtlMuxStateGetResult(["entries": []])
         expect("state.get empty entries returns nil (triggers fallback)", muxEmptyState == nil, true)
 
+        let muxMissingSummary = parseOwoCtlMuxStateGetResult([
+            "entries": [
+                [
+                    "service_id": "mux",
+                    "key": "meta",
+                    "payload": ["note": "no summary or sessions"],
+                    "updated_at_unix_ms": 1_700_000_000_000,
+                ]
+            ]
+        ])
+        expect("state.get mux entry without summary_state or sessions is not falsely live", muxMissingSummary?.live, false)
+
         expect(
             "F13 hop prefers owod command.invoke mux.next_attention when StateTable shows attention",
             resolveOwoMuxHopRoute(owodConnected: true, stateTableMux: (live: true, hasAttention: true), directMux: nil, key: .cycle),
@@ -2336,14 +2348,14 @@ enum Tests {
                 true
             )
             expect(
-                "deduplicator skips identical blake3",
+                "deduplicator allows revert to prior blake3 when currentConfig differs",
                 shouldApplyBrokeredConfigReload(
                     incomingBlake3: brokered.blake3,
                     incomingConfig: brokered.config,
                     lastAppliedBlake3: cfgBlake3,
                     currentConfig: .default
                 ),
-                false
+                true
             )
             expect(
                 "deduplicator skips identical config even with different blake3",

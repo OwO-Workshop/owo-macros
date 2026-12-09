@@ -400,7 +400,10 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
             return .failure(.schemaViolation("register service_id is invalid"))
         }
         if let abilities = params["abilities"] as? [String: Any],
-           let surfaces = abilities["surfaces"] as? [[String: Any]] {
+           let rawSurfaces = abilities["surfaces"] {
+            guard let surfaces = rawSurfaces as? [[String: Any]] else {
+                return .failure(.schemaViolation("register abilities.surfaces must be an array of objects"))
+            }
             for surface in surfaces {
                 guard let surfId = surface["surface"] as? String, isValidServiceId(surfId) else {
                     return .failure(.schemaViolation("register surface id is invalid"))
@@ -449,6 +452,9 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         guard let topics = params["topics"] as? [String], !topics.isEmpty, topics.count <= 32 else {
             return .failure(.schemaViolation("\(method) requires 1..32 topic strings"))
         }
+        guard Set(topics).count == topics.count else {
+            return .failure(.schemaViolation("\(method) topics must be unique"))
+        }
         for topic in topics where !isValidTopicPattern(topic) {
             return .failure(.schemaViolation("invalid topic pattern in \(method)"))
         }
@@ -470,8 +476,10 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         guard let blake3 = params["blake3"] as? String, isValidHex64(blake3) else {
             return .failure(.schemaViolation("config.changed blake3 must be 64 lowercase hex chars"))
         }
-        guard params["changed_keys"] is [String] else {
-            return .failure(.schemaViolation("config.changed changed_keys must be a string array"))
+        guard let changedKeys = params["changed_keys"] as? [String],
+              changedKeys.count <= 128,
+              changedKeys.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) else {
+            return .failure(.schemaViolation("config.changed changed_keys must be 0..128 strings of length 1..128"))
         }
         return .success(())
 
@@ -647,7 +655,10 @@ private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void
                     return .failure(.schemaViolation("CommandSpec.requires_approval must be a boolean"))
                 }
             }
-            if let surfaces = abilities["surfaces"] as? [[String: Any]] {
+            if let rawSurfaces = abilities["surfaces"] {
+                guard let surfaces = rawSurfaces as? [[String: Any]] else {
+                    return .failure(.schemaViolation("abilities.surfaces must be an array of objects"))
+                }
                 for surface in surfaces {
                     guard let sid = surface["surface"] as? String, isValidServiceId(sid) else {
                         return .failure(.schemaViolation("SurfaceAbility.surface is invalid"))
@@ -1158,7 +1169,7 @@ func parseOwoCtlMuxStateGetResult(_ result: [String: Any]) -> (live: Bool, hasAt
             if explicitLive { anyLive = true }
         } else if let sessionCount {
             if sessionCount > 0 { anyLive = true }
-        } else if summary != OwoSummaryState.sleeping.rawValue {
+        } else if let summary, summary != OwoSummaryState.sleeping.rawValue {
             anyLive = true
         }
 
@@ -1256,19 +1267,18 @@ func parseOwoCtlConfigGetResult(_ result: [String: Any]) -> Result<BrokeredMacro
     }
 }
 
-/// Deduplicates brokered `config.get` reloads against the last applied `blake3` and current `MacrosConfig`.
+/// Deduplicates brokered `config.get` reloads against the currently active `MacrosConfig`
+/// (allowing valid reverts to a previously seen `blake3` after a local disk edit).
 func shouldApplyBrokeredConfigReload(
     incomingBlake3: String,
     incomingConfig: MacrosConfig,
     lastAppliedBlake3: String?,
     currentConfig: MacrosConfig
 ) -> Bool {
-    if !incomingBlake3.isEmpty, incomingBlake3 == lastAppliedBlake3 {
-        return false
-    }
     if incomingConfig == currentConfig {
         return false
     }
+    _ = (incomingBlake3, lastAppliedBlake3)
     return true
 }
 
