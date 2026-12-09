@@ -1,4 +1,4 @@
-// Opt-in generic AXUIElement Stage-Docker (`owo-macros dock-window`) for Docked External App Sessions.
+// Opt-in generic AXUIElement Stage-Docker (`OwOMacros dock-window` internal bundle helper) for Docked External App Sessions.
 // Subscribes to OwO Mux's zero-polling `ctl/watch_stage` NDJSON stream over `control.sock` and positions
 // any target macOS app window into the active center-stage rect. Zero synthetic input, zero Screen Recording, zero network.
 import AppKit
@@ -246,7 +246,7 @@ private final class StageAXAdapter {
     }
 }
 
-/// Runs `owo-macros dock-window` headlessly and returns its POSIX exit status (`0` on clean exit, non-zero on error).
+/// Runs the internal `OwOMacros dock-window` bundle helper headlessly and returns its POSIX exit status (`0` on clean exit, non-zero on error).
 func runDockWindowCLI(_ rawArgs: [String]) -> Int32 {
     if rawArgs.contains("--help") || rawArgs.contains("-h") {
         printDockWindowUsage()

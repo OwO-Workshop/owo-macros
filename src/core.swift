@@ -64,19 +64,6 @@ enum MacroSlot: String, CaseIterable, Equatable, Hashable {
         }
     }
 
-    var legacyActionIndex: Int {
-        switch self {
-        case .f16, .macro_1: return 0
-        case .f17, .macro_2: return 1
-        case .f18, .macro_3: return 2
-        case .macro_4: return 3
-        case .macro_5: return 4
-        case .macro_6: return 5
-        case .macro_7: return 6
-        case .macro_8: return 7
-        }
-    }
-
     static func fromLegacyZeroIndex(_ index: Int, totalCount: Int) -> MacroSlot? {
         if totalCount <= 3 {
             switch index {
@@ -352,7 +339,6 @@ func classifyScriptFile(path: String, parent: ScriptNodeMeta?, file: ScriptNodeM
 /// Immutable snapshot of external state passed into `decide(_:_:)`.
 struct World {
     var macrosToml: String? = nil
-    var actions: String? = nil
     var owoMuxLive: Bool = false
     var owoMuxHasAttention: Bool = false
     var fallbackTerminals: [FallbackTerminal] = FallbackTerminal.defaultOrder
@@ -1233,32 +1219,19 @@ func decide(_ key: Key, _ world: World) -> Effect {
         }
         return cycle(world, fallbackTerminals: terminalsToUse)
     case .slot(let slot):
-        if let toml = world.macrosToml {
-            switch parseMacrosToml(toml) {
-            case .failure(let error):
-                return .nothing(error.description)
-            case .success(let config):
-                guard config.enabled else { return .nothing("macros are disabled in macros.toml") }
-                guard let action = config.actions[slot] else {
-                    return .nothing("macros.toml has no action for \(slot.rawValue)")
-                }
-                return effectForAction(action, world: world)
-            }
-        }
-        guard let text = world.actions else {
+        guard let toml = world.macrosToml else {
             return .nothing("no config file at \(macrosDisplayPath)")
         }
-        guard let list = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else {
-            return .nothing("actions.json isn't a JSON list, look for a typo")
+        switch parseMacrosToml(toml) {
+        case .failure(let error):
+            return .nothing(error.description)
+        case .success(let config):
+            guard config.enabled else { return .nothing("macros are disabled in macros.toml") }
+            guard let action = config.actions[slot] else {
+                return .nothing("macros.toml has no action for \(slot.rawValue)")
+            }
+            return effectForAction(action, world: world)
         }
-        let idx = slot.legacyActionIndex
-        guard list.indices.contains(idx) else {
-            return .nothing("actions.json has no entry \(idx + 1)")
-        }
-        guard let action = legacyJsonAction(list[idx]) else {
-            return .nothing(#"entry \#(idx + 1) in actions.json must be {"type": "..."}, {"run": "..."}, or {"script": "..."}"#)
-        }
-        return effectForAction(action, world: world)
     }
 }
 
@@ -1378,12 +1351,12 @@ func cycle(_ world: World, fallbackTerminals: [FallbackTerminal] = FallbackTermi
     return .focus(app: first.app, session: first.id)
 }
 
-// MARK: - Generic AXUIElement Stage-Docker (`owo-macros dock-window`)
+// MARK: - Generic AXUIElement Stage-Docker (`OwOMacros dock-window` internal bundle helper)
 
 /// Maximum UTF-8 byte length for a macOS `sockaddr_un.sun_path` excluding its NUL terminator.
 let maxUnixSocketPathBytes = 103
 
-/// Validated CLI arguments for `owo-macros dock-window --pid <pid> --session-id <id> [--mux-socket <path>]`.
+/// Validated CLI arguments for `OwOMacros dock-window --pid <pid> --session-id <id> [--mux-socket <path>]`.
 struct DockWindowArgs: Equatable {
     /// Positive target macOS process identifier whose window is docked into OwO Mux's center stage.
     let pid: Int32
@@ -1444,7 +1417,7 @@ private func isValidMuxSocketPath(_ path: String) -> Bool {
     return true
 }
 
-/// Parses CLI flags for `owo-macros dock-window --pid <pid> --session-id <id> [--mux-socket <path>]`.
+/// Parses CLI flags for `OwOMacros dock-window --pid <pid> --session-id <id> [--mux-socket <path>]`.
 func parseDockWindowArgs(_ args: [String]) -> Result<DockWindowArgs, DockWindowArgError> {
     var pid: Int32?
     var sessionId: String?

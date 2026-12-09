@@ -433,16 +433,13 @@ if SMAppService.mainApp.status != .enabled {
 
 migrateLegacyConfigIfNeeded()
 
-// Seed default macros.toml (0600) and examples/ into ~/.config/owo (0700) on first launch without overwriting edits
-// or overriding unmigrated legacy actions.json / hotkeys.json configs.
+// Seed default macros.toml (0600) and examples/ into ~/.config/owo (0700) on first launch without overwriting edits.
 var didSeedDefaultConfig = false
 do {
     try ensurePrivateDirectory(owoFolder)
     let fm = FileManager.default
     let hasAnyConfig = fm.fileExists(atPath: macrosFile)
         || isSymlink(macrosFile)
-        || fm.fileExists(atPath: legacyActionsFile)
-        || fm.fileExists(atPath: legacyHotkeysFile)
     if !hasAnyConfig,
        let shippedMacros = Bundle.main.resourceURL?.appendingPathComponent("macros.toml").path {
         let content = try String(contentsOfFile: shippedMacros, encoding: .utf8)
@@ -467,7 +464,7 @@ private var registeredHotKeyRefs: [EventHotKeyRef] = []
 private var lastConfigFileState: ConfigFileRead = .missing
 private var activeConfig: MacrosConfig = .default
 
-/// Reads and validates `~/.config/owo/macros.toml` (falling back to legacy `hotkeys.json` or defaults).
+/// Reads and validates `~/.config/owo/macros.toml` (returning `.default` when missing or invalid).
 func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
     let tomlState = prefetchedToml ?? readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
     switch tomlState {
@@ -481,27 +478,7 @@ func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: Macro
     case .unusable(let reason):
         return (.default, reason, tomlState)
     case .missing:
-        let hkState = readBoundedFile(at: legacyHotkeysFile, displayPath: hotkeysDisplayPath, maxBytes: maxHotkeysFileBytes)
-        switch hkState {
-        case .missing:
-            return (.default, nil, .missing)
-        case .unusable(let reason):
-            return (.default, reason, hkState)
-        case .loaded(let content):
-            switch parseHotkeyConfig(content) {
-            case .success(let hk):
-                var cfg = MacrosConfig.default
-                cfg.hopHotkey = hk.hop
-                switch validateMacrosConfig(cfg) {
-                case .success(let valid):
-                    return (valid, nil, hkState)
-                case .failure(let error):
-                    return (.default, error.description, hkState)
-                }
-            case .failure(let error):
-                return (.default, error.description, hkState)
-            }
-        }
+        return (.default, nil, .missing)
     }
 }
 
@@ -568,20 +545,14 @@ private func bindingsEqual(
     return true
 }
 
-private var lastAppliedBrokeredBlake3: String? = nil
-
 /// Applies a validated brokered `macros.toml` payload from `owod` `config.get`, deduplicating against disk reloads.
 func applyBrokeredConfig(_ brokered: BrokeredMacrosConfig) {
     guard shouldApplyBrokeredConfigReload(
-        incomingBlake3: brokered.blake3,
         incomingConfig: brokered.config,
-        lastAppliedBlake3: lastAppliedBrokeredBlake3,
         currentConfig: activeConfig
     ) else {
-        lastAppliedBrokeredBlake3 = brokered.blake3
         return
     }
-    lastAppliedBrokeredBlake3 = brokered.blake3
     // Refresh cached disk state so a concurrent ConfigWatcher notification for the same write won't double-reload.
     let diskState = readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
     if case .loaded(let content) = diskState,
@@ -616,7 +587,6 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     if loaded.config == activeConfig {
         return
     }
-    lastAppliedBrokeredBlake3 = nil
     owoCtlClient?.clearLastConfigBlake3()
     activeConfig = loaded.config
     guard let nextBindings = resolveCarbonHotkeys(loaded.config),
@@ -949,18 +919,11 @@ func pressed(_ key: Key) {
     if key != .cycle {
         switch tomlState {
         case .loaded(let toml):
-            return act(decide(key, actionWorld(macrosToml: toml, actions: nil)), key)
+            return act(decide(key, actionWorld(macrosToml: toml)), key)
         case .unusable(let reason):
             return act(.nothing(reason), key)
         case .missing:
-            switch readBoundedFile(at: legacyActionsFile, displayPath: actionsDisplayPath) {
-            case .loaded(let json):
-                return act(decide(key, actionWorld(macrosToml: nil, actions: json)), key)
-            case .missing:
-                return act(decide(key, actionWorld(macrosToml: nil, actions: nil)), key)
-            case .unusable(let reason):
-                return act(.nothing(reason), key)
-            }
+            return act(decide(key, actionWorld(macrosToml: nil)), key)
         }
     }
 
@@ -1059,8 +1022,8 @@ func inspectScriptFile(at path: String) -> File {
     return classifyScriptFile(path: path, parent: parentMeta, file: fileMeta, expectedUid: getuid())
 }
 
-func actionWorld(macrosToml: String?, actions: String?) -> World {
-    World(macrosToml: macrosToml, actions: actions, folder: owoFolder, home: NSHomeDirectory(), file: inspectScriptFile(at:))
+func actionWorld(macrosToml: String?) -> World {
+    World(macrosToml: macrosToml, folder: owoFolder, home: NSHomeDirectory(), file: inspectScriptFile(at:))
 }
 
 private let macroExecLock = NSLock()
@@ -1101,7 +1064,7 @@ func executeApprovedMacroAction(slot: MacroSlot, action: MacroAction) {
         var single = MacrosConfig.default
         single.actions = [slot: action]
         let toml = formatMacrosToml(single)
-        act(decide(.slot(slot), actionWorld(macrosToml: toml, actions: nil)), .slot(slot))
+        act(decide(.slot(slot), actionWorld(macrosToml: toml)), .slot(slot))
     }
 }
 

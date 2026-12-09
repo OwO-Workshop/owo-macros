@@ -9,8 +9,7 @@ set -euo pipefail
 
 FOLDER="$HOME"
 TERMINAL="${TERMINAL:-}"
-OWO_MUX_SOCK_NEW="$HOME/Library/Application Support/owo/mux/control.sock"
-OWO_MUX_SOCK_LEGACY="$HOME/Library/Application Support/owo-mux/control.sock"
+OWO_MUX_SOCK="$HOME/Library/Application Support/owo/mux/control.sock"
 
 if [ -n "${1:-}" ]; then
     FOLDER="$1"
@@ -40,37 +39,22 @@ resolve_agent_cmd() {
     printf '%s' "${SHELL:-/bin/zsh}"
 }
 
-find_owo_mux_bin() {
+find_owo_bin() {
     local bin
-    bin="$(find_bin owo-mux)"
+    bin="$(find_bin owo)"
     if [ -n "$bin" ]; then
         printf '%s' "$bin"
         return 0
     fi
-    local app_bin
-    for app_bin in \
-        "/Applications/OwO Mux.app/Contents/MacOS/owo-mux" \
-        "$HOME/Applications/OwO Mux.app/Contents/MacOS/owo-mux"; do
-        if [ -x "$app_bin" ]; then
-            printf '%s' "$app_bin"
-            return 0
-        fi
-    done
     return 1
 }
 
 is_live_owo_mux_socket() {
-    local sock
-    for sock in "$OWO_MUX_SOCK_NEW" "$OWO_MUX_SOCK_LEGACY"; do
-        if [ -S "$sock" ] && [ ! -L "$sock" ] && [ -O "$sock" ]; then
-            return 0
-        fi
-    done
-    return 1
+    [ -S "$OWO_MUX_SOCK" ] && [ ! -L "$OWO_MUX_SOCK" ] && [ -O "$OWO_MUX_SOCK" ]
 }
 
 has_app() {
-    [ -d "/Applications/$1.app" ] || [ -d "$HOME/Applications/$1.app" ]
+    [ -d "/Applications/$1.app" ]
 }
 
 AGENT="$(resolve_agent_cmd)"
@@ -100,9 +84,9 @@ fi
 
 if [ -z "$TERMINAL" ] || [ "$TERMINAL" = "owo-mux" ]; then
     if is_live_owo_mux_socket; then
-        OWO_MUX_BIN="$(find_owo_mux_bin || true)"
-        if [ -n "$OWO_MUX_BIN" ]; then
-            MUX_CMD=("$OWO_MUX_BIN" ctl sessions create --cwd "$FOLDER" --program "$AGENT_PROGRAM")
+        OWO_BIN="$(find_owo_bin || true)"
+        if [ -n "$OWO_BIN" ]; then
+            MUX_CMD=("$OWO_BIN" mux sessions create --cwd "$FOLDER" --program "$AGENT_PROGRAM")
             for extra_arg in ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"}; do
                 MUX_CMD+=(--arg "$extra_arg")
             done
@@ -115,7 +99,7 @@ if [ -z "$TERMINAL" ] || [ "$TERMINAL" = "owo-mux" ]; then
         fi
     fi
     if [ "$TERMINAL" = "owo-mux" ]; then
-        printf 'owo-macros: owo-mux is not running or owo-mux binary was not found\n' >&2
+        printf 'owo-macros: OwO Mux is not running or owo CLI was not found\n' >&2
         exit 1
     fi
 fi

@@ -391,12 +391,6 @@ enum Tests {
             print("FAIL  migrateLegacyJsonToToml should reject invalid JSON")
         }
 
-        // Legacy JSON fallback in decide(_:_:) when macrosToml is nil
-        let mine = World(actions: #"[{"run": "say owo"}, {"type": "ünïcödé ok"}, {"type": "ok"}]"#)
-        expect("legacy fallback run", decide(.slot(.f16), mine), .run(["say", "owo"]))
-        expect("legacy fallback type arrives exactly", decide(.slot(.f17), mine), .type("ünïcödé ok"))
-        expect("legacy fallback f18", decide(.slot(.f18), mine), .type("ok"))
-
         // Script actions on a fake disk
         let files: [String: File] = [
             "/h/.config/owo/examples/new.sh": .executable,
@@ -410,7 +404,13 @@ enum Tests {
             "/h/bin/tool": .executable,
         ]
         func script(_ path: String) -> Effect {
-            decide(.slot(.f16), World(actions: #"[{"script": "\#(path)"}]"#, folder: "/h/.config/owo", home: "/h", file: { files[$0] ?? .missing }))
+            let escaped = path
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\u{0000}", with: "\\u0000")
+            let toml = "schema_version = 1\n[macros.actions.f16]\nscript = \"\(escaped)\"\n"
+            return decide(.slot(.f16), World(macrosToml: toml, folder: "/h/.config/owo", home: "/h", file: { files[$0] ?? .missing }))
         }
         expect("script: relative from config folder", script("examples/new.sh"), .script(runner: nil, path: "/h/.config/owo/examples/new.sh"))
         expect("script: ~/ resolves to home", script("~/code/exec.sh"), .script(runner: nil, path: "/h/code/exec.sh"))
@@ -428,11 +428,11 @@ enum Tests {
         expect("script: empty path", script(""), nothing)
         expect("script: rejects path traversal", script("../secret.sh"), nothing)
         expect("script: rejects embedded traversal", script("examples/../../secret.sh"), nothing)
-        expect("script: rejects NUL byte", decide(.slot(.f16), World(actions: #"[{"script": "a\u0000b.sh"}]"#, folder: "/h/.config/owo", home: "/h", file: { _ in .executable })), nothing)
-        expect("script: rejects newline in path", decide(.slot(.f16), World(actions: #"[{"script": "a\nb.sh"}]"#, folder: "/h/.config/owo", home: "/h", file: { _ in .executable })), nothing)
+        expect("script: rejects NUL byte", script("a\u{0000}b.sh"), nothing)
+        expect("script: rejects newline in path", script("a\nb.sh"), nothing)
 
         // Missing file message points to ~/.config/owo/macros.toml
-        let missingEffect = decide(.slot(.f16), World(macrosToml: nil, actions: nil))
+        let missingEffect = decide(.slot(.f16), World(macrosToml: nil))
         expect("missing config file", missingEffect, nothing)
         if case .nothing(let reason) = missingEffect {
             expect("missing config message names ~/.config/owo/macros.toml", reason.contains("~/.config/owo/macros.toml"), true)
@@ -441,7 +441,7 @@ enum Tests {
             print("FAIL  missing config message check: expected .nothing")
         }
 
-        // Malformed legacy JSON files
+        // Malformed legacy JSON files are rejected during one-shot migration
         for (name, text) in [
             ("empty file", ""),
             ("not JSON", "yes please"),
@@ -449,10 +449,15 @@ enum Tests {
             ("object instead of a list", #"{"type": "yes"}"#),
             ("just a string", #""yes""#),
         ] {
-            expect("malformed: \(name)", decide(.slot(.f16), World(actions: text)), nothing)
+            if case .failure = migrateLegacyJsonToToml(actionsText: text, hotkeysText: nil) {
+                print("ok    migrateLegacyJsonToToml rejects malformed: \(name)")
+            } else {
+                failed += 1
+                print("FAIL  migrateLegacyJsonToToml should reject malformed: \(name)")
+            }
         }
 
-        // Malformed legacy JSON entries
+        // Malformed legacy JSON entries are rejected during one-shot migration
         for (name, text) in [
             ("number instead of text", #"[{"type": 1}]"#),
             ("unknown key", #"[{"say": "hi"}]"#),
@@ -463,15 +468,13 @@ enum Tests {
             ("null", "[null]"),
             ("empty object", "[{}]"),
         ] {
-            expect("malformed entry: \(name)", decide(.slot(.f16), World(actions: text)), nothing)
+            if case .failure = migrateLegacyJsonToToml(actionsText: text, hotkeysText: nil) {
+                print("ok    migrateLegacyJsonToToml rejects malformed entry: \(name)")
+            } else {
+                failed += 1
+                print("FAIL  migrateLegacyJsonToToml should reject malformed entry: \(name)")
+            }
         }
-
-        // Out of range on legacy JSON
-        let one = World(actions: #"[{"type": "yes"}]"#)
-        expect("only one entry, f16 still works", decide(.slot(.f16), one), .type("yes"))
-        expect("only one entry, f17 does nothing", decide(.slot(.f17), one), nothing)
-        expect("only one entry, f18 does nothing", decide(.slot(.f18), one), nothing)
-        expect("empty list", decide(.slot(.f16), World(actions: "[]")), nothing)
 
         // Legacy JSON migration rewrites all shipped example script paths and preserves custom scripts
         let legacyMixed = "[\n  {\"script\": \"examples/scratch-claude.sh\"},\n  {\"script\": \"examples/new-claude-session.applescript\"},\n  {\"script\": \"scripts/custom.sh\"}\n]\n"
@@ -721,9 +724,14 @@ enum Tests {
             failed += 1
             print("FAIL  macros.toml should return invalidAction for traversal script path")
         }
-        expect("legacy actions.json supports explicit argv array",
-               decide(.slot(.f16), World(actions: #"[{"run": ["say", "owo"]}]"#)),
-               .run(["say", "owo"]))
+        if case .success(let migratedArgvToml) = migrateLegacyJsonToToml(actionsText: #"[{"run": ["say", "owo"]}]"#, hotkeysText: nil) {
+            expect("migrateLegacyJsonToToml supports explicit argv array",
+                   decide(.slot(.f16), World(macrosToml: migratedArgvToml)),
+                   .run(["say", "owo"]))
+        } else {
+            failed += 1
+            print("FAIL  migrateLegacyJsonToToml should support explicit argv array")
+        }
 
         let execBins: Set<String> = ["/usr/bin/say", "/opt/homebrew/bin/jq", "/bin/echo", "/usr/sbin/screencapture"]
         expect("resolveRunProgram resolves bare binary via allowedRunSearchPaths",
@@ -786,9 +794,9 @@ enum Tests {
         expect("migrateLegacyMacrosToml rejects shell metacharacters in legacy run",
                migrateLegacyMacrosToml("schema_version = 1\n[[macros]]\nrun = \"say hi; id\"\n"),
                .failure(.unsupportedEntry(1)))
-        expect("decide rejects shell metacharacters in legacy actions.json run",
-               decide(.slot(.f16), World(actions: #"[{"run": "say hi | cat"}]"#)),
-               nothing)
+        expect("migrateLegacyJsonToToml rejects shell metacharacters in legacy actions.json run",
+               migrateLegacyJsonToToml(actionsText: #"[{"run": "say hi | cat"}]"#, hotkeysText: nil),
+               .failure(.unsupportedEntry(1)))
 
         // Security: classifyScriptFile ownership, symlink, and mode checks
         let uid: UInt32 = 501
@@ -2345,29 +2353,15 @@ enum Tests {
             expect(
                 "deduplicator accepts new brokered config",
                 shouldApplyBrokeredConfigReload(
-                    incomingBlake3: brokered.blake3,
                     incomingConfig: brokered.config,
-                    lastAppliedBlake3: nil,
                     currentConfig: .default
                 ),
                 true
             )
             expect(
-                "deduplicator allows revert to prior blake3 when currentConfig differs",
+                "deduplicator skips identical config",
                 shouldApplyBrokeredConfigReload(
-                    incomingBlake3: brokered.blake3,
                     incomingConfig: brokered.config,
-                    lastAppliedBlake3: cfgBlake3,
-                    currentConfig: .default
-                ),
-                true
-            )
-            expect(
-                "deduplicator skips identical config even with different blake3",
-                shouldApplyBrokeredConfigReload(
-                    incomingBlake3: String(repeating: "b", count: 64),
-                    incomingConfig: brokered.config,
-                    lastAppliedBlake3: cfgBlake3,
                     currentConfig: brokered.config
                 ),
                 false
