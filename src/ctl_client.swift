@@ -493,12 +493,7 @@ final class OwoCtlClient {
                 dst[idx] = UInt8(bitPattern: b)
             }
         }
-        guard let sunPathOffset = MemoryLayout<sockaddr_un>.offset(of: \.sun_path) else {
-            _ = Darwin.close(fd)
-            enterSecurityHalted("couldn't compute sockaddr_un.sun_path offset")
-            return
-        }
-        let addrLen = socklen_t(sunPathOffset + pathBytes.count)
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(fd, sa, addrLen)
