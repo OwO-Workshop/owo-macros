@@ -6,7 +6,6 @@ import AppKit
 let anodizedBlack = CGColor(srgbRed: 16.0 / 255.0, green: 17.0 / 255.0, blue: 19.0 / 255.0, alpha: 1) // #101113
 let satinBrass = CGColor(srgbRed: 200.0 / 255.0, green: 168.0 / 255.0, blue: 107.0 / 255.0, alpha: 1) // #C8A86B
 let warmInk = CGColor(srgbRed: 236.0 / 255.0, green: 234.0 / 255.0, blue: 228.0 / 255.0, alpha: 1) // #ECEAE4
-let mutedInk = CGColor(srgbRed: 140.0 / 255.0, green: 143.0 / 255.0, blue: 150.0 / 255.0, alpha: 1) // #8C8F96
 
 enum IconError: Error, CustomStringConvertible {
     case colorSpaceUnavailable
@@ -73,7 +72,6 @@ func background(_ scale: CGFloat) throws -> Data {
     }
     say("talk. hop. confirm.", 44, 13, .semibold, satinBrass)
     say("drag OwO Macros into Applications - then open it from there", 300, 15, .medium, warmInk)
-    say("blocked the first time? System Settings > Privacy & Security > Open Anyway", 330, 11, .regular, mutedInk)
 
     guard let cgImage = ctx.makeImage() else {
         throw IconError.imageEncodingFailed
