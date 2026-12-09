@@ -579,10 +579,11 @@ final class ControlSocketServer {
                 continue
             }
 
+            let semaphore = self.clientSemaphore
             workerQueue.async { [weak self] in
                 defer {
                     _ = Darwin.close(clientFd)
-                    self?.clientSemaphore.signal()
+                    semaphore.signal()
                 }
                 self?.handleClient(fd: clientFd)
             }
