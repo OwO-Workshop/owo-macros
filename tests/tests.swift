@@ -2449,28 +2449,20 @@ enum Tests {
         expect("owo-component.json display_name is OwO Macros",
                manifest["display_name"] as? String, "OwO Macros")
 
-        let binaryPath = manifest["binary_path"] as? String ?? ""
         expect("owo-component.json binary_path targets Contents/MacOS/OwOMacros",
-               binaryPath, "Contents/MacOS/OwOMacros")
-        expect("owo-component.json binary_path has no traversal",
-               binaryPath.split(separator: "/").contains(".."), false)
+               manifest["binary_path"] as? String, "Contents/MacOS/OwOMacros")
 
         let directSocket = manifest["direct_socket"] as? String ?? ""
         expect("owo-component.json direct_socket matches macrosSocketDisplayPath",
                directSocket, macrosSocketDisplayPath)
         expect("owo-component.json direct_socket fits within 103-byte SUN_LEN",
                directSocket.utf8.count <= 103, true)
-        expect("owo-component.json direct_socket has no traversal",
-               directSocket.split(separator: "/").contains(".."), false)
 
         expect("owo-component.json config_file matches <service_id>.toml",
                manifest["config_file"] as? String, "\(macrosServiceName).toml")
 
-        let configSchemaPath = manifest["config_schema_path"] as? String ?? ""
         expect("owo-component.json config_schema_path targets schemas/macros.schema.json",
-               configSchemaPath, "schemas/macros.schema.json")
-        expect("owo-component.json config_schema_path has no traversal",
-               configSchemaPath.split(separator: "/").contains(".."), false)
+               manifest["config_schema_path"] as? String, "schemas/macros.schema.json")
 
         expect("owo-component.json default_policy_tier is fail-closed off",
                manifest["default_policy_tier"] as? String, "off")
@@ -2489,8 +2481,9 @@ enum Tests {
             let bundleDir = uiSurface["bundle_dir"] as? String ?? ""
             expect("owo-component.json ui_surface.bundle_dir is non-empty without traversal",
                    !bundleDir.isEmpty && !bundleDir.split(separator: "/").contains(".."), true)
-            if let icon = uiSurface["icon"] as? String {
-                expect("owo-component.json ui_surface.icon has no traversal",
+            if let rawIcon = uiSurface["icon"] {
+                let icon = rawIcon as? String ?? ""
+                expect("owo-component.json ui_surface.icon is non-empty string without traversal",
                        !icon.isEmpty && !icon.split(separator: "/").contains(".."), true)
             }
             if let abilitiesSurfaces = buildMacrosAbilityManifest()["surfaces"] as? [[String: Any]],
@@ -2499,6 +2492,9 @@ enum Tests {
                        uiSurface["surface"] as? String, primarySurface["surface"] as? String)
                 expect("owo-component.json ui_surface.title matches AbilityManifest primary title",
                        uiSurface["title"] as? String, primarySurface["title"] as? String)
+            } else {
+                failed += 1
+                print("FAIL  buildMacrosAbilityManifest missing primary surface")
             }
         } else {
             failed += 1
