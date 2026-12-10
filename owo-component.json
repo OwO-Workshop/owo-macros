@@ -8,13 +8,13 @@
   "binary_path": "Contents/MacOS/OwOMacros",
   "direct_socket": "~/Library/Application Support/owo/macros/control.sock",
   "config_file": "macros.toml",
-  "config_schema_path": "schemas/macros.schema.json",
+  "config_schema_path": "schemas/v1/macros.schema.json",
   "ui_surface": {
     "surface": "macros",
     "title": "OwO Macros",
     "description": "Configure macro slots, keypad profile, and F13 Hop hotkey.",
-    "bundle_dir": "builtin",
-    "icon": "owo-macros"
+    "bundle_dir": "ui",
+    "icon": "/icons/owo-macros.svg"
   },
   "default_policy_tier": "allow",
   "purge_metadata": {

@@ -151,7 +151,9 @@ jobs:
           APP="${RUNNER_TEMP}/owo-macros-build/OwO Macros.app"
           test -x "${APP}/Contents/Resources/uninstall.sh"
           test -f "${APP}/Contents/Resources/owo-component.json"
-          test -f "${APP}/Contents/Resources/schemas/macros.schema.json"
+          test -f "${APP}/Contents/Resources/schemas/v1/macros.schema.json"
+          test -f "${APP}/Contents/Resources/ui/bundle-manifest.json"
+          python3 scripts/build-ui-manifest.py --verify "${APP}/Contents/Resources/ui"
           python3 - "${APP}/Contents/Resources" ".owo-spec/schemas/v1/macros.schema.json" <<'PY'
           import json, os, sys
           res_dir, spec_schema_path = sys.argv[1], sys.argv[2]

@@ -49,7 +49,7 @@ type = "no"
 
 ## One-CLI, Component Manifest & Dual-Stack IPC
 
-OwO Macros installs at `/Applications/OwO Macros.app`, ships a code-signed drop-in `owo-component.json` manifest (plus bundled `schemas/macros.schema.json`), and installs zero `$PATH` CLI binaries. All CLI, UI, and MCP entrypoints live under the One Master CLI (`owo`):
+OwO Macros installs at `/Applications/OwO Macros.app`, ships a code-signed drop-in `owo-component.json` manifest (plus bundled `schemas/v1/macros.schema.json` and `ui/` WebView surface), and installs zero `$PATH` CLI binaries. All CLI, UI, and MCP entrypoints live under the One Master CLI (`owo`):
 
 - **CLI:** `owo macros <action>` (dispatched over `owod.sock` via `owo-ctl/v1`)
 - **UI:** `owo ui macros` (and `owo ui macros/setup` on interactive first run)

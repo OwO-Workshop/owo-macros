@@ -61,6 +61,9 @@ jobs:
           file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns" | grep -q "Mac OS X icon"
           test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
           test -x "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/uninstall.sh"
+          test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/schemas/v1/macros.schema.json"
+          test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/ui/bundle-manifest.json"
+          python3 scripts/build-ui-manifest.py --verify "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/ui"
           python3 - "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources" ".owo-spec/schemas/v1/macros.schema.json" <<'PY'
           import json, os, sys
           res_dir, spec_schema_path = sys.argv[1], sys.argv[2]
@@ -88,9 +91,9 @@ jobs:
       - name: Verify headless, zero-network, legacy-reference, and privacy gates
         run: |
           ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
-          ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh scripts/ examples/
-          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml owo-component.json scripts/ examples/ | grep -v -E "migrate|legacy|retire"
+          ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh scripts/ examples/ ui/
+          ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml owo-component.json scripts/ examples/ ui/ | grep -v -E "migrate|legacy|retire"
           ! grep -rnE '"/bin/sh"|"/usr/bin/env"' src/
           ! grep -rnE "try!|as!|\)!" src/
           swiftc -typecheck -swift-version 5 -target arm64-apple-macos15.0 src/icon.swift
-          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ install.sh owo-component.json README.md AGENTS.md
+          ! grep -rnE "/Users/[^/]+|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." src/ tests/ scripts/ examples/ ui/ install.sh owo-component.json README.md AGENTS.md

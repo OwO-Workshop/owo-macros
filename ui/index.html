@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en" data-owo-theme="owo_brass" data-owo-surface="macros">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'">
+  <meta name="color-scheme" content="dark">
+  <meta name="owo-token" content="">
+  <title>OwO Macros</title>
+  <link rel="icon" href="/macros/icons/owo-macros.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/tokens/tokens.css">
+  <link rel="stylesheet" href="/themes/themes.css">
+  <link rel="stylesheet" href="/ui-kit/owo-ui.css">
+  <link rel="stylesheet" href="/macros/macros.css">
+  <script src="/ui-kit/owo-ui.js" defer></script>
+  <script src="/macros/macros.js" defer></script>
+</head>
+<body>
+  <div class="owo-shell owo-shell--no-sidebar">
+    <header class="owo-topbar">
+      <div class="owo-topbar-title">
+        <div class="owo-segmented macros-subtabs" role="tablist" aria-label="OwO Macros sections">
+          <button id="tab-keymap" type="button" class="owo-segment is-active" role="tab" aria-selected="true" data-tab="keymap">Keymap &amp; Actions</button>
+          <button id="tab-setup" type="button" class="owo-segment" role="tab" aria-selected="false" data-tab="setup">Setup &amp; Permissions</button>
+        </div>
+      </div>
+      <div class="owo-topbar-actions">
+        <span id="macros-status-pill" class="owo-pill owo-pill--idle">Connecting</span>
+        <label class="owo-sr-only" for="macros-theme-select">Theme</label>
+        <select id="macros-theme-select" class="owo-select owo-select--inline macros-theme-select" aria-label="Theme preset">
+          <option value="owo_brass">OwO Brass</option>
+          <option value="midnight">Midnight</option>
+          <option value="nord">Nord</option>
+          <option value="gruvbox">Gruvbox</option>
+          <option value="catppuccin">Catppuccin</option>
+          <option value="tokyo_night">Tokyo Night</option>
+          <option value="monochrome_dark">Monochrome Dark</option>
+          <option value="slate_light">Slate Light</option>
+          <option value="monochrome_light">Monochrome Light</option>
+        </select>
+        <button id="macros-refresh-btn" type="button" class="owo-btn owo-btn-sm">Refresh</button>
+      </div>
+    </header>
+
+    <main id="macros-main" class="owo-main owo-main--narrow" aria-live="polite"></main>
+    <div id="macros-approval-host" class="macros-approval-host" aria-live="polite"></div>
+  </div>
+</body>
+</html>

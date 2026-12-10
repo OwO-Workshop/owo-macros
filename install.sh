@@ -94,11 +94,15 @@ build() {
     ensure_build_dir
     say "building $NAME for Apple Silicon (arm64-apple-macos15.0)"
     rm -rf -- "$BUILT" "$BUILD/AppIcon.iconset"
-    mkdir -p -- "$BUILT/Contents/MacOS" "$BUILT/Contents/Resources" "$BUILT/Contents/Resources/schemas"
+    mkdir -p -- "$BUILT/Contents/MacOS" "$BUILT/Contents/Resources" "$BUILT/Contents/Resources/schemas/v1" "$BUILT/Contents/Resources/ui/icons"
     cp -- Info.plist "$BUILT/Contents/Info.plist"
     cp -- macros.toml "$BUILT/Contents/Resources/macros.toml"
     cp -- owo-component.json "$BUILT/Contents/Resources/owo-component.json"
-    cp -- .owo-spec/schemas/v1/macros.schema.json "$BUILT/Contents/Resources/schemas/macros.schema.json"
+    cp -- .owo-spec/schemas/v1/macros.schema.json "$BUILT/Contents/Resources/schemas/v1/macros.schema.json"
+    cp -- ui/index.html ui/macros.css ui/macros.js "$BUILT/Contents/Resources/ui/"
+    cp -- ui/icons/owo-macros.svg "$BUILT/Contents/Resources/ui/icons/owo-macros.svg"
+    python3 scripts/build-ui-manifest.py "$BUILT/Contents/Resources/ui" "$VERSION"
+    python3 scripts/build-ui-manifest.py --verify "$BUILT/Contents/Resources/ui"
     cp -- scripts/uninstall.sh "$BUILT/Contents/Resources/uninstall.sh"
     chmod -- 755 "$BUILT/Contents/Resources/uninstall.sh"
     cp -R -- examples "$BUILT/Contents/Resources/"
@@ -337,6 +341,9 @@ run_tests() {
     swiftc -swift-version 5 -target arm64-apple-macos15.0 \
         src/core.swift src/rpc_core.swift src/ctl_core.swift src/rpc_server.swift src/ctl_client.swift tests/ipc_tests.swift -o "$CLEANUP_TEST_DIR/ipc_tests"
     "$CLEANUP_TEST_DIR/ipc_tests" "$CLEANUP_IPC_DIR"
+    if command -v node >/dev/null 2>&1; then
+        node --test ui/tests/macros.test.mjs
+    fi
     cleanup_tests
     trap - EXIT INT TERM
 }

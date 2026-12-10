@@ -1,0 +1,420 @@
+/* OwO Macros — Interactive Local WebView Surface (owo ui macros)
+ * Built strictly on .owo-spec tokens.css, themes.css, and owo-ui.css.
+ * Zero external URLs, zero inline styles, responsive from 600px split-pane to 1280px+ desktop. */
+
+html,
+body {
+  overflow-x: hidden;
+}
+
+.owo-shell--no-sidebar {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.owo-topbar {
+  gap: var(--owo-space-3, 12px);
+  min-width: 0;
+}
+
+.owo-topbar-title {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.owo-topbar-actions {
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.macros-subtabs {
+  max-width: 100%;
+}
+
+.macros-theme-select {
+  max-width: 150px;
+}
+
+.owo-main--narrow {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+/* Action button hit targets: >= 28px across all compact and icon buttons */
+.owo-btn,
+.owo-btn-sm,
+.owo-btn-icon,
+.owo-segment {
+  min-height: var(--owo-control-height-sm, 28px);
+}
+
+.owo-btn-sm {
+  padding: 4px 10px;
+}
+
+.owo-btn-icon {
+  min-width: var(--owo-control-height-sm, 28px);
+  padding: 0 6px;
+}
+
+/* Machined <kbd> keycap primitive */
+.owo-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border-radius: var(--owo-radius-sm, 4px);
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--owo-text-primary);
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-strong);
+  border-bottom: 3px solid var(--owo-keycap-skirt, #5e5e5e);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact action-kind tags (TYPE, RUN, SCRIPT) */
+.owo-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: var(--owo-radius-sm, 4px);
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-secondary);
+}
+
+.owo-kind-tag--type {
+  color: var(--owo-accent-text);
+  border-color: rgb(var(--owo-accent-text-rgb) / 0.4);
+}
+
+.owo-kind-tag--run {
+  color: var(--owo-state-thinking);
+  border-color: rgb(var(--owo-state-thinking-rgb) / 0.4);
+}
+
+.owo-kind-tag--script {
+  color: var(--owo-state-happy);
+  border-color: rgb(var(--owo-state-happy-rgb) / 0.4);
+}
+
+.owo-kind-tag--empty {
+  color: var(--owo-text-muted);
+}
+
+/* Card 1: Proportional Keypad Grid */
+.owo-keypad-grid {
+  display: grid;
+  gap: var(--owo-space-3, 12px);
+  min-width: 0;
+}
+
+.owo-keypad-grid--owo-pad {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.owo-keypad-grid--wooting-uwu {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.owo-keypad-grid--custom {
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+}
+
+.owo-keycap-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--owo-space-2, 8px);
+  padding: var(--owo-space-3, 12px);
+  min-width: 0;
+  min-height: 92px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  border-bottom: 3px solid var(--owo-keycap-skirt, #5e5e5e);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.owo-keycap-tile:hover {
+  border-color: var(--owo-border-strong);
+  background: var(--owo-bg-panel);
+}
+
+.owo-keycap-tile.is-selected {
+  border-color: var(--owo-accent-text);
+  border-bottom-color: var(--owo-accent-text);
+  box-shadow: 0 0 0 1px rgb(var(--owo-accent-text-rgb) / 0.45);
+  background: var(--owo-bg-panel);
+}
+
+.owo-keycap-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  min-width: 0;
+}
+
+.owo-keycap-slot-id {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: var(--owo-font-mono-min, 11.5px);
+  color: var(--owo-text-muted);
+}
+
+.owo-keycap-label {
+  font-weight: 600;
+  font-size: var(--owo-font-body, 13px);
+  color: var(--owo-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.owo-keycap-summary {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: var(--owo-font-mono-min, 11.5px);
+  color: var(--owo-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Collapsible inactive bindings disclosure */
+.macros-inactive-disclosure {
+  margin-top: var(--owo-space-3, 12px);
+  padding: var(--owo-space-2, 8px) var(--owo-space-3, 12px);
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+}
+
+.macros-inactive-disclosure summary {
+  cursor: pointer;
+  font-size: var(--owo-font-body, 13px);
+  color: var(--owo-text-secondary);
+  user-select: none;
+}
+
+.macros-inactive-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2, 8px);
+  margin-top: var(--owo-space-2, 8px);
+}
+
+.macros-inactive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  padding: 6px 8px;
+  border-radius: var(--owo-radius-sm, 4px);
+  border: 1px solid var(--owo-border-subtle);
+  min-width: 0;
+}
+
+/* Card 2: Slot Action Editor */
+.macros-counter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+}
+
+.macros-char-counter {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: var(--owo-font-mono-min, 11.5px);
+  color: var(--owo-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.macros-char-counter.is-over {
+  color: var(--owo-state-alert);
+}
+
+.owo-argv-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2, 8px);
+}
+
+.owo-argv-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  gap: var(--owo-space-2, 8px);
+  align-items: center;
+}
+
+.owo-argv-index {
+  font-family: var(--owo-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: var(--owo-font-mono-min, 11.5px);
+  color: var(--owo-text-muted);
+  text-align: right;
+}
+
+/* Card 3: F13 Hop Routing 2-column balanced form grid */
+.owo-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--owo-space-4, 16px);
+  min-width: 0;
+}
+
+.owo-form-grid-full {
+  grid-column: 1 / -1;
+}
+
+.macros-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-3, 12px);
+  min-height: var(--owo-control-height, 36px);
+  padding: 0 var(--owo-space-3, 12px);
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+}
+
+.macros-toggle-input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--owo-accent-text);
+  cursor: pointer;
+}
+
+.owo-terminal-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2, 8px);
+}
+
+.owo-terminal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  padding: 6px 10px;
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  min-width: 0;
+}
+
+.owo-terminal-label {
+  display: flex;
+  align-items: center;
+  gap: var(--owo-space-2, 8px);
+  min-width: 0;
+}
+
+.owo-terminal-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--owo-space-1, 4px);
+  flex-shrink: 0;
+}
+
+/* Card 4: TCC Permissions & Daemon Health */
+.macros-tcc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--owo-space-3, 12px);
+  padding: var(--owo-space-3, 12px);
+  border-radius: var(--owo-radius-md, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+}
+
+.macros-tcc-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.macros-tcc-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--owo-space-2, 8px);
+}
+
+.macros-approval-host {
+  position: relative;
+}
+
+.macros-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--owo-space-2, 8px);
+  width: 100%;
+}
+
+.macros-card-actions-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--owo-space-2, 8px);
+}
+
+.macros-inline-warn {
+  margin-top: var(--owo-space-2, 8px);
+}
+
+/* Responsive collapse for narrow OwO Mux split-pane (600x720) */
+@media (max-width: 720px) {
+  .owo-topbar {
+    height: auto;
+    min-height: var(--owo-topbar-height, 52px);
+    padding: var(--owo-space-2, 8px) var(--owo-space-3, 12px);
+    flex-wrap: wrap;
+  }
+
+  .owo-topbar-actions {
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .owo-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .owo-keypad-grid--owo-pad,
+  .owo-keypad-grid--wooting-uwu {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .owo-kv-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}
+
+@media (max-width: 480px) {
+  .owo-keypad-grid--owo-pad,
+  .owo-keypad-grid--wooting-uwu,
+  .owo-keypad-grid--custom {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

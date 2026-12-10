@@ -1,0 +1,58 @@
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="OwO Macros">
+  <defs>
+    <linearGradient id="macros-chassis-bg" x1="28" y1="24" x2="228" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#A8A8A8"/>
+      <stop offset="0.52" stop-color="#949494"/>
+      <stop offset="1" stop-color="#6F6F6F"/>
+    </linearGradient>
+    <linearGradient id="macros-chassis-sheen" x1="128" y1="24" x2="128" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#101113" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="macros-brass-bar" x1="56" y1="208" x2="200" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#B08D4F"/>
+      <stop offset="0.5" stop-color="#C8A86B"/>
+      <stop offset="1" stop-color="#DEC084"/>
+    </linearGradient>
+    <linearGradient id="macros-keycap-top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E8E6E0"/>
+      <stop offset="1" stop-color="#C7C5BE"/>
+    </linearGradient>
+  </defs>
+
+  <g id="owo-macros-icon">
+    <g id="chassis">
+      <rect x="24" y="24" width="208" height="208" rx="48" fill="url(#macros-chassis-bg)"/>
+      <rect x="24" y="24" width="208" height="208" rx="48" fill="url(#macros-chassis-sheen)"/>
+      <rect x="26.5" y="26.5" width="203" height="203" rx="45.5" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="5"/>
+    </g>
+
+    <g id="owo-face">
+      <rect x="86" y="70" width="20" height="36" rx="10" fill="#17191D"/>
+      <rect x="150" y="70" width="20" height="36" rx="10" fill="#17191D"/>
+      <path d="M106 118C113.3 133 120.7 133.6 128 120C135.3 133.6 142.7 133 150 118" stroke="#17191D" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <g id="xda-keycaps">
+      <!-- Left 3D XDA keycap -->
+      <rect x="56" y="152" width="42" height="40" rx="10" fill="#5E5E5E"/>
+      <rect x="58" y="148" width="38" height="32" rx="8" fill="url(#macros-keycap-top)" stroke="#17191D" stroke-opacity="0.18" stroke-width="2"/>
+      <rect x="65" y="156" width="24" height="16" rx="4" fill="#17191D" fill-opacity="0.1"/>
+
+      <!-- Center 3D XDA keycap -->
+      <rect x="107" y="152" width="42" height="40" rx="10" fill="#5E5E5E"/>
+      <rect x="109" y="148" width="38" height="32" rx="8" fill="url(#macros-keycap-top)" stroke="#17191D" stroke-opacity="0.18" stroke-width="2"/>
+      <rect x="116" y="156" width="24" height="16" rx="4" fill="#17191D" fill-opacity="0.1"/>
+
+      <!-- Right 3D XDA keycap -->
+      <rect x="158" y="152" width="42" height="40" rx="10" fill="#5E5E5E"/>
+      <rect x="160" y="148" width="38" height="32" rx="8" fill="url(#macros-keycap-top)" stroke="#17191D" stroke-opacity="0.18" stroke-width="2"/>
+      <rect x="167" y="156" width="24" height="16" rx="4" fill="#17191D" fill-opacity="0.1"/>
+    </g>
+
+    <g id="brass-accent">
+      <rect x="56" y="202" width="144" height="10" rx="5" fill="url(#macros-brass-bar)"/>
+    </g>
+  </g>
+</svg>
