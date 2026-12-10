@@ -383,12 +383,21 @@ private func parsePolicyTomlString(_ raw: String) -> String? {
     return nil
 }
 
+/// Returns whether a service slug matches the `mcp-policy.schema.json` `services.*` key contract (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+private func isValidPolicyServiceSlug(_ name: String) -> Bool {
+    guard let first = name.unicodeScalars.first, name.unicodeScalars.count <= 32 else {
+        return false
+    }
+    let isAlnum: (UnicodeScalar) -> Bool = { ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") }
+    guard isAlnum(first) else { return false }
+    return name.unicodeScalars.allSatisfy { isAlnum($0) || $0 == "-" || $0 == "_" }
+}
+
 /// Returns whether a TOML table header belongs to the `mcp-policy.schema.json` root surface.
 private func isAllowedPolicySection(_ section: String) -> Bool {
     if section == "services" || section == "profiles" || section == "audit" { return true }
     if section.hasPrefix("services.") {
-        let name = String(section.dropFirst("services.".count))
-        return ["control", "mux", "speak", "hardware", "macros", "print", "maker", "config", "harness"].contains(name)
+        return isValidPolicyServiceSlug(String(section.dropFirst("services.".count)))
     }
     if section.hasPrefix("profiles.") {
         let rest = String(section.dropFirst("profiles.".count))

@@ -1021,6 +1021,117 @@ enum Tests {
                mode = "allow"
                """)).tier, .off)
 
+        // 2b. Generic [services.<slug>] sections (issue #55 / mcp-policy.schema.json)
+        let withRoomSibling = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "off"
+        [services.room]
+        mode = "read-only"
+        allow_guests = false
+        [services.macros]
+        mode = "allow"
+        """))
+        expect("mcp-policy.toml with [services.room] alongside [services.macros] parses as allow",
+               withRoomSibling.tier, .allow)
+        expect("mcp-policy.toml with [services.room] has nil error reason",
+               withRoomSibling.reason, nil)
+
+        let withFutureSlugs = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "off"
+        [services.pixel]
+        mode = "prompt-user"
+        [services.new-svc]
+        mode = "allow"
+        tags = [
+          "alpha",
+          "beta",
+        ]
+        [services.svc_2]
+        mode = "off"
+        [services.a1234567890123456789012345678901]
+        mode = "read-only"
+        [services.macros]
+        mode = "read-only"
+        """))
+        expect("mcp-policy.toml with future generic service slugs (32-char max) parses as configured",
+               withFutureSlugs.tier, .readOnly)
+
+        expect("empty service slug [services.] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("invalid service slug [services.Bad_Slug!] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.Bad_Slug!]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("leading-hyphen service slug [services.-room] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.-room]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("path-traversal service slug [services.../etc] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.../etc]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("nested service table [services.room.sub] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.room.sub]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("33-char service slug exceeds schema maxLength and fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.a12345678901234567890123456789012]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("duplicate [services.room] section fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.room]
+               mode = "off"
+               [services.room]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("malformed TOML line inside [services.room] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.room]
+               not_a_key_value_pair
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+
         // 3. Framing & malformed payload handling
         func expectFrameErr(_ label: String, _ data: Data, _ want: RpcFrameError) {
             if case .failure(let got) = parseRpcRequestFrame(data) {
@@ -3030,6 +3141,9 @@ enum Tests {
             ("services.macros missing mode", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nallow_unapproved_writes = true\n"),
             ("NUL byte in mode", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\0\"\n"),
             ("missing default_action", "schema_version = 1\n[services.macros]\nmode = \"allow\"\n"),
+            ("invalid service slug uppercase+punct", "schema_version = 1\ndefault_action = \"allow\"\n[services.Bad_Slug!]\nmode = \"allow\"\n[services.macros]\nmode = \"allow\"\n"),
+            ("invalid service slug path traversal", "schema_version = 1\ndefault_action = \"allow\"\n[services.../passwd]\nmode = \"allow\"\n[services.macros]\nmode = \"allow\"\n"),
+            ("invalid service slug whitespace", "schema_version = 1\ndefault_action = \"allow\"\n[services.room evil]\nmode = \"allow\"\n[services.macros]\nmode = \"allow\"\n"),
         ]
         for (label, raw) in adversarialPolicies {
             let evaluated = evaluateMacrosMcpPolicy(.loaded(raw))
