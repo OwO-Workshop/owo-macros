@@ -1073,46 +1073,7 @@ enum IpcTests {
                       "live AF_UNIX: opt-in mode = deny blocks get_status with -32003")
             }
 
-            // 5f. Multi-service mcp-policy.toml with [services.room] + generic slug resolves [services.macros] accurately; invalid slug fails closed
-            let multiServiceToml = """
-            schema_version = 1
-            default_action = "off"
-            [services.room]
-            mode = "read-only"
-            [services.new-svc]
-            mode = "prompt-user"
-            [services.macros]
-            mode = "allow"
-            allow_unapproved_writes = false
-            allow_unapproved_exec = true
-            """
-            if writeTestFile(multiServiceToml, to: policyPath, label: "5f multi-service policy with room") {
-                let msStatus = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
-                check(toolPayload(msStatus)?["service"] as? String == "macros",
-                      "live AF_UNIX: multi-service policy with [services.room] allows get_status")
-                let msProfile = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"owo-pad"}}}"#)
-                check(toolPayload(msProfile)?["status"] as? String == "approval_required",
-                      "live AF_UNIX: multi-service policy with [services.room] preserves services.macros write gate")
-                let msRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#)
-                check(toolPayload(msRun)?["status"] as? String == "executed",
-                      "live AF_UNIX: multi-service policy with [services.room] preserves services.macros direct exec")
-            }
-
-            let badSlugToml = """
-            schema_version = 1
-            default_action = "allow"
-            [services.Bad_Slug!]
-            mode = "allow"
-            [services.macros]
-            mode = "allow"
-            """
-            if writeTestFile(badSlugToml, to: policyPath, label: "5f invalid service slug policy") {
-                let badSlugResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
-                check(rpcErrCode(badSlugResp) == Int64(rpcErrorPolicyDenied),
-                      "live AF_UNIX: invalid service slug [services.Bad_Slug!] fails closed with -32003")
-            }
-
-            // 5g. Fail-closed on world-readable (0644), malformed, and symlinked mcp-policy.toml
+            // 5f. Fail-closed on world-readable (0644), malformed, and symlinked mcp-policy.toml
             let allowToml = """
             schema_version = 1
             default_action = "allow"
@@ -1139,6 +1100,46 @@ enum IpcTests {
                 let symlinkResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
                 check(rpcErrCode(symlinkResp) == Int64(rpcErrorPolicyDenied),
                       "live AF_UNIX: symlinked mcp-policy.toml fails closed with -32003")
+                check(unlink(policyPath) == 0, "5f cleanup: unlink symlink policyPath succeeded")
+            }
+
+            // 5g. Multi-service mcp-policy.toml with [services.room] + generic slug resolves [services.macros] accurately; invalid slug fails closed
+            let multiServiceToml = """
+            schema_version = 1
+            default_action = "off"
+            [services.room]
+            mode = "read-only"
+            [services.new-svc]
+            mode = "prompt-user"
+            [services.macros]
+            mode = "allow"
+            allow_unapproved_writes = false
+            allow_unapproved_exec = true
+            """
+            if writeTestFile(multiServiceToml, to: policyPath, label: "5g multi-service policy with room") {
+                let msStatus = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
+                check(toolPayload(msStatus)?["service"] as? String == "macros",
+                      "live AF_UNIX: multi-service policy with [services.room] allows get_status")
+                let msProfile = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"owo-pad"}}}"#)
+                check(toolPayload(msProfile)?["status"] as? String == "approval_required",
+                      "live AF_UNIX: multi-service policy with [services.room] preserves services.macros write gate")
+                let msRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#)
+                check(toolPayload(msRun)?["status"] as? String == "executed",
+                      "live AF_UNIX: multi-service policy with [services.room] preserves services.macros direct exec")
+            }
+
+            let badSlugToml = """
+            schema_version = 1
+            default_action = "allow"
+            [services.Bad_Slug!]
+            mode = "allow"
+            [services.macros]
+            mode = "allow"
+            """
+            if writeTestFile(badSlugToml, to: policyPath, label: "5g invalid service slug policy") {
+                let badSlugResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
+                check(rpcErrCode(badSlugResp) == Int64(rpcErrorPolicyDenied),
+                      "live AF_UNIX: invalid service slug [services.Bad_Slug!] fails closed with -32003")
             }
         }
 

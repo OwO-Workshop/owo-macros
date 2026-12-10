@@ -242,7 +242,7 @@ private func matchesAsciiRegex(_ value: String, pattern: String) -> Bool {
     return range.lowerBound == value.startIndex && range.upperBound == value.endIndex
 }
 
-private func isValidServiceId(_ value: String) -> Bool {
+func isValidServiceId(_ value: String) -> Bool {
     matchesAsciiRegex(value, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$")
 }
 
