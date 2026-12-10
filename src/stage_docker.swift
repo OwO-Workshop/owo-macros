@@ -22,8 +22,8 @@ private func printDockWindowUsage() {
 }
 
 /// Emits a structured JSONL error event for `dock-window`.
-private func writeStageError(_ message: String, sessionId: String? = nil) {
-    owoLog(.error, target: "macros::stage_docker", event: "dock_window.error", sessionId: sessionId, fields: ["reason": message])
+private func writeStageError(_ message: String) {
+    owoLog(.error, target: "macros::stage_docker", event: "dock_window.error", fields: ["reason": message])
 }
 
 /// Checks whether `pid` is currently alive (or owned by another UID with `EPERM`).

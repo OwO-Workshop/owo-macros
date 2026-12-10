@@ -1408,8 +1408,7 @@ let ctlClient = OwoCtlClient(
         stopAllDaemonSubsystems()
         exit(0)
     },
-    nextApprovalId: generateApprovalCardId,
-    logMessage: { _ in }
+    nextApprovalId: generateApprovalCardId
 )
 ctlClient.start()
 owoCtlClient = ctlClient

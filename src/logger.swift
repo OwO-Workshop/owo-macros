@@ -1,7 +1,8 @@
 // Standardized structured JSONL logger for OwO Macros (policies/logging.md, ADR-0002).
-// Foundation + Darwin only; zero network APIs, zero force unwraps, fail-closed 0700/0600 O_NOFOLLOW sink.
+// Foundation + Darwin + os.Logger only; zero network APIs, zero force unwraps, fail-closed 0700/0600 O_NOFOLLOW + flock sink.
 import Darwin
 import Foundation
+import os
 
 let owoLogRedacted = "[REDACTED]"
 let owoLogDefaultMaxFileMb = 10
@@ -12,17 +13,13 @@ let owoLogMinMaxRotatedFiles = 1
 let owoLogMaxMaxRotatedFiles = 32
 private let owoTomlMaxBytes = 262_144
 
-enum OwoLogLevel: Int, Comparable, Equatable {
+enum OwoLogLevel: Int, Equatable {
     case trace = 0
     case debug = 1
     case info = 2
     case warn = 3
     case error = 4
     case off = 5
-
-    static func < (lhs: OwoLogLevel, rhs: OwoLogLevel) -> Bool {
-        lhs.rawValue < rhs.rawValue
-    }
 
     var rawName: String {
         switch self {
@@ -97,24 +94,20 @@ func parseOwoLogEnv(_ raw: String, service: String) -> OwoLogLevel? {
     return specific ?? fallback
 }
 
-/// Resolves effective level: `OWO_LOG` > `logging.services.<service>` > `logging.level` > `info`.
-func resolveEffectiveLogLevel(service: String, envRaw: String?, config: OwoLoggingConfig) -> OwoLogLevel {
-    if let envRaw, let envLevel = parseOwoLogEnv(envRaw, service: service) {
-        return envLevel
-    }
-    return config.level(for: service)
-}
-
 private func stripTomlCommentAndQuotes(_ raw: String) -> String {
     var out = ""
-    var inQuotes = false
+    var quoteChar: Character? = nil
     for ch in raw {
-        if ch == "\"" {
-            inQuotes.toggle()
-            continue
+        if let q = quoteChar {
+            if ch == q { quoteChar = nil; continue }
+            out.append(ch)
+        } else if ch == "\"" || ch == "'" {
+            quoteChar = ch
+        } else if ch == "#" {
+            break
+        } else {
+            out.append(ch)
         }
-        if ch == "#" && !inQuotes { break }
-        out.append(ch)
     }
     return out.trimmingCharacters(in: .whitespacesAndNewlines)
 }
@@ -168,12 +161,24 @@ func parseOwoTomlLogging(_ toml: String) -> OwoLoggingConfig {
     )
 }
 
+private func strictJsonInt(_ raw: Any?) -> Int? {
+    guard let num = raw as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID() else {
+        return nil
+    }
+    let d = num.doubleValue
+    guard d.isFinite, d == d.rounded(.towardZero), d >= Double(Int.min), d <= Double(Int.max) else {
+        return nil
+    }
+    return num.intValue
+}
+
 /// Extracts `[logging]` settings from an `owod` `config.get` (`owo.toml`) JSON payload.
 func parseOwoCtlLoggingConfig(_ configObj: [String: Any]) -> OwoLoggingConfig {
     guard let logging = configObj["logging"] as? [String: Any] else { return .default }
     let level = (logging["level"] as? String).flatMap(OwoLogLevel.parse) ?? .info
-    let maxFileMb = (logging["max_file_mb"] as? NSNumber)?.intValue ?? owoLogDefaultMaxFileMb
-    let maxRotated = (logging["max_rotated_files"] as? NSNumber)?.intValue ?? owoLogDefaultMaxRotatedFiles
+    let maxFileMb = strictJsonInt(logging["max_file_mb"]) ?? owoLogDefaultMaxFileMb
+    let maxRotated = strictJsonInt(logging["max_rotated_files"]) ?? owoLogDefaultMaxRotatedFiles
     var serviceLevels: [String: OwoLogLevel] = [:]
     if let services = logging["services"] as? [String: Any] {
         for (svc, rawVal) in services {
@@ -197,8 +202,9 @@ private let sensitiveLogKeyNeedles = [
 ]
 
 private let sensitiveLogValueNeedles = [
-    "-----BEGIN ", "ghp_", "gho_", "sk-ant-", "sk-proj-",
-    "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "Bearer ",
+    "-----begin ", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+    "bearer ", "x-owo-token",
 ]
 
 private func isSensitiveLogKey(_ key: String) -> Bool {
@@ -207,7 +213,8 @@ private func isSensitiveLogKey(_ key: String) -> Bool {
 }
 
 private func isSensitiveLogValue(_ val: String) -> Bool {
-    sensitiveLogValueNeedles.contains { val.contains($0) }
+    let lower = val.lowercased()
+    return sensitiveLogValueNeedles.contains { lower.contains($0) }
 }
 
 private func redactLogValue(_ value: Any) -> Any {
@@ -221,14 +228,12 @@ private func redactLogValue(_ value: Any) -> Any {
         return arr.map(redactLogValue)
     }
     if let num = value as? NSNumber {
-        // Reject non-finite floats which cause JSONSerialization to throw NSInvalidArgumentException.
         let d = num.doubleValue
         return d.isFinite ? num : String(describing: d)
     }
     if value is NSNull {
         return value
     }
-    // Coerce any other Swift struct/optional/enum to a JSON-safe string (and scrub sensitive substrings).
     let desc = String(describing: value)
     return isSensitiveLogValue(desc) ? owoLogRedacted : desc
 }
@@ -297,7 +302,6 @@ func formatOwoLogRecordLine(
     target: String,
     event: String,
     sessionId: String? = nil,
-    requestId: String? = nil,
     fields: [String: Any] = [:]
 ) throws -> String {
     var record: [String: Any] = [
@@ -308,8 +312,9 @@ func formatOwoLogRecordLine(
         "event": event,
         "fields": redactLogFields(fields),
     ]
-    if let sessionId, !sessionId.isEmpty { record["session_id"] = sessionId }
-    if let requestId, !requestId.isEmpty { record["request_id"] = requestId }
+    if let sessionId, !sessionId.isEmpty {
+        record["session_id"] = isSensitiveLogValue(sessionId) ? owoLogRedacted : sessionId
+    }
     guard JSONSerialization.isValidJSONObject(record) else {
         throw OwoLogError.serializationFailed
     }
@@ -322,13 +327,13 @@ func formatOwoLogRecordLine(
 }
 
 final class OwoLogger {
-    static let shared = OwoLogger(service: "macros")
+    static var shared = OwoLogger(service: "macros")
 
     private let lock = NSLock()
     private let service: String
-    private var logDir: String
+    private let logDir: String
     private var configuredLevel: OwoLogLevel
-    private var envOverride: OwoLogLevel?
+    private let envOverride: OwoLogLevel?
     private var maxFileBytes: UInt64
     private var maxRotatedFiles: Int
     private var didWarnSinkFailure = false
@@ -348,22 +353,12 @@ final class OwoLogger {
         self.maxRotatedFiles = config.maxRotatedFiles
     }
 
-    var logPath: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return logDir + "/\(service).jsonl"
-    }
+    var logPath: String { logDir + "/\(service).jsonl" }
 
     var effectiveLevel: OwoLogLevel {
         lock.lock()
         defer { lock.unlock() }
         return envOverride ?? configuredLevel
-    }
-
-    func setLevel(_ level: OwoLogLevel) {
-        lock.lock()
-        configuredLevel = level
-        lock.unlock()
     }
 
     func applyConfig(_ config: OwoLoggingConfig) {
@@ -374,27 +369,11 @@ final class OwoLogger {
         lock.unlock()
     }
 
-    func reconfigureForTesting(
-        logDir: String,
-        config: OwoLoggingConfig = .default,
-        envRaw: String? = nil,
-        maxFileBytesOverride: UInt64? = nil
-    ) {
-        lock.lock()
-        self.logDir = logDir
-        self.configuredLevel = config.level(for: service)
-        self.envOverride = envRaw.flatMap { parseOwoLogEnv($0, service: service) }
-        self.maxFileBytes = max(1, maxFileBytesOverride ?? UInt64(config.maxFileMb) * 1024 * 1024)
-        self.maxRotatedFiles = config.maxRotatedFiles
-        self.didWarnSinkFailure = false
-        lock.unlock()
-    }
-
     func isEnabled(_ level: OwoLogLevel) -> Bool {
         effectiveLevel.allows(level)
     }
 
-    /// Reads `~/.config/owo/owo.toml` with fail-closed `O_NOFOLLOW` + parent `0700` verification and applies `[logging]`.
+    /// Reads `~/.config/owo/owo.toml` with fail-closed `O_NOFOLLOW` + owner/mode checks and applies `[logging]`.
     func loadDiskOwoTomlConfig(at path: String = NSString(string: "~/.config/owo/owo.toml").expandingTildeInPath) {
         let parent = (path as NSString).deletingLastPathComponent
         var parentSt = stat()
@@ -405,12 +384,16 @@ final class OwoLogger {
             return
         }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return }
+        if fd < 0 {
+            if errno == ENOENT { applyConfig(.default) }
+            return
+        }
         defer { _ = Darwin.close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_uid == geteuid(),
+              (st.st_mode & 0o022) == 0,
               st.st_size >= 0,
               Int(st.st_size) <= owoTomlMaxBytes else {
             return
@@ -433,7 +416,6 @@ final class OwoLogger {
         target: String,
         event: String,
         sessionId: String? = nil,
-        requestId: String? = nil,
         fields: [String: Any] = [:]
     ) -> Result<Void, Error> {
         guard isEnabled(level) else { return .success(()) }
@@ -446,27 +428,49 @@ final class OwoLogger {
                 target: target,
                 event: event,
                 sessionId: sessionId,
-                requestId: requestId,
                 fields: fields
             )
         } catch {
             return .failure(error)
         }
+        emitToUnifiedLog(level: level, target: target, event: event, redactedLine: line)
         return writeLine(Data(line.utf8))
+    }
+
+    private func emitToUnifiedLog(level: OwoLogLevel, target: String, event: String, redactedLine: String) {
+        let osLog = Logger(subsystem: "dev.constdecimalserrno.owo-macros", category: target)
+        let payload = redactedLine.trimmingCharacters(in: .newlines)
+        switch level {
+        case .trace, .debug:
+            osLog.debug("\(event, privacy: .public) \(payload, privacy: .private)")
+        case .info:
+            osLog.info("\(event, privacy: .public) \(payload, privacy: .private)")
+        case .warn:
+            osLog.warning("\(event, privacy: .public) \(payload, privacy: .private)")
+        case .error:
+            osLog.error("\(event, privacy: .public) \(payload, privacy: .private)")
+        case .off:
+            break
+        }
     }
 
     private func writeLine(_ data: Data) -> Result<Void, Error> {
         lock.lock()
         defer { lock.unlock() }
-        let dir = logDir
-        let path = dir + "/\(service).jsonl"
+        let fileName = "\(service).jsonl"
+        let fullPath = logDir + "/" + fileName
         do {
-            try ensureLogDir(dir)
-            var (fd, currentLen) = try openLogFile(path)
+            let dirFd = try openSecureLogDir(logDir)
+            defer { _ = Darwin.close(dirFd) }
+            // Cross-process flock serializes rotation between OwOMacros daemon and `dock-window` helper.
+            _ = flock(dirFd, LOCK_EX)
+            defer { _ = flock(dirFd, LOCK_UN) }
+
+            var (fd, currentLen) = try openSecureLogFile(dirFd: dirFd, fileName: fileName, displayPath: fullPath)
             if currentLen > 0 && currentLen &+ UInt64(data.count) > maxFileBytes {
                 _ = Darwin.close(fd)
-                rotateLogFiles(base: path, maxRotatedFiles: maxRotatedFiles)
-                (fd, _) = try openLogFile(path)
+                rotateLogFiles(dirFd: dirFd, fileName: fileName, maxRotatedFiles: maxRotatedFiles)
+                (fd, _) = try openSecureLogFile(dirFd: dirFd, fileName: fileName, displayPath: fullPath)
             }
             defer { _ = Darwin.close(fd) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
@@ -476,69 +480,84 @@ final class OwoLogger {
             if !didWarnSinkFailure {
                 didWarnSinkFailure = true
                 let msg = "owo-macros: log sink disabled (\(error.localizedDescription))\n"
-                FileHandle.standardError.write(Data(msg.utf8))
+                do { try FileHandle.standardError.write(contentsOf: Data(msg.utf8)) } catch {}
             }
             return .failure(error)
         }
     }
 }
 
-private func ensureLogDir(_ dir: String) throws {
-    var st = stat()
-    if lstat(dir, &st) == 0 {
-        let ftype = st.st_mode & S_IFMT
-        if ftype == S_IFLNK { throw OwoLogError.symlinkNotAllowed(dir) }
-        guard ftype == S_IFDIR, st.st_uid == geteuid(), (st.st_mode & 0o022) == 0 else {
-            throw OwoLogError.unsafeDirectory(dir)
+private func openSecureLogDir(_ dir: String) throws -> Int32 {
+    var created = false
+    var fd = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    if fd < 0 {
+        if errno == ELOOP { throw OwoLogError.symlinkNotAllowed(dir) }
+        if errno == ENOENT {
+            try FileManager.default.createDirectory(
+                atPath: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            created = true
+            fd = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         }
-        return
     }
-    guard errno == ENOENT else { throw OwoLogError.unsafeDirectory(dir) }
-    try FileManager.default.createDirectory(
-        atPath: dir,
-        withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700]
-    )
-    guard chmod(dir, 0o700) == 0 else { throw OwoLogError.unsafeDirectory(dir) }
-    var createdSt = stat()
-    guard lstat(dir, &createdSt) == 0,
-          (createdSt.st_mode & S_IFMT) == S_IFDIR,
-          createdSt.st_uid == geteuid(),
-          (createdSt.st_mode & 0o022) == 0 else {
+    if fd < 0 {
+        if errno == ELOOP { throw OwoLogError.symlinkNotAllowed(dir) }
         throw OwoLogError.unsafeDirectory(dir)
     }
+    var st = stat()
+    guard fstat(fd, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFDIR,
+          st.st_uid == geteuid() else {
+        _ = Darwin.close(fd)
+        throw OwoLogError.unsafeDirectory(dir)
+    }
+    if created {
+        guard fchmod(fd, 0o700) == 0 else {
+            _ = Darwin.close(fd)
+            throw OwoLogError.unsafeDirectory(dir)
+        }
+    } else if (st.st_mode & 0o022) != 0 {
+        _ = Darwin.close(fd)
+        throw OwoLogError.unsafeDirectory(dir)
+    }
+    return fd
 }
 
-private func openLogFile(_ path: String) throws -> (Int32, UInt64) {
-    let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+private func openSecureLogFile(dirFd: Int32, fileName: String, displayPath: String) throws -> (Int32, UInt64) {
+    let fd = openat(dirFd, fileName, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
     if fd < 0 {
-        if errno == ELOOP { throw OwoLogError.symlinkNotAllowed(path) }
-        throw OwoLogError.openFailed(path, errno)
+        if errno == ELOOP { throw OwoLogError.symlinkNotAllowed(displayPath) }
+        throw OwoLogError.openFailed(displayPath, errno)
     }
     var st = stat()
     guard fstat(fd, &st) == 0,
           (st.st_mode & S_IFMT) == S_IFREG,
           st.st_uid == geteuid() else {
         _ = Darwin.close(fd)
-        throw OwoLogError.unsafeFile(path)
+        throw OwoLogError.unsafeFile(displayPath)
+    }
+    // Fail closed on group/world-writable log files (never silently repair writable mode drift).
+    if (st.st_mode & 0o022) != 0 {
+        _ = Darwin.close(fd)
+        throw OwoLogError.unsafeFile(displayPath)
     }
     if (st.st_mode & 0o077) != 0, fchmod(fd, 0o600) != 0 {
         _ = Darwin.close(fd)
-        throw OwoLogError.unsafeFile(path)
+        throw OwoLogError.unsafeFile(displayPath)
     }
     return (fd, UInt64(max(0, st.st_size)))
 }
 
-private func rotateLogFiles(base: String, maxRotatedFiles: Int) {
-    _ = unlink("\(base).\(maxRotatedFiles)")
+private func rotateLogFiles(dirFd: Int32, fileName: String, maxRotatedFiles: Int) {
+    _ = unlinkat(dirFd, "\(fileName).\(maxRotatedFiles)", 0)
     if maxRotatedFiles > 1 {
         for idx in stride(from: maxRotatedFiles - 1, through: 1, by: -1) {
-            _ = rename("\(base).\(idx)", "\(base).\(idx + 1)")
+            _ = renameat(dirFd, "\(fileName).\(idx)", dirFd, "\(fileName).\(idx + 1)")
         }
     }
-    if rename(base, "\(base).1") == 0 {
-        _ = chmod("\(base).1", 0o600)
-    }
+    _ = renameat(dirFd, fileName, dirFd, "\(fileName).1")
 }
 
 func owoLog(
@@ -546,8 +565,7 @@ func owoLog(
     target: String,
     event: String,
     sessionId: String? = nil,
-    requestId: String? = nil,
     fields: [String: Any] = [:]
 ) {
-    _ = OwoLogger.shared.emit(level, target: target, event: event, sessionId: sessionId, requestId: requestId, fields: fields)
+    _ = OwoLogger.shared.emit(level, target: target, event: event, sessionId: sessionId, fields: fields)
 }

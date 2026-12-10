@@ -268,7 +268,7 @@ enum IpcTests {
 
         // Redirect shared JSONL logger into the test temp dir so IPC tests never write to ~/Library/Logs/OwO/macros.jsonl.
         let ipcLogDir = baseDir + "/logs"
-        OwoLogger.shared.reconfigureForTesting(logDir: ipcLogDir, config: .default, envRaw: nil)
+        OwoLogger.shared = OwoLogger(service: "macros", logDir: ipcLogDir, config: .default, envRaw: nil)
 
         // 1. isSafeLocalSocket
         do {
@@ -486,8 +486,7 @@ enum IpcTests {
                     onConfigChanged: {},
                     onBrokeredConfig: { _ in },
                     onDrainAndExit: { _ in },
-                    nextApprovalId: generateApprovalCardId,
-                    logMessage: { _ in }
+                    nextApprovalId: generateApprovalCardId
                 )
             }
 
@@ -1457,8 +1456,7 @@ enum IpcTests {
                     onBrokeredConfig: { _ in },
                     onDrainAndExit: { _ in },
                     nextApprovalId: { "apr_ctlparity000000000000000000" },
-                    runtimeHooks: ctlHooks,
-                    logMessage: { _ in }
+                    runtimeHooks: ctlHooks
                 )
                 ctlClientRef = ctlClient
                 ctlClient.start()

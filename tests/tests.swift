@@ -3517,28 +3517,28 @@ enum Tests {
             max_rotated_files = 7
 
             [logging.services]
-            mux = "debug"
-            macros = "trace"
+            mux = 'debug'
+            macros = 'trace'
             """
             let parsedCfg = parseOwoTomlLogging(sampleOwoToml)
             expect("parseOwoTomlLogging global level", parsedCfg.level, .warn)
-            expect("parseOwoTomlLogging service override", parsedCfg.serviceLevels["macros"], .trace)
+            expect("parseOwoTomlLogging single-quoted service override", parsedCfg.serviceLevels["macros"], .trace)
             expect("parseOwoTomlLogging max_file_mb", parsedCfg.maxFileMb, 20)
             expect("parseOwoTomlLogging max_rotated_files", parsedCfg.maxRotatedFiles, 7)
 
             // Precedence: OWO_LOG > logging.services.macros > logging.level > info
             expect("precedence: OWO_LOG wins over service override",
-                   resolveEffectiveLogLevel(service: "macros", envRaw: "error", config: parsedCfg), .error)
+                   OwoLogger(service: "macros", config: parsedCfg, envRaw: "error").effectiveLevel, .error)
             expect("precedence: logging.services.macros wins over logging.level",
-                   resolveEffectiveLogLevel(service: "macros", envRaw: nil, config: parsedCfg), .trace)
+                   OwoLogger(service: "macros", config: parsedCfg, envRaw: nil).effectiveLevel, .trace)
             var globalOnlyCfg = OwoLoggingConfig.default
             globalOnlyCfg.level = .warn
             expect("precedence: logging.level wins over default info",
-                   resolveEffectiveLogLevel(service: "macros", envRaw: nil, config: globalOnlyCfg), .warn)
+                   OwoLogger(service: "macros", config: globalOnlyCfg, envRaw: nil).effectiveLevel, .warn)
             expect("precedence: default is info",
-                   resolveEffectiveLogLevel(service: "macros", envRaw: nil, config: .default), .info)
+                   OwoLogger(service: "macros", config: .default, envRaw: nil).effectiveLevel, .info)
 
-            // owod config.get [logging] JSON parsing
+            // owod config.get [logging] JSON parsing (rejects bool coercion)
             let ctlCfg = parseOwoCtlLoggingConfig([
                 "logging": [
                     "level": "warn",
@@ -3551,6 +3551,11 @@ enum Tests {
             expect("parseOwoCtlLoggingConfig service level", ctlCfg.serviceLevels["macros"], .debug)
             expect("parseOwoCtlLoggingConfig clamps max_file_mb to 256", ctlCfg.maxFileMb, 256)
             expect("parseOwoCtlLoggingConfig clamps max_rotated_files to 1", ctlCfg.maxRotatedFiles, 1)
+            let boolCfg = parseOwoCtlLoggingConfig([
+                "logging": ["max_file_mb": true, "max_rotated_files": false],
+            ])
+            expect("parseOwoCtlLoggingConfig ignores boolean max_file_mb", boolCfg.maxFileMb, owoLogDefaultMaxFileMb)
+            expect("parseOwoCtlLoggingConfig ignores boolean max_rotated_files", boolCfg.maxRotatedFiles, owoLogDefaultMaxRotatedFiles)
 
             // 4. Timestamp formatting (UTC RFC 3339 ms)
             expect("formatOwoLogTimestamp epoch", formatOwoLogTimestamp(Date(timeIntervalSince1970: 0)), "1970-01-01T00:00:00.000Z")
@@ -3572,7 +3577,7 @@ enum Tests {
                     "authorization": "Bearer abc",
                     "safe": "ok",
                 ],
-                "items": ["ok", "Bearer xyz"],
+                "items": ["ok", "bearer xyz", "X-OwO-Token: abc"],
             ]
             let redacted = redactLogFields(rawFields)
             expect("redaction preserves safe key", redacted["key"] as? String, "macro1")
@@ -3585,7 +3590,8 @@ enum Tests {
             expect("redaction preserves nested safe value", nested?["safe"] as? String, "ok")
             let items = redacted["items"] as? [Any]
             expect("redaction preserves safe array element", items?.first as? String, "ok")
-            expect("redaction scrubs Bearer array element", items?.last as? String, owoLogRedacted)
+            expect("redaction scrubs lowercase bearer element", items?[1] as? String, owoLogRedacted)
+            expect("redaction scrubs X-OwO-Token element", items?.last as? String, owoLogRedacted)
 
             // Non-JSON Swift types and NaN must coerce safely instead of throwing NSInvalidArgumentException
             struct CustomMeta { let tag: String }
@@ -3619,9 +3625,18 @@ enum Tests {
             expect("debug record not written at info level", FileManager.default.fileExists(atPath: logger.logPath), false)
 
             // Hot-reload to debug and trigger rotation
-            logger.setLevel(.debug)
+            logger.applyConfig(OwoLoggingConfig(level: .debug, serviceLevels: [:], maxFileMb: 1, maxRotatedFiles: 2))
+            // Keep tiny threshold for rotation test via fresh logger at debug
+            let rotLogger = OwoLogger(
+                service: "macros",
+                logDir: logDir,
+                config: OwoLoggingConfig(level: .debug, serviceLevels: [:], maxFileMb: 1, maxRotatedFiles: 2),
+                envRaw: nil,
+                maxFileBytesOverride: 220
+            )
+            expect("applyConfig hot-reloads effectiveLevel to debug", logger.effectiveLevel, .debug)
             for idx in 0..<4 {
-                let res = logger.emit(
+                let res = rotLogger.emit(
                     .debug,
                     target: "macros::action",
                     event: "action.type",
@@ -3675,6 +3690,19 @@ enum Tests {
             }
             expect("logger refuses symlink macros.jsonl", symRejected, true)
             expect("symlink victim file untouched", try? String(contentsOfFile: victim, encoding: .utf8), "untouched")
+
+            // Fail-closed: group-writable macros.jsonl (0660) must be refused
+            _ = unlink(symLog)
+            _ = try? "".write(toFile: symLog, atomically: true, encoding: .utf8)
+            expect("chmod 0660 log file setup", chmod(symLog, 0o660), 0)
+            let writableFileLogger = OwoLogger(service: "macros", logDir: hardDir, config: .default, envRaw: nil)
+            let writableFileRejected: Bool
+            if case .failure = writableFileLogger.emit(.info, target: "macros::test", event: "test.file_perms", fields: [:]) {
+                writableFileRejected = true
+            } else {
+                writableFileRejected = false
+            }
+            expect("logger refuses group-writable macros.jsonl (0660)", writableFileRejected, true)
 
             // Fail-closed: group-writable log directory must be refused
             _ = unlink(symLog)
