@@ -5,20 +5,20 @@
   "entry": "index.html",
   "files": {
     "app.css": {
-      "sha256": "05fb2d08275ec34ae190fe8b2c7bdb5b943de618bcefb088c8b5287a6b8a64be",
-      "bytes": 7030
+      "sha256": "fc9da13b3b448a4527b9e1e3ad89b3ef4c9c7c2f0f250cfa2bb29e926ade39bb",
+      "bytes": 13428
     },
     "app.js": {
-      "sha256": "3f23e4eefba9e6ed85eb5c1018fff75d8d681de2b65328147cbc6abda0182280",
-      "bytes": 29042
+      "sha256": "befd4be43ab807fd6e2e0bf4c6ce9cfe6023ac095c7740cf102533ac8a7bb2fd",
+      "bytes": 35510
     },
     "index.html": {
-      "sha256": "a947eae33a4ff2678c95b1315349fcbfa2ab8afbd75076d6bb266e51a9e8a038",
-      "bytes": 10569
+      "sha256": "0b9dadb2d01f004ac331c6e9f72b6edaf4e4d36cd8df652344e361aefcbbd207",
+      "bytes": 13508
     },
     "macros_core.js": {
-      "sha256": "1ae6bf836602cae02b29b4861ce50f4e359a97224de881b488863ff573f4046d",
-      "bytes": 11202
+      "sha256": "bf357f273a3269b669f7627c3b0c69ec15fd86dbc63cb7a74ae7a71b05f00111",
+      "bytes": 14650
     }
   }
 }

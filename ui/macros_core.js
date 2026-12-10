@@ -23,6 +23,20 @@
     macro_8: 'F12',
   });
 
+  const SLOT_DISPLAY_CODES = Object.freeze({
+    f16: 'K1',
+    f17: 'K2',
+    f18: 'K3',
+    macro_1: 'M1',
+    macro_2: 'M2',
+    macro_3: 'M3',
+    macro_4: 'M4',
+    macro_5: 'M5',
+    macro_6: 'M6',
+    macro_7: 'M7',
+    macro_8: 'M8',
+  });
+
   const PROFILE_SLOTS = Object.freeze({
     'owo-pad': Object.freeze(['f16', 'f17', 'f18']),
     'wooting-uwu': Object.freeze(['macro_1', 'macro_2', 'macro_3', 'macro_4', 'macro_5', 'macro_6']),
@@ -30,9 +44,27 @@
   });
 
   const PROFILES = Object.freeze([
-    { id: 'owo-pad', label: 'OwO Pad (3-key)', gridClass: 'owo-keypad-grid--pad' },
-    { id: 'wooting-uwu', label: 'Wooting UwU (6-key)', gridClass: 'owo-keypad-grid--uwu' },
-    { id: 'custom', label: 'Custom (8-key)', gridClass: 'owo-keypad-grid--custom' },
+    {
+      id: 'owo-pad',
+      label: 'OwO Pad (3-key)',
+      shortLabel: 'OwO Pad',
+      deviceTitle: 'OwO Pad (3-Key + Encoder)',
+      gridClass: 'owo-keypad-grid--pad',
+    },
+    {
+      id: 'wooting-uwu',
+      label: 'Wooting UwU (6-key)',
+      shortLabel: 'Wooting UwU',
+      deviceTitle: 'Wooting UwU (Rapid Trigger)',
+      gridClass: 'owo-keypad-grid--uwu',
+    },
+    {
+      id: 'custom',
+      label: 'Custom (8-key)',
+      shortLabel: 'Custom HID',
+      deviceTitle: 'Any USB HID / QMK / Keyboard',
+      gridClass: 'owo-keypad-grid--custom',
+    },
   ]);
 
   const FUNCTION_KEYS = Object.freeze(
@@ -307,9 +339,95 @@
     return 'Unassigned';
   }
 
+  const BARE_MODIFIER_KEYS = Object.freeze(
+    new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'OS', 'Super', 'Hyper'])
+  );
+
+  function formatCapturedKeyChord(eventLike) {
+    if (!eventLike || typeof eventLike !== 'object') {
+      return null;
+    }
+    const rawKey = typeof eventLike.key === 'string' ? eventLike.key : '';
+    if (!rawKey || BARE_MODIFIER_KEYS.has(rawKey)) {
+      return null;
+    }
+
+    let keyLabel = rawKey;
+    if (rawKey === ' ') {
+      keyLabel = 'Space';
+    } else if (rawKey.length === 1) {
+      keyLabel = rawKey.toUpperCase();
+    } else if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(rawKey)) {
+      keyLabel = rawKey.toUpperCase();
+    }
+
+    const ctrl = Boolean(eventLike.ctrlKey);
+    const alt = Boolean(eventLike.altKey);
+    const shift = Boolean(eventLike.shiftKey);
+    const meta = Boolean(eventLike.metaKey);
+
+    if (ctrl && alt && shift && meta) {
+      return `Hyper+${keyLabel}`;
+    }
+
+    let prefix = '';
+    if (ctrl) prefix += '⌃';
+    if (alt) prefix += '⌥';
+    if (shift) prefix += '⇧';
+    if (meta) prefix += '⌘';
+    return `${prefix}${keyLabel}`;
+  }
+
+  function buildInterceptRules(input) {
+    const cfg = input && typeof input === 'object' ? input : {};
+    const hopKey = typeof cfg.hopHotkey === 'string' && cfg.hopHotkey.trim() ? cfg.hopHotkey.trim() : 'F13';
+    const enabled = cfg.enabled !== false;
+    const rules = [
+      {
+        trigger: hopKey,
+        slot: 'hop',
+        label: enabled ? 'OwO Mux / Fallback Hop' : 'OwO Mux Hop (Paused)',
+        summary: enabled ? 'OwO Mux → Fallback Terminals' : 'Global hotkeys paused',
+        kind: 'hop',
+      },
+    ];
+    const activeSlots = slotsForProfile(cfg.profile, cfg.actions);
+    for (const entry of activeSlots) {
+      if (!entry.action) {
+        continue;
+      }
+      rules.push({
+        trigger: entry.keyName,
+        slot: entry.slot,
+        label: entry.action.label || SLOT_DISPLAY_CODES[entry.slot] || entry.slot,
+        summary: describeActionSummary(entry.action),
+        kind: entry.kind || 'action',
+      });
+    }
+    return rules;
+  }
+
+  function deriveEmbeddedStatusPill(tab, status, reachable, permissions) {
+    if (!reachable) {
+      return { label: 'Daemon Offline', pillClass: 'owo-pill--alert' };
+    }
+    if (tab === 'setup') {
+      const acc = permissions && permissions.accessibility;
+      if (acc === 'granted') {
+        return { label: 'CGEventTap Active', pillClass: 'owo-pill--happy' };
+      }
+      return { label: 'Accessibility Needed', pillClass: 'owo-pill--alert' };
+    }
+    if (status && status.enabled === false) {
+      return { label: 'Intercept Paused', pillClass: 'owo-pill--sleeping' };
+    }
+    return { label: 'System-Wide Intercept', pillClass: 'owo-pill--working' };
+  }
+
   const api = Object.freeze({
     VALID_SLOTS,
     SLOT_KEY_NAMES,
+    SLOT_DISPLAY_CODES,
     PROFILE_SLOTS,
     PROFILES,
     FUNCTION_KEYS,
@@ -327,6 +445,9 @@
     extractApprovalRequest,
     deriveBadgeState,
     describeActionSummary,
+    formatCapturedKeyChord,
+    buildInterceptRules,
+    deriveEmbeddedStatusPill,
   });
 
   if (typeof module !== 'undefined' && module.exports) {
