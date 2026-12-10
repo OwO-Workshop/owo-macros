@@ -16,7 +16,7 @@
     "bundle_dir": "builtin",
     "icon": "owo-macros"
   },
-  "default_policy_tier": "off",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "macros",
     "bundle_id": "dev.constdecimalserrno.owo-macros",

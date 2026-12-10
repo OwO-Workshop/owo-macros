@@ -6,8 +6,9 @@ import Foundation
 // MARK: - Minimal Host Hooks Required by src/rpc_server.swift
 
 let owoFolder = NSString(string: "~/.config/owo").expandingTildeInPath
-let macrosFile = owoFolder + "/macros.toml"
+var macrosFile = owoFolder + "/macros.toml"
 var owoCtlClient: OwoCtlClient?
+var testMacrosConfig = MacrosConfig.default
 
 enum ConfigFileRead: Equatable {
     case missing
@@ -54,7 +55,7 @@ func writePrivateFile(_ content: String, to path: String) throws {
 }
 
 func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
-    (.default, nil, .missing)
+    (testMacrosConfig, nil, .missing)
 }
 
 func currentRegisteredHotkeyCount() -> Int { 0 }
@@ -448,7 +449,7 @@ enum IpcTests {
                     config: .default,
                     configWarning: nil,
                     registeredHotkeyCount: 0,
-                    policy: MacrosMcpPolicy(tier: .readOnly, reason: nil),
+                    policy: MacrosMcpPolicy.defaultOpen,
                     accessibilityGranted: false,
                     automationPermissions: [:]
                 )
@@ -866,6 +867,220 @@ enum IpcTests {
                 _ = Darwin.shutdown(v2ListenFd, SHUT_RDWR)
                 let v2Exited = (v2Done.wait(timeout: .now() + .seconds(2)) == .success)
                 check(v2Exited && v2SawRegister, "sim: upgraded v2.0.0 hub received clean register")
+            }
+        }
+
+        // 5. Tier 2 (Integration): Default-open allow, opt-in approval/deny gates, and fail-closed policy files over live AF_UNIX
+        do {
+            guard let dir = makePrivateTempDir(base: baseDir, prefix: "pol") else {
+                fputs("FAIL: failed to create temp dir for live policy AF_UNIX tests\n", stderr)
+                exit(1)
+            }
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+
+            let savedMacrosFile = macrosFile
+            let savedConfig = testMacrosConfig
+            let savedAppSupport = owoAppSupportFolder
+            macrosFile = dir + "/macros.toml"
+            owoAppSupportFolder = dir + "/app-support"
+            var cfgWithAction = MacrosConfig.default
+            cfgWithAction.actions[.f17] = MacroAction(label: "Test", kind: .type("hello"))
+            testMacrosConfig = cfgWithAction
+            defer {
+                macrosFile = savedMacrosFile
+                testMacrosConfig = savedConfig
+                owoAppSupportFolder = savedAppSupport
+            }
+
+            func writeTestFile(_ content: String, to path: String, label: String) -> Bool {
+                do {
+                    try writePrivateFile(content, to: path)
+                    return true
+                } catch {
+                    check(false, "\(label): failed to write \(path): \(error)")
+                    return false
+                }
+            }
+
+            let sockPath = dir + "/p.sock"
+            let policyPath = dir + "/mcp-policy.toml"
+            let server = ControlSocketServer(socketPath: sockPath, policyFilePath: policyPath, version: "0.1.0-test")
+            check(server.start(), "policy ControlSocketServer started")
+            defer { server.stop() }
+
+            func sendRpcOverUnix(_ jsonLine: String) -> [String: Any]? {
+                let done = DispatchSemaphore(value: 0)
+                var replyObj: [String: Any]? = nil
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { done.signal() }
+                    guard let fd = connectUnixSocket(at: sockPath) else { return }
+                    defer { _ = Darwin.close(fd) }
+                    guard writeAll(fd: fd, data: Data((jsonLine + "\n").utf8)),
+                          let replyData = readLine(fd: fd),
+                          let obj = (try? JSONSerialization.jsonObject(with: replyData)) as? [String: Any] else {
+                        return
+                    }
+                    replyObj = obj
+                }
+                let deadline = Date().addingTimeInterval(3.0)
+                while done.wait(timeout: .now()) != .success && Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                }
+                return replyObj
+            }
+
+            func toolPayload(_ resp: [String: Any]?) -> [String: Any]? {
+                guard let result = resp?["result"] as? [String: Any],
+                      let content = result["content"] as? [[String: Any]],
+                      let text = content.first?["text"] as? String,
+                      let data = text.data(using: .utf8) else { return nil }
+                return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            }
+
+            func rpcErrCode(_ resp: [String: Any]?) -> Int64? {
+                guard let err = resp?["error"] as? [String: Any] else { return nil }
+                return jsonStrictInt64(err["code"])
+            }
+
+            // 5a. Missing mcp-policy.toml -> default-open allow executes set_profile and run_action directly
+            let directProfile = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#)
+            check(toolPayload(directProfile)?["status"] as? String == "applied",
+                  "live AF_UNIX: missing mcp-policy.toml allows direct set_profile")
+            let directRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#)
+            check(toolPayload(directRun)?["status"] as? String == "executed",
+                  "live AF_UNIX: missing mcp-policy.toml allows direct run_action")
+
+            // 5b. Opt-in prompt-user -> stages approval card, enforces single-use approval_token, rejects replay
+            let promptToml = """
+            schema_version = 1
+            default_action = "allow"
+            [services.macros]
+            mode = "prompt-user"
+            """
+            if writeTestFile(promptToml, to: policyPath, label: "5b prompt-user policy") {
+                let stagedResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#)
+                let stagedPayload = toolPayload(stagedResp)
+                check(stagedPayload?["status"] as? String == "approval_required",
+                      "live AF_UNIX: opt-in prompt-user stages approval_required for run_action")
+
+                // Approve the staged card on disk and verify single-use approval_token consumption + replay rejection
+                if let aprId = stagedPayload?["approval_id"] as? String,
+                   let argsSha = canonicalArgumentsSha256(["slot": "f17"]) {
+                    let tokPath = owoApprovalsFolder + "/\(aprId).json"
+                    defer { _ = unlink(tokPath) }
+                    do {
+                        try ensurePrivateDirectory(owoApprovalsFolder)
+                        let nowSecs = UInt64(max(0, Int64(Date().timeIntervalSince1970)))
+                        let tokObj: [String: Any] = [
+                            "id": aprId,
+                            "status": "approved",
+                            "service": "macros",
+                            "command": "macros.run_action",
+                            "tool": "owo_macros_run_action",
+                            "arguments_sha256": argsSha,
+                            "approved_at_secs": nowSecs,
+                            "token_expires_at_secs": nowSecs + 60,
+                            "expires_at_secs": nowSecs + 300,
+                        ]
+                        let tokData = try JSONSerialization.data(withJSONObject: tokObj, options: [])
+                        guard let tokText = String(data: tokData, encoding: .utf8) else {
+                            check(false, "live AF_UNIX: failed to UTF-8 encode approval token JSON")
+                            throw LocalFileError.writeFailed(tokPath)
+                        }
+                        try writePrivateFile(tokText, to: tokPath)
+
+                        let approvedRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"},"approval_token":"\#(aprId)"}}"#)
+                        check(toolPayload(approvedRun)?["status"] as? String == "executed",
+                              "live AF_UNIX: prompt-user executes run_action with valid single-use approval_token")
+                        let replayRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"},"approval_token":"\#(aprId)"}}"#)
+                        check(rpcErrCode(replayRun) == Int64(rpcErrorUnauthorized),
+                              "live AF_UNIX: prompt-user rejects replayed single-use approval_token")
+                    } catch {
+                        check(false, "live AF_UNIX: failed to prepare approval token file: \(error)")
+                    }
+                } else {
+                    check(false, "live AF_UNIX: staged approval_id missing for single-use token test")
+                }
+            }
+
+            // 5c. Opt-in allow + allow_unapproved_writes = false -> writes gated, exec direct
+            let writeGateToml = """
+            schema_version = 1
+            default_action = "allow"
+            [services.macros]
+            mode = "allow"
+            allow_unapproved_writes = false
+            allow_unapproved_exec = true
+            """
+            if writeTestFile(writeGateToml, to: policyPath, label: "5c write-gate policy") {
+                let wgProfile = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"owo-pad"}}}"#)
+                let wgPayload = toolPayload(wgProfile)
+                check(wgPayload?["status"] as? String == "approval_required",
+                      "live AF_UNIX: allow_unapproved_writes = false gates set_profile")
+                let wgRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#)
+                check(toolPayload(wgRun)?["status"] as? String == "executed",
+                      "live AF_UNIX: allow_unapproved_writes = false still runs run_action directly")
+            }
+
+            // 5d. Opt-in allow + allow_unapproved_exec = false -> exec gated, writes direct
+            let execGateToml = """
+            schema_version = 1
+            default_action = "allow"
+            [services.macros]
+            mode = "allow"
+            allow_unapproved_writes = true
+            allow_unapproved_exec = false
+            """
+            if writeTestFile(execGateToml, to: policyPath, label: "5d exec-gate policy") {
+                let egProfile = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"owo-pad"}}}"#)
+                check(toolPayload(egProfile)?["status"] as? String == "applied",
+                      "live AF_UNIX: allow_unapproved_exec = false allows direct set_profile")
+                let egRun = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#)
+                let egPayload = toolPayload(egRun)
+                check(egPayload?["status"] as? String == "approval_required",
+                      "live AF_UNIX: allow_unapproved_exec = false gates run_action")
+            }
+
+            // 5e. Opt-in deny -> blocks all tools with POLICY_DENIED (-32003)
+            let denyToml = """
+            schema_version = 1
+            default_action = "allow"
+            [services.macros]
+            mode = "deny"
+            """
+            if writeTestFile(denyToml, to: policyPath, label: "5e deny policy") {
+                let denyStatus = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
+                check(rpcErrCode(denyStatus) == Int64(rpcErrorPolicyDenied),
+                      "live AF_UNIX: opt-in mode = deny blocks get_status with -32003")
+            }
+
+            // 5f. Fail-closed on world-readable (0644), malformed, and symlinked mcp-policy.toml
+            let allowToml = """
+            schema_version = 1
+            default_action = "allow"
+            [services.macros]
+            mode = "allow"
+            """
+            if writeTestFile(allowToml, to: policyPath, label: "5f world-readable policy") {
+                check(chmod(policyPath, 0o644) == 0, "5f setup: chmod 0644 policyPath succeeded")
+                let worldReadableResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
+                check(rpcErrCode(worldReadableResp) == Int64(rpcErrorPolicyDenied),
+                      "live AF_UNIX: world-readable 0644 mcp-policy.toml fails closed with -32003")
+            }
+
+            if writeTestFile("schema_version = 1\n[services.macros\nmode = \"allow\"\n", to: policyPath, label: "5f malformed policy") {
+                let malformedResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
+                check(rpcErrCode(malformedResp) == Int64(rpcErrorPolicyDenied),
+                      "live AF_UNIX: malformed mcp-policy.toml fails closed with -32003")
+            }
+
+            let realTarget = dir + "/real-policy.toml"
+            if writeTestFile(allowToml, to: realTarget, label: "5f symlink target policy") {
+                check(unlink(policyPath) == 0, "5f setup: unlink policyPath succeeded")
+                check(symlink(realTarget, policyPath) == 0, "5f setup: symlink policyPath succeeded")
+                let symlinkResp = sendRpcOverUnix(#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#)
+                check(rpcErrCode(symlinkResp) == Int64(rpcErrorPolicyDenied),
+                      "live AF_UNIX: symlinked mcp-policy.toml fails closed with -32003")
             }
         }
 

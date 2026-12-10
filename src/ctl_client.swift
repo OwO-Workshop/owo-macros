@@ -697,11 +697,13 @@ final class OwoCtlClient {
         let rawMaxBytes = jsonStrictInt64(helloResult["max_frame_bytes"]) ?? Int64(owoCtlMaxFrameBytes)
         let negotiatedMax = min(owoCtlMaxFrameBytes, max(4096, Int(rawMaxBytes)))
 
-        // Step 2: `register` with live AbilityManifest.
+        // Step 2: `register` with live policy-driven AbilityManifest.
+        let activePolicy = captureSnapshot(true, false).policy
         let regEnv = buildOwoCtlRegisterEnvelope(
             id: regId,
             version: version,
-            pid: UInt32(getpid())
+            pid: UInt32(getpid()),
+            policy: activePolicy
         )
         guard case .success(let regFrame) = encodeOwoCtlFrame(regEnv, maxFrameBytes: negotiatedMax),
               writeExactBytes(fd: fd, data: regFrame),

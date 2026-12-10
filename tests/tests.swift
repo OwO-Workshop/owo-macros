@@ -846,6 +846,9 @@ enum Tests {
         // Drop-in owo-component.json manifest & bundled macros.schema.json invariants
         runComponentManifestTests(manifestPath: manifestPath, schemaPath: schemaPath)
 
+        // Tier 3 (Sim): Policy transition simulation & Tier 4 (Fuzz): mcp-policy.toml + RULE-036 fuzzing
+        runPolicyTransitionSimAndFuzzTests()
+
         print(failed == 0 ? "all good" : "\(failed) FAILED")
         exit(failed == 0 ? 0 : 1)
     }
@@ -875,31 +878,96 @@ enum Tests {
         expect("validateControlSocketPath rejects >103 byte sun_path",
                validateControlSocketPath("/" + String(repeating: "a", count: 104)) != nil, true)
 
-        // 2. MCP policy evaluation (fail-closed)
-        expect("missing mcp-policy.toml defaults to read-only",
-               evaluateMacrosMcpPolicy(.missing).tier, .readOnly)
+        // 2. MCP policy evaluation (default-open allow when missing; opt-in restrictions; fail-closed on invalid/unusable)
+        let missingPolicy = evaluateMacrosMcpPolicy(.missing)
+        expect("missing mcp-policy.toml defaults to allow", missingPolicy.tier, .allow)
+        expect("missing mcp-policy.toml has requireApprovalForWrites = false", missingPolicy.requireApprovalForWrites, false)
+        expect("missing mcp-policy.toml has requireApprovalForExec = false", missingPolicy.requireApprovalForExec, false)
+        expect("missing mcp-policy.toml requiresApproval is false for all 11 tools",
+               MacrosTool.allCases.allSatisfy { !missingPolicy.requiresApproval(for: $0) }, true)
         expect("unusable mcp-policy.toml fails closed to off",
                evaluateMacrosMcpPolicy(.unusable("world-writable")).tier, .off)
         expect("malformed mcp-policy.toml fails closed to off",
                evaluateMacrosMcpPolicy(.loaded("not valid toml [[[")).tier, .off)
         expect("wrong schema_version fails closed to off",
                evaluateMacrosMcpPolicy(.loaded("schema_version = 2\ndefault_action = \"allow\"\n")).tier, .off)
-        expect("allow_unapproved_writes = true fails closed to off",
+
+        let allowUnapprovedWritesTrue = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "allow"
+        allow_unapproved_writes = true
+        allow_unapproved_exec = true
+        """))
+        expect("allow_unapproved_writes = true and allow_unapproved_exec = true parse as allow",
+               allowUnapprovedWritesTrue.tier, .allow)
+        expect("allow_unapproved_writes = true leaves requireApprovalForWrites false",
+               allowUnapprovedWritesTrue.requireApprovalForWrites, false)
+        expect("allow_unapproved_exec = true leaves requireApprovalForExec false",
+               allowUnapprovedWritesTrue.requireApprovalForExec, false)
+
+        let optInWriteApproval = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "allow"
+        allow_unapproved_writes = false
+        allow_unapproved_exec = true
+        """))
+        expect("allow + allow_unapproved_writes = false keeps tier allow", optInWriteApproval.tier, .allow)
+        expect("allow + allow_unapproved_writes = false requires approval for setAction",
+               optInWriteApproval.requiresApproval(for: .setAction), true)
+        expect("allow + allow_unapproved_writes = false requires approval for removeAction",
+               optInWriteApproval.requiresApproval(for: .removeAction), true)
+        expect("allow + allow_unapproved_writes = false requires approval for setProfile",
+               optInWriteApproval.requiresApproval(for: .setProfile), true)
+        expect("allow + allow_unapproved_writes = false requires approval for setHopHotkey",
+               optInWriteApproval.requiresApproval(for: .setHopHotkey), true)
+        expect("allow + allow_unapproved_writes = false does NOT require approval for runAction",
+               optInWriteApproval.requiresApproval(for: .runAction), false)
+
+        let optInExecApproval = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "allow"
+        allow_unapproved_writes = true
+        allow_unapproved_exec = false
+        """))
+        expect("allow + allow_unapproved_exec = false requires approval for runAction",
+               optInExecApproval.requiresApproval(for: .runAction), true)
+        expect("allow + allow_unapproved_exec = false does NOT require approval for setAction",
+               optInExecApproval.requiresApproval(for: .setAction), false)
+
+        expect("non-boolean allow_unapproved_writes fails closed to off",
                evaluateMacrosMcpPolicy(.loaded("""
                schema_version = 1
-               default_action = "off"
+               default_action = "allow"
                [services.macros]
                mode = "allow"
-               allow_unapproved_writes = true
+               allow_unapproved_writes = "yes"
                """)).tier, .off)
-        expect("allow_unapproved_exec = true fails closed to off",
+        expect("non-boolean allow_unapproved_exec fails closed to off",
                evaluateMacrosMcpPolicy(.loaded("""
                schema_version = 1
-               default_action = "off"
+               default_action = "allow"
                [services.macros]
                mode = "allow"
-               allow_unapproved_exec = true
+               allow_unapproved_exec = 1
                """)).tier, .off)
+
+        let explicitDenyMode = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "deny"
+        """))
+        expect("explicit services.macros.mode = deny parses as .deny", explicitDenyMode.tier, .deny)
+        expect("explicit .deny tier has isEnabled = false", explicitDenyMode.tier.isEnabled, false)
+        expect("explicit default_action = deny parses as .deny",
+               evaluateMacrosMcpPolicy(.loaded("schema_version = 1\ndefault_action = \"deny\"\n")).tier, .deny)
+
         expect("valid mcp-policy.toml with services.macros mode = read-only",
                evaluateMacrosMcpPolicy(.loaded("""
                schema_version = 1
@@ -913,8 +981,7 @@ enum Tests {
                """)).tier, .readOnly)
         expect("valid mcp-policy.toml without services.macros falls back to default_action off",
                evaluateMacrosMcpPolicy(.loaded("schema_version = 1\ndefault_action = \"off\"\n")).tier, .off)
-        expect("valid mcp-policy.toml with multiline array in [profiles.dev] succeeds",
-               evaluateMacrosMcpPolicy(.loaded("""
+        let promptPolicyParsed = evaluateMacrosMcpPolicy(.loaded("""
                schema_version = 1
                default_action = "off"
                [services.macros]
@@ -924,7 +991,11 @@ enum Tests {
                  "owo_macros_get_status",
                  "owo_macros_list_actions",
                ]
-               """)).tier, .promptUser)
+               """))
+        expect("valid mcp-policy.toml with multiline array in [profiles.dev] succeeds",
+               promptPolicyParsed.tier, .promptUser)
+        expect("prompt-user policy requires approval for writes and exec",
+               promptPolicyParsed.requiresApproval(for: .setAction) && promptPolicyParsed.requiresApproval(for: .runAction), true)
         expect("unknown top-level section in mcp-policy.toml fails closed to off",
                evaluateMacrosMcpPolicy(.loaded("""
                schema_version = 1
@@ -1053,7 +1124,7 @@ enum Tests {
             expect("\(toolName) has no side effect", out.sideEffect, .none)
         }
 
-        // 6. Policy off & read-only gating (-32003)
+        // 6. Policy off, deny & read-only gating (-32003)
         var offSnap = baseSnapshot
         offSnap.policy = MacrosMcpPolicy(tier: .off, reason: "policy disabled")
         let offOut = dispatchRpcFrame(
@@ -1062,6 +1133,15 @@ enum Tests {
         )
         let offErr = decodeRpcJSON(offOut.responseData)?["error"] as? [String: Any]
         expect("policy off rejects tools/call with -32003", (offErr?["code"] as? NSNumber)?.intValue, -32003)
+
+        var denySnap = baseSnapshot
+        denySnap.policy = MacrosMcpPolicy(tier: .deny, reason: nil)
+        let denyOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#.utf8),
+            snapshot: denySnap, nextApprovalId: fixedId
+        )
+        let denyErr = decodeRpcJSON(denyOut.responseData)?["error"] as? [String: Any]
+        expect("policy deny rejects tools/call with -32003", (denyErr?["code"] as? NSNumber)?.intValue, -32003)
 
         for deniedUnderReadOnly in [
             #"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"owo_macros_request_permission","arguments":{"permission":"accessibility"}}}"#,
@@ -1124,23 +1204,38 @@ enum Tests {
                openAutoSetOut.sideEffect,
                .openSystemSettings(url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"))
 
-        // 8. Mutating/exec tools ALWAYS resolve to prompt-user Micro-Approval Card (even under policy tier = .allow)
+        // 8. Default-open allow executes mutating/exec tools directly; opt-in prompt-user & allow_unapproved_* = false stage Micro-Approval Cards
         var allowSnap = baseSnapshot
-        allowSnap.policy = MacrosMcpPolicy(tier: .allow, reason: nil)
+        allowSnap.policy = MacrosMcpPolicy.defaultOpen
 
-        let mutatingCalls: [(String, String, Bool)] = [
-            ("owo_macros_set_action", #"{"slot":"f17","label":"Confirm","type":"ok"}"#, false),
-            ("owo_macros_remove_action", #"{"slot":"f17"}"#, false),
-            ("owo_macros_set_profile", #"{"keypad_profile":"wooting-uwu"}"#, false),
-            ("owo_macros_set_hop_hotkey", #"{"hop_hotkey":"F14"}"#, false),
-            ("owo_macros_run_action", #"{"slot":"f17"}"#, true),
+        let mutatingCalls: [(String, String, Bool, String)] = [
+            ("owo_macros_set_action", #"{"slot":"f17","label":"Confirm","type":"ok"}"#, false, "applied"),
+            ("owo_macros_remove_action", #"{"slot":"f17"}"#, false, "applied"),
+            ("owo_macros_set_profile", #"{"keypad_profile":"wooting-uwu"}"#, false, "applied"),
+            ("owo_macros_set_hop_hotkey", #"{"hop_hotkey":"F14"}"#, false, "applied"),
+            ("owo_macros_run_action", #"{"slot":"f17"}"#, true, "executed"),
         ]
-        for (tool, argsJson, wantDanger) in mutatingCalls {
+        for (tool, argsJson, _, wantStatus) in mutatingCalls {
             let req = #"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(argsJson)}}"#
             let out = dispatchRpcFrame(Data(req.utf8), snapshot: allowSnap, nextApprovalId: fixedId)
             let resp = decodeRpcJSON(out.responseData) ?? [:]
             let payload = decodeToolCallPayload(resp)
-            expect("\(tool) returns approval_required even under allow tier",
+            expect("\(tool) executes directly under default allow", payload?["status"] as? String, wantStatus)
+            if case .stageApproval = out.sideEffect {
+                failed += 1
+                print("FAIL  \(tool) must not stage approval under default allow")
+            } else {
+                print("ok    \(tool) does not stage approval under default allow")
+            }
+        }
+
+        // Under opt-in prompt-user, all 5 mutating/exec tools stage a Micro-Approval Card
+        for (tool, argsJson, wantDanger, _) in mutatingCalls {
+            let req = #"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(argsJson)}}"#
+            let out = dispatchRpcFrame(Data(req.utf8), snapshot: promptSnap, nextApprovalId: fixedId)
+            let resp = decodeRpcJSON(out.responseData) ?? [:]
+            let payload = decodeToolCallPayload(resp)
+            expect("\(tool) returns approval_required under opt-in prompt-user",
                    payload?["status"] as? String, "approval_required")
             expect("\(tool) returns policy_tier=prompt-user",
                    payload?["policy_tier"] as? String, "prompt-user")
@@ -1151,8 +1246,50 @@ enum Tests {
                 expect("\(tool) staged card has non-empty diffLines", !card.diffLines.isEmpty, true)
             } else {
                 failed += 1
-                print("FAIL  \(tool) must emit .stageApproval side effect, got \(out.sideEffect)")
+                print("FAIL  \(tool) must emit .stageApproval side effect under prompt-user, got \(out.sideEffect)")
             }
+        }
+
+        // Under allow + allow_unapproved_writes = false: writes require approval, run_action executes directly
+        var writeGateSnap = baseSnapshot
+        writeGateSnap.policy = MacrosMcpPolicy(tier: .allow, reason: nil, requireApprovalForWrites: true, requireApprovalForExec: false)
+        let writeGatedOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#.utf8),
+            snapshot: writeGateSnap, nextApprovalId: fixedId
+        )
+        expect("allow_unapproved_writes = false gates set_profile",
+               decodeToolCallPayload(decodeRpcJSON(writeGatedOut.responseData) ?? [:])?["status"] as? String,
+               "approval_required")
+        let execDirectOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#.utf8),
+            snapshot: writeGateSnap, nextApprovalId: fixedId
+        )
+        expect("allow_unapproved_writes = false still runs run_action directly",
+               decodeToolCallPayload(decodeRpcJSON(execDirectOut.responseData) ?? [:])?["status"] as? String,
+               "executed")
+
+        // Under allow + allow_unapproved_exec = false: run_action requires approval, writes execute directly
+        var execGateSnap = baseSnapshot
+        execGateSnap.policy = MacrosMcpPolicy(tier: .allow, reason: nil, requireApprovalForWrites: false, requireApprovalForExec: true)
+        let execGatedOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"owo_macros_run_action","arguments":{"slot":"f17"}}}"#.utf8),
+            snapshot: execGateSnap, nextApprovalId: fixedId
+        )
+        expect("allow_unapproved_exec = false gates run_action",
+               decodeToolCallPayload(decodeRpcJSON(execGatedOut.responseData) ?? [:])?["status"] as? String,
+               "approval_required")
+        let writeDirectOut = dispatchRpcFrame(
+            Data(#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#.utf8),
+            snapshot: execGateSnap, nextApprovalId: fixedId
+        )
+        expect("allow_unapproved_exec = false still applies set_profile directly",
+               decodeToolCallPayload(decodeRpcJSON(writeDirectOut.responseData) ?? [:])?["status"] as? String,
+               "applied")
+
+        // Tool descriptions no longer hardcode prompt-user approval prefixes
+        for tool in MacrosTool.allCases {
+            expect("\(tool.rawValue) description has no hardcoded prompt-user prefix",
+                   tool.description.contains("[Trust-boundary: prompt-user approval required]"), false)
         }
 
         // 9. Validation errors on mutating/exec tools fail before staging
@@ -1193,7 +1330,7 @@ enum Tests {
             failed += 1
             print("FAIL  float JSON-RPC id should be rejected")
         }
-        var maxTimeSnap = allowSnap
+        var maxTimeSnap = promptSnap
         maxTimeSnap.nowEpochSecs = UInt64.max - 10
         let satOut = dispatchRpcFrame(
             Data(#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"owo_macros_set_profile","arguments":{"keypad_profile":"wooting-uwu"}}}"#.utf8),
@@ -1357,8 +1494,8 @@ enum Tests {
         expect("client req.id 3", idGen.next(), UInt64(3))
         expect("client req.id 5", idGen.next(), UInt64(5))
 
-        // 14. AbilityManifest schema completeness (11 actions + version + health, events, surfaces)
-        let manifest = buildMacrosAbilityManifest()
+        // 14. AbilityManifest schema completeness & dynamic requires_approval (11 actions + version + health, events, surfaces)
+        let manifest = buildMacrosAbilityManifest(policy: .defaultOpen)
         let manifestCmds = (manifest["commands"] as? [[String: Any]]) ?? []
         expect("AbilityManifest exposes 13 commands (11 actions + version + health)", manifestCmds.count, 13)
         let cmdNames = Set(manifestCmds.compactMap { $0["name"] as? String })
@@ -1369,13 +1506,37 @@ enum Tests {
             "macros.set_hop_hotkey", "macros.run_action", "macros.version", "macros.health",
         ]
         expect("AbilityManifest command names exact match", cmdNames, expectedCmdNames)
-        let approvalRequiredNames = Set(manifestCmds.compactMap { cmd -> String? in
+        let defaultApprovalNames = Set(manifestCmds.compactMap { cmd -> String? in
             (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
         })
-        expect("AbilityManifest requires_approval true for exact 5 mutating/exec actions", approvalRequiredNames, [
+        expect("AbilityManifest requires_approval is empty under default allow policy", defaultApprovalNames, [])
+
+        let promptManifestCmds = (buildMacrosAbilityManifest(policy: MacrosMcpPolicy(tier: .promptUser))["commands"] as? [[String: Any]]) ?? []
+        let promptApprovalNames = Set(promptManifestCmds.compactMap { cmd -> String? in
+            (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
+        })
+        expect("AbilityManifest requires_approval true for exact 5 mutating/exec actions under prompt-user", promptApprovalNames, [
             "macros.set_action", "macros.remove_action", "macros.set_profile",
             "macros.set_hop_hotkey", "macros.run_action",
         ])
+
+        let execOnlyGateManifestCmds = (buildMacrosAbilityManifest(
+            policy: MacrosMcpPolicy(tier: .allow, requireApprovalForWrites: false, requireApprovalForExec: true)
+        )["commands"] as? [[String: Any]]) ?? []
+        let execOnlyApprovalNames = Set(execOnlyGateManifestCmds.compactMap { cmd -> String? in
+            (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
+        })
+        expect("AbilityManifest requires_approval true only for macros.run_action when allow_unapproved_exec = false",
+               execOnlyApprovalNames, ["macros.run_action"])
+
+        // Verify risk_tier remains intact even when requires_approval is false under default allow
+        let riskByName = Dictionary<String, String>(uniqueKeysWithValues: manifestCmds.compactMap { cmd -> (String, String)? in
+            guard let n = cmd["name"] as? String, let r = cmd["risk_tier"] as? String else { return nil }
+            return (n, r)
+        })
+        expect("risk_tier for macros.set_action stays write", riskByName["macros.set_action"], "write")
+        expect("risk_tier for macros.run_action stays privileged", riskByName["macros.run_action"], "privileged")
+        expect("risk_tier for macros.get_status stays read_only", riskByName["macros.get_status"], "read_only")
         for cmd in manifestCmds {
             let name = (cmd["name"] as? String) ?? "?"
             expect("command \(name) has non-empty description", ((cmd["description"] as? String) ?? "").isEmpty, false)
@@ -2081,9 +2242,9 @@ enum Tests {
         default_action = "prompt-user"
         [services.macros]
         mode = "prompt-user"
-        allow_unapproved_writes = true
+        allow_unapproved_writes = "not-a-bool"
         """))
-        expect("allow_unapproved_writes = true evaluates to off", badConstPolicy.tier, .off)
+        expect("invalid boolean allow_unapproved_writes evaluates to off", badConstPolicy.tier, .off)
         var badConstOffSnap = promptSnap
         badConstOffSnap.policy = badConstPolicy
         let offDenied = dispatchOwoCtlInbound(
@@ -2637,8 +2798,8 @@ enum Tests {
         expect("owo-component.json config_schema_path targets schemas/macros.schema.json",
                manifest["config_schema_path"] as? String, "schemas/macros.schema.json")
 
-        expect("owo-component.json default_policy_tier is fail-closed off",
-               manifest["default_policy_tier"] as? String, "off")
+        expect("owo-component.json default_policy_tier is default-open allow",
+               manifest["default_policy_tier"] as? String, "allow")
 
         if let uiSurface = manifest["ui_surface"] as? [String: Any] {
             let allowedUiKeys: Set<String> = ["surface", "title", "description", "bundle_dir", "icon"]
@@ -2715,6 +2876,167 @@ enum Tests {
         } else {
             failed += 1
             print("FAIL  could not read/parse macros.schema.json at \(schemaPath)")
+        }
+    }
+
+    /// Tier 3 (Sim): Policy transition simulation (`missing` -> `prompt-user` -> `allow` + `allow_unapproved_exec=false` -> `deny` -> corrupted)
+    /// and Tier 4 (Agent Fuzzing): `mcp-policy.toml` + `RULE-036` secret fuzzing.
+    static func runPolicyTransitionSimAndFuzzTests() {
+        var simConfig = MacrosConfig.default
+        simConfig.actions[.f17] = MacroAction(label: "Ping", kind: .type("pong"))
+        let fixedId: () -> String = { "apr_sim0123456789ab" }
+
+        func makeSnap(_ policy: MacrosMcpPolicy) -> RpcRuntimeSnapshot {
+            RpcRuntimeSnapshot(
+                version: "1.0.0",
+                pid: 4242,
+                uptimeSecs: 50,
+                nowEpochSecs: 1_700_000_000,
+                config: simConfig,
+                configWarning: nil,
+                registeredHotkeyCount: 1,
+                policy: policy,
+                accessibilityGranted: true,
+                automationPermissions: [:]
+            )
+        }
+
+        func approvalSetFromAbilitiesGet(_ snap: RpcRuntimeSnapshot) -> Set<String> {
+            let out = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 100, "method": "abilities.get", "params": [:]],
+                snapshot: snap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: fixedId
+            )
+            let result = out.replyEnvelope?["result"] as? [String: Any]
+            let products = (result?["products"] as? [[String: Any]]) ?? []
+            let abilities = products.first?["abilities"] as? [String: Any]
+            let cmds = (abilities?["commands"] as? [[String: Any]]) ?? []
+            return Set(cmds.compactMap { cmd -> String? in
+                (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
+            })
+        }
+
+        func invokeViaCtl(_ command: String, arguments: [String: Any], snap: RpcRuntimeSnapshot) -> (ok: Bool, code: String?) {
+            let out = dispatchOwoCtlInbound(
+                envelope: [
+                    "type": "req",
+                    "id": 101,
+                    "method": "command.invoke",
+                    "params": ["command": command, "arguments": arguments],
+                ],
+                snapshot: snap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: fixedId
+            )
+            let ok = jsonStrictBool(out.replyEnvelope?["ok"]) ?? false
+            let errCode = (out.replyEnvelope?["error"] as? [String: Any])?["code"] as? String
+            return (ok, errCode)
+        }
+
+        // Phase 1: missing mcp-policy.toml -> default-open allow
+        let p1 = evaluateMacrosMcpPolicy(.missing)
+        let s1 = makeSnap(p1)
+        expect("sim phase 1 (missing): abilities.get has zero requires_approval", approvalSetFromAbilitiesGet(s1), [])
+        expect("sim phase 1 (missing): macros.set_profile succeeds directly",
+               invokeViaCtl("macros.set_profile", arguments: ["keypad_profile": "wooting-uwu"], snap: s1).ok, true)
+        expect("sim phase 1 (missing): macros.run_action succeeds directly",
+               invokeViaCtl("macros.run_action", arguments: ["slot": "f17"], snap: s1).ok, true)
+
+        // Phase 2: transition to opt-in prompt-user
+        let p2 = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "prompt-user"
+        """))
+        let s2 = makeSnap(p2)
+        expect("sim phase 2 (prompt-user): abilities.get marks all 5 destructive commands requires_approval",
+               approvalSetFromAbilitiesGet(s2), [
+                   "macros.set_action", "macros.remove_action", "macros.set_profile",
+                   "macros.set_hop_hotkey", "macros.run_action",
+               ])
+        expect("sim phase 2 (prompt-user): macros.set_profile returns APPROVAL_REQUIRED",
+               invokeViaCtl("macros.set_profile", arguments: ["keypad_profile": "wooting-uwu"], snap: s2).code, "APPROVAL_REQUIRED")
+        expect("sim phase 2 (prompt-user): macros.run_action returns APPROVAL_REQUIRED",
+               invokeViaCtl("macros.run_action", arguments: ["slot": "f17"], snap: s2).code, "APPROVAL_REQUIRED")
+
+        // Phase 3: transition to allow + allow_unapproved_exec = false
+        let p3 = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "allow"
+        allow_unapproved_writes = true
+        allow_unapproved_exec = false
+        """))
+        let s3 = makeSnap(p3)
+        expect("sim phase 3 (allow + exec gate): abilities.get marks only macros.run_action requires_approval",
+               approvalSetFromAbilitiesGet(s3), ["macros.run_action"])
+        expect("sim phase 3 (allow + exec gate): macros.set_profile succeeds directly",
+               invokeViaCtl("macros.set_profile", arguments: ["keypad_profile": "wooting-uwu"], snap: s3).ok, true)
+        expect("sim phase 3 (allow + exec gate): macros.run_action returns APPROVAL_REQUIRED",
+               invokeViaCtl("macros.run_action", arguments: ["slot": "f17"], snap: s3).code, "APPROVAL_REQUIRED")
+
+        // Phase 4: transition to explicit deny
+        let p4 = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "allow"
+        [services.macros]
+        mode = "deny"
+        """))
+        let s4 = makeSnap(p4)
+        expect("sim phase 4 (deny): macros.get_status returns POLICY_DENIED",
+               invokeViaCtl("macros.get_status", arguments: [:], snap: s4).code, "POLICY_DENIED")
+        expect("sim phase 4 (deny): macros.set_profile returns POLICY_DENIED",
+               invokeViaCtl("macros.set_profile", arguments: ["keypad_profile": "wooting-uwu"], snap: s4).code, "POLICY_DENIED")
+
+        // Phase 5: transition to corrupted / malformed policy file -> fail closed to .off
+        let p5 = evaluateMacrosMcpPolicy(.loaded("schema_version = 1\n[services.macros\nmode = \"allow\"\n"))
+        let s5 = makeSnap(p5)
+        expect("sim phase 5 (corrupted): evaluates to .off", p5.tier, .off)
+        expect("sim phase 5 (corrupted): macros.get_status returns POLICY_DENIED",
+               invokeViaCtl("macros.get_status", arguments: [:], snap: s5).code, "POLICY_DENIED")
+
+        // Tier 4 (Agent Fuzzing): adversarial mcp-policy.toml inputs must all fail closed to .off (zero privilege escalation)
+        let adversarialPolicies: [(String, String)] = [
+            ("unknown tier", "schema_version = 1\ndefault_action = \"superadmin\"\n"),
+            ("unknown services.macros mode", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"root\"\n"),
+            ("conflicting duplicate default_action", "schema_version = 1\ndefault_action = \"deny\"\ndefault_action = \"allow\"\n"),
+            ("conflicting duplicate mode", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"deny\"\nmode = \"allow\"\n"),
+            ("duplicate allow_unapproved_writes", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\"\nallow_unapproved_writes = false\nallow_unapproved_writes = true\n"),
+            ("duplicate allow_unapproved_exec", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\"\nallow_unapproved_exec = false\nallow_unapproved_exec = true\n"),
+            ("string true for allow_unapproved_writes", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\"\nallow_unapproved_writes = \"true\"\n"),
+            ("uppercase TRUE for allow_unapproved_exec", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\"\nallow_unapproved_exec = TRUE\n"),
+            ("empty allow_unapproved_writes", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\"\nallow_unapproved_writes =\n"),
+            ("unknown key in services.macros", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\"\nbypass_all = true\n"),
+            ("fail_closed_on_invalid = false", "schema_version = 1\ndefault_action = \"allow\"\nfail_closed_on_invalid = false\n"),
+            ("immutable_via_mcp = false", "schema_version = 1\ndefault_action = \"allow\"\nimmutable_via_mcp = false\n"),
+            ("array of tables injection", "schema_version = 1\ndefault_action = \"allow\"\n[[services.macros]]\nmode = \"allow\"\n"),
+            ("unterminated multiline array", "schema_version = 1\ndefault_action = \"allow\"\n[profiles.dev]\ntool_allowlist = [\n\"owo_macros_get_status\"\n"),
+            ("services.macros missing mode", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nallow_unapproved_writes = true\n"),
+            ("NUL byte in mode", "schema_version = 1\ndefault_action = \"allow\"\n[services.macros]\nmode = \"allow\0\"\n"),
+            ("missing default_action", "schema_version = 1\n[services.macros]\nmode = \"allow\"\n"),
+        ]
+        for (label, raw) in adversarialPolicies {
+            let evaluated = evaluateMacrosMcpPolicy(.loaded(raw))
+            expect("fuzz policy '\(label)' fails closed to .off", evaluated.tier, .off)
+            expect("fuzz policy '\(label)' has non-empty reason", (evaluated.reason ?? "").isEmpty, false)
+        }
+
+        // Tier 4 (Agent Fuzzing): RULE-036 secrets in tool arguments must be rejected even under default-open allow
+        let secretPayloads: [(String, [String: Any])] = [
+            ("GitHub PAT in set_action type", ["slot": "f17", "type": "ghp_0123456789abcdefghijklmnopqrstuvwxyz"]),
+            ("OpenAI key in set_action label", ["slot": "f17", "label": "sk-proj-0123456789abcdefghijklmno", "type": "ok"]),
+            ("AWS key in set_action type", ["slot": "f17", "type": "AKIAIOSFODNN7EXAMPLE"]),
+            ("PEM private key in set_action type", ["slot": "f17", "type": "-----BEGIN OPENSSH PRIVATE KEY-----"]),
+        ]
+        for (label, args) in secretPayloads {
+            let res = invokeViaCtl("macros.set_action", arguments: args, snap: s1)
+            expect("fuzz RULE-036 '\(label)' rejected with SECRET_REJECTED under allow", res.code, "SECRET_REJECTED")
+            expect("fuzz RULE-036 '\(label)' never succeeds", res.ok, false)
         }
     }
 }

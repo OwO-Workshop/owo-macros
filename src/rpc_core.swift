@@ -287,14 +287,15 @@ func validateControlSocketPath(_ path: String) -> String? {
     return nil
 }
 
-/// Fail-closed MCP capability tiers per `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+/// MCP capability tiers per `.owo-spec/schemas/v1/mcp-policy.schema.json`, plus explicit opt-in `"deny"`.
 enum McpPolicyTier: String, Equatable {
     case off = "off"
+    case deny = "deny"
     case readOnly = "read-only"
     case promptUser = "prompt-user"
     case allow = "allow"
 
-    var isEnabled: Bool { self != .off }
+    var isEnabled: Bool { self != .off && self != .deny }
 }
 
 /// Bounded read state of `~/.config/owo/mcp-policy.toml` passed from the I/O shell into pure policy evaluation.
@@ -304,10 +305,44 @@ enum McpPolicySource: Equatable {
     case unusable(String)
 }
 
-/// Evaluated MCP policy for `services.macros`.
+/// Evaluated MCP policy for `services.macros` (default-open `allow` when no restrictive policy is configured).
 struct MacrosMcpPolicy: Equatable {
     let tier: McpPolicyTier
     let reason: String?
+    let requireApprovalForWrites: Bool
+    let requireApprovalForExec: Bool
+
+    static let defaultOpen = MacrosMcpPolicy(
+        tier: .allow,
+        reason: nil,
+        requireApprovalForWrites: false,
+        requireApprovalForExec: false
+    )
+
+    init(
+        tier: McpPolicyTier,
+        reason: String? = nil,
+        requireApprovalForWrites: Bool? = nil,
+        requireApprovalForExec: Bool? = nil
+    ) {
+        self.tier = tier
+        self.reason = reason
+        self.requireApprovalForWrites = requireApprovalForWrites ?? (tier == .promptUser)
+        self.requireApprovalForExec = requireApprovalForExec ?? (tier == .promptUser)
+    }
+
+    /// Returns whether `tool` requires an opt-in Micro-Approval Card + single-use `approval_token` under this policy.
+    func requiresApproval(for tool: MacrosTool) -> Bool {
+        switch tool {
+        case .setAction, .removeAction, .setProfile, .setHopHotkey:
+            return tier == .promptUser || requireApprovalForWrites
+        case .runAction:
+            return tier == .promptUser || requireApprovalForExec
+        case .getStatus, .listActions, .getProfile, .permissionStatus,
+             .requestPermission, .openPermissionSettings:
+            return false
+        }
+    }
 }
 
 /// Strips inline `#` comments outside quotes and trims ASCII whitespace from a single TOML line.
@@ -397,12 +432,11 @@ private func policyLineBracketDelta(_ line: String) -> Int {
     return delta
 }
 
-/// Evaluates `~/.config/owo/mcp-policy.toml` for `services.macros` (fail-closed to `.off` on any error or violated const).
+/// Evaluates `~/.config/owo/mcp-policy.toml` for `services.macros` (default-open `.allow` when missing; fail-closed to `.off` on any error or unusable file).
 func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
     switch source {
     case .missing:
-        // Standalone default per products/owo-macros.md §3; read-only queries run directly, mutations/exec denied until opted in.
-        return MacrosMcpPolicy(tier: .readOnly, reason: nil)
+        return MacrosMcpPolicy.defaultOpen
     case .unusable(let why):
         return MacrosMcpPolicy(tier: .off, reason: why)
     case .loaded(let text):
@@ -414,6 +448,8 @@ func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
         var defaultAction: McpPolicyTier?
         var sawMacrosSection = false
         var macrosMode: McpPolicyTier?
+        var allowUnapprovedWrites: Bool?
+        var allowUnapprovedExec: Bool?
         var arrayDepth = 0
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }) {
@@ -491,13 +527,15 @@ func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
                     }
                     macrosMode = tier
                 case "allow_unapproved_writes":
-                    guard val == "false" else {
-                        return MacrosMcpPolicy(tier: .off, reason: "services.macros.allow_unapproved_writes must be false")
+                    guard val == "true" || val == "false" else {
+                        return MacrosMcpPolicy(tier: .off, reason: "services.macros.allow_unapproved_writes must be a boolean")
                     }
+                    allowUnapprovedWrites = (val == "true")
                 case "allow_unapproved_exec":
-                    guard val == "false" else {
-                        return MacrosMcpPolicy(tier: .off, reason: "services.macros.allow_unapproved_exec must be false")
+                    guard val == "true" || val == "false" else {
+                        return MacrosMcpPolicy(tier: .off, reason: "services.macros.allow_unapproved_exec must be a boolean")
                     }
+                    allowUnapprovedExec = (val == "true")
                 default:
                     return MacrosMcpPolicy(tier: .off, reason: "unknown services.macros key '\(key)'")
                 }
@@ -519,7 +557,15 @@ func evaluateMacrosMcpPolicy(_ source: McpPolicySource) -> MacrosMcpPolicy {
         if sawMacrosSection && macrosMode == nil {
             return MacrosMcpPolicy(tier: .off, reason: "services.macros section missing required mode")
         }
-        return MacrosMcpPolicy(tier: macrosMode ?? fallbackTier, reason: nil)
+        let effectiveTier = macrosMode ?? fallbackTier
+        let requireWrites = effectiveTier == .promptUser || (allowUnapprovedWrites == false)
+        let requireExec = effectiveTier == .promptUser || (allowUnapprovedExec == false)
+        return MacrosMcpPolicy(
+            tier: effectiveTier,
+            reason: nil,
+            requireApprovalForWrites: requireWrites,
+            requireApprovalForExec: requireExec
+        )
     }
 }
 
@@ -762,15 +808,15 @@ enum MacrosTool: String, CaseIterable, Equatable {
         case .openPermissionSettings:
             return "Open macOS System Settings to the Accessibility or Automation privacy pane."
         case .setAction:
-            return "[Trust-boundary: prompt-user approval required] Stage a Micro-Approval Card to add or update a macro action in macros.toml."
+            return "Add or update a macro action in macros.toml."
         case .removeAction:
-            return "[Trust-boundary: prompt-user approval required] Stage a Micro-Approval Card to remove a macro action from macros.toml."
+            return "Remove a macro action from macros.toml."
         case .setProfile:
-            return "[Trust-boundary: prompt-user approval required] Stage a Micro-Approval Card to switch keypad_profile in macros.toml."
+            return "Switch keypad_profile in macros.toml."
         case .setHopHotkey:
-            return "[Trust-boundary: prompt-user approval required] Stage a Micro-Approval Card to change hop_hotkey in macros.toml."
+            return "Change hop_hotkey in macros.toml."
         case .runAction:
-            return "[Trust-boundary: prompt-user approval required] Stage a Micro-Approval Card to execute a configured macro action."
+            return "Execute a configured macro action."
         }
     }
 
@@ -1185,7 +1231,7 @@ private func extractApprovalToken(
     return (.present(tokenStr), cleanArgs)
 }
 
-/// Dispatches `tools/call` for the 11 `owo_macros_*` tools under fail-closed `mcp-policy.toml` gating.
+/// Dispatches `tools/call` for the 11 `owo_macros_*` tools under `mcp-policy.toml` gating (default-open `allow` with opt-in restrictions).
 private func dispatchToolCall(
     request: RpcRequest,
     snapshot: RpcRuntimeSnapshot,
@@ -1224,7 +1270,10 @@ private func dispatchToolCall(
     let arguments = extracted.cleanArguments
 
     guard snapshot.policy.tier.isEnabled else {
-        let why = snapshot.policy.reason ?? "services.macros is disabled in \(mcpPolicyDisplayPath)"
+        let defaultWhy = snapshot.policy.tier == .deny
+            ? "services.macros is denied in \(mcpPolicyDisplayPath)"
+            : "services.macros is disabled in \(mcpPolicyDisplayPath)"
+        let why = snapshot.policy.reason ?? defaultWhy
         return rpcErr(rpcErrorPolicyDenied, "tool '\(rawToolName)' denied by mcp-policy: \(why)")
     }
 
@@ -1244,6 +1293,9 @@ private func dispatchToolCall(
         buildCard: (_ argsSha: String) -> StagedApprovalCard,
         onApproved: () -> RpcDispatchOutcome
     ) -> RpcDispatchOutcome {
+        if !snapshot.policy.requiresApproval(for: tool) {
+            return onApproved()
+        }
         guard let argsSha = canonicalArgumentsSha256(arguments) else {
             return rpcErr(-32603, "failed to canonicalize arguments for approval binding")
         }

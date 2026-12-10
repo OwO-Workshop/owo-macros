@@ -148,6 +148,7 @@ private let owoCtlErrorCodes: Set<String> = [
     "PTY_ANCESTRY_DENIED",
     "POLICY_DENIED",
     "APPROVAL_REQUIRED",
+    "LOCKED_BY_HUMAN",
     "SECRET_REJECTED",
     "RATE_LIMITED",
     "TOO_MANY_INFLIGHT",
@@ -799,6 +800,40 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         }
         return .success(())
 
+    case "config.set":
+        let hasPatch = params["patch"] != nil
+        let hasConfig = params["config"] != nil
+        guard hasPatch != hasConfig else {
+            return .failure(.schemaViolation("config.set requires exactly one of patch or config"))
+        }
+        return .success(())
+
+    case "approval.status":
+        guard let aprId = params["approval_id"] as? String, isValidApprovalToken(aprId) else {
+            return .failure(.schemaViolation("approval.status approval_id is invalid"))
+        }
+        return .success(())
+
+    case let m where m.hasSuffix(".job.progress"):
+        let validJobStates: Set<String> = ["queued", "running", "succeeded", "failed", "cancelled"]
+        guard let state = params["state"] as? String, validJobStates.contains(state) else {
+            return .failure(.schemaViolation("job.progress state is invalid"))
+        }
+        if let rawPct = params["progress_pct"] {
+            guard let pct = jsonStrictInt64(rawPct), pct >= 0, pct <= 100 else {
+                return .failure(.schemaViolation("job.progress progress_pct must be 0..100"))
+            }
+        }
+        if let rawRef = params["result_ref"] {
+            guard let ref = rawRef as? [String: Any],
+                  let path = ref["path"] as? String, !path.isEmpty,
+                  !path.split(separator: "/", omittingEmptySubsequences: false).contains(".."),
+                  let sha = ref["sha256"] as? String, isValidHex64(sha) else {
+                return .failure(.schemaViolation("job.progress result_ref is invalid"))
+            }
+        }
+        return .success(())
+
     default:
         return .success(())
     }
@@ -981,17 +1016,21 @@ struct OwoCtlClientIdGenerator {
 
 // MARK: - AbilityManifest & Message Builders
 
-/// Returns the `risk_tier` and `requires_approval` metadata for a `MacrosTool`.
-func macrosToolRiskMetadata(_ tool: MacrosTool) -> (riskTier: String, requiresApproval: Bool) {
+/// Returns the `risk_tier` and policy-driven `requires_approval` metadata for a `MacrosTool`.
+func macrosToolRiskMetadata(
+    _ tool: MacrosTool,
+    policy: MacrosMcpPolicy = .defaultOpen
+) -> (riskTier: String, requiresApproval: Bool) {
+    let requiresApproval = policy.requiresApproval(for: tool)
     switch tool {
     case .getStatus, .listActions, .getProfile, .permissionStatus:
-        return ("read_only", false)
+        return ("read_only", requiresApproval)
     case .requestPermission, .openPermissionSettings:
-        return ("privileged", false)
+        return ("privileged", requiresApproval)
     case .setAction, .removeAction, .setProfile, .setHopHotkey:
-        return ("write", true)
+        return ("write", requiresApproval)
     case .runAction:
-        return ("privileged", true)
+        return ("privileged", requiresApproval)
     }
 }
 
@@ -1039,10 +1078,10 @@ private func macrosCommandOutputSchema(for commandName: String) -> [String: Any]
 }
 
 /// Builds the canonical `owo-ctl/v1` `AbilityManifest` (`abilities.schema.json`) for OwO Macros.
-func buildMacrosAbilityManifest() -> [String: Any] {
+func buildMacrosAbilityManifest(policy: MacrosMcpPolicy = .defaultOpen) -> [String: Any] {
     var commands: [[String: Any]] = MacrosTool.allCases.map { tool in
         let name = macrosCtlCommandName(for: tool)
-        let risk = macrosToolRiskMetadata(tool)
+        let risk = macrosToolRiskMetadata(tool, policy: policy)
         return [
             "name": name,
             "description": tool.description,
@@ -1143,14 +1182,15 @@ func buildOwoCtlRegisterEnvelope(
     id: UInt64,
     version: String,
     pid: UInt32,
-    directSocketPath: String = macrosSocketDisplayPath
+    directSocketPath: String = macrosSocketDisplayPath,
+    policy: MacrosMcpPolicy = .defaultOpen
 ) -> [String: Any] {
     var params: [String: Any] = [
         "service_id": macrosServiceName,
         "version": version,
         "pid": pid,
         "capabilities": owoCtlCapabilities,
-        "abilities": buildMacrosAbilityManifest(),
+        "abilities": buildMacrosAbilityManifest(policy: policy),
     ]
     if directSocketPath.utf8.count <= maxUnixSocketPathBytes && !directSocketPath.isEmpty {
         params["direct_socket_path"] = directSocketPath
@@ -1687,7 +1727,7 @@ func dispatchOwoCtlInbound(
                 "online": true,
                 "pid": snapshot.pid,
                 "capabilities": owoCtlCapabilities,
-                "abilities": buildMacrosAbilityManifest(),
+                "abilities": buildMacrosAbilityManifest(policy: snapshot.policy),
             ]
             return OwoCtlInboundOutcome(
                 replyEnvelope: ctlOkRes(id: id, result: ["products": [product]]),
