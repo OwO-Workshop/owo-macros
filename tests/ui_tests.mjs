@@ -102,6 +102,65 @@ test('ui/app.js and ui/macros_core.js contain zero innerHTML, eval, or external 
   }
 });
 
+test('embedded chrome contract: .owo-sidebar 2-tab switcher (Keymap / Setup), syncEmbeddedMode, zero hardcoded hexes', () => {
+  const html = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
+  assert.ok(!html.includes('owo-shell--no-sidebar'), 'shell must not use owo-shell--no-sidebar; .owo-sidebar collapses to 32px tab strip when embedded');
+  assert.ok(/<nav[^>]*class="[^"]*\bowo-sidebar\b[^"]*"[^>]*id="macros-tabs"/.test(html), 'expected <nav class="owo-sidebar" id="macros-tabs">');
+  assert.ok(html.includes('id="tab-keymap"'), 'missing tab-keymap');
+  assert.ok(html.includes('id="tab-setup"'), 'missing tab-setup');
+  assert.ok(html.includes('id="btn-capture-trigger"'), 'missing live key capture trigger button');
+  assert.ok(html.includes('id="btn-reload-config"'), 'missing reload config control on Setup tab');
+  assert.ok(!html.includes('theme-select'), 'redundant theme picker forbidden');
+
+  const css = fs.readFileSync(path.join(uiDir, 'app.css'), 'utf8');
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css), 'ui/app.css must contain zero hardcoded hex colors');
+
+  const appJs = fs.readFileSync(path.join(uiDir, 'app.js'), 'utf8');
+  assert.ok(appJs.includes('syncEmbeddedMode'), 'ui/app.js must call OwOUI.syncEmbeddedMode()');
+  assert.ok(
+    appJs.includes('window.location.pathname + window.location.search'),
+    'bootstrapToken replaceState must preserve window.location.search (?embedded=1)'
+  );
+});
+
+test('formatCapturedKeyChord formats modifiers, Hyper chord, function keys, and ignores bare modifiers', () => {
+  assert.equal(core.formatCapturedKeyChord({ key: 'Shift', shiftKey: true }), null);
+  assert.equal(core.formatCapturedKeyChord({ key: 'Meta', metaKey: true }), null);
+  assert.equal(core.formatCapturedKeyChord({ key: 'F16' }), 'F16');
+  assert.equal(core.formatCapturedKeyChord({ key: 'm', metaKey: true, shiftKey: true }), '⇧⌘M');
+  assert.equal(
+    core.formatCapturedKeyChord({ key: 'a', ctrlKey: true, altKey: true, shiftKey: true, metaKey: true }),
+    'Hyper+A'
+  );
+  assert.equal(core.formatCapturedKeyChord({ key: ' ', altKey: true }), '⌥Space');
+});
+
+test('buildInterceptRules and deriveEmbeddedStatusPill derive live Setup and subnav state', () => {
+  const rules = core.buildInterceptRules({
+    hopHotkey: 'F13',
+    enabled: true,
+    profile: 'owo-pad',
+    actions: {
+      f16: { label: 'Approve', type: 'owo.approvals.accept' },
+      macro_1: { label: 'Other Profile', type: 'ignored' },
+    },
+  });
+  assert.equal(rules.length, 2);
+  assert.equal(rules[0].trigger, 'F13');
+  assert.equal(rules[1].trigger, 'F16');
+  assert.equal(rules[1].label, 'Approve');
+
+  const keymapPill = core.deriveEmbeddedStatusPill('keymap', { enabled: true }, true, { accessibility: 'granted' });
+  assert.equal(keymapPill.label, 'System-Wide Intercept');
+
+  const setupPill = core.deriveEmbeddedStatusPill('setup', { enabled: true }, true, { accessibility: 'granted' });
+  assert.equal(setupPill.label, 'CGEventTap Active');
+  assert.equal(setupPill.pillClass, 'owo-pill--happy');
+
+  const setupMissing = core.deriveEmbeddedStatusPill('setup', { enabled: true }, true, { accessibility: 'not_granted' });
+  assert.equal(setupMissing.pillClass, 'owo-pill--alert');
+});
+
 // ---------------------------------------------------------------------------
 // Tier 1: Pure Core Logic (Profiles, Collisions, oneOf, Hop Settings, Routes)
 // ---------------------------------------------------------------------------

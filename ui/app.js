@@ -27,6 +27,9 @@
     selectedSlot: 'f16',
     editorKind: 'type',
     editorArgv: [''],
+    capturingKey: false,
+    lastCapturedChord: null,
+    lastTestFeedback: null,
     badgeHandle: null,
   };
 
@@ -73,7 +76,11 @@
           // Restricted storage context.
         }
         try {
-          window.history.replaceState(null, '', window.location.pathname + (parts[2] ? `#${parts[2]}` : ''));
+          window.history.replaceState(
+            null,
+            '',
+            window.location.pathname + window.location.search + (parts[2] ? `#${parts[2]}` : '')
+          );
         } catch (_err) {
           // Restricted history API.
         }
@@ -167,6 +174,9 @@
     if (byUser) {
       state.tabPinnedByUser = true;
     }
+    if (state.tab === 'setup' && state.capturingKey) {
+      stopKeyCapture();
+    }
     const keymapTab = document.getElementById('tab-keymap');
     const setupTab = document.getElementById('tab-setup');
     const keymapPanel = document.getElementById('panel-keymap');
@@ -179,6 +189,8 @@
     setupTab.setAttribute('aria-selected', String(isSetup));
     keymapPanel.classList.toggle('is-hidden', isSetup);
     setupPanel.classList.toggle('is-hidden', !isSetup);
+
+    renderBadgeAndStatus();
   }
 
   function renderBadgeAndStatus() {
@@ -191,21 +203,40 @@
       pill.className = `owo-pill ${info.pillClass}`;
       pill.textContent = info.label;
     }
+    const subnavPill = document.getElementById('macros-subnav-status');
+    if (subnavPill) {
+      const embeddedInfo = core.deriveEmbeddedStatusPill(
+        state.tab,
+        state.status,
+        state.reachable,
+        state.permissions
+      );
+      subnavPill.className = `owo-pill ${embeddedInfo.pillClass} macros-subnav-status`;
+      subnavPill.textContent = embeddedInfo.label;
+    }
   }
 
   function renderProfileSwitcher() {
     const host = document.getElementById('profile-switcher');
     clearNode(host);
     for (const prof of core.PROFILES) {
-      const btn = el('button', 'owo-segment', prof.label);
+      const btn = el('button', 'owo-segment', prof.shortLabel || prof.label);
       btn.type = 'button';
       const active = state.profile === prof.id;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', String(active));
       btn.dataset.profile = prof.id;
+      btn.title = prof.deviceTitle || prof.label;
       btn.addEventListener('click', () => handleSwitchProfile(prof.id));
       host.appendChild(btn);
     }
+  }
+
+  function slotAccentForIndex(idx) {
+    const mod = idx % 3;
+    if (mod === 1) return 'info';
+    if (mod === 2) return 'purple';
+    return 'brass';
   }
 
   function renderKeypadGrid() {
@@ -220,7 +251,7 @@
       state.selectedSlot = slots[0].slot;
     }
 
-    for (const entry of slots) {
+    slots.forEach((entry, idx) => {
       const tile = el('button', 'owo-keycap-tile');
       tile.type = 'button';
       tile.setAttribute('role', 'option');
@@ -228,29 +259,29 @@
       tile.classList.toggle('is-selected', selected);
       tile.setAttribute('aria-selected', String(selected));
       tile.dataset.slot = entry.slot;
+      tile.dataset.slotAccent = slotAccentForIndex(idx);
 
-      const top = el('div', 'owo-keycap-tile-top');
-      top.appendChild(el('span', 'owo-keycap-slot owo-mono', entry.slot));
-      top.appendChild(el('kbd', 'owo-kbd', entry.keyName));
-      tile.appendChild(top);
+      const displayCode = (core.SLOT_DISPLAY_CODES && core.SLOT_DISPLAY_CODES[entry.slot]) || entry.keyName;
+      tile.appendChild(el('span', 'owo-keycap-code', displayCode));
 
-      const labelText = entry.action && entry.action.label ? entry.action.label : 'Unbound slot';
-      tile.appendChild(el('div', 'owo-keycap-label', labelText));
-      tile.appendChild(el('div', 'owo-keycap-preview owo-mono', core.describeActionSummary(entry.action)));
+      const labelText = entry.action && entry.action.label ? entry.action.label : 'Unbound';
+      tile.appendChild(el('span', 'owo-keycap-label', labelText));
 
-      const foot = el('div', 'owo-keycap-tile-foot');
-      const tagClass = entry.kind ? 'owo-kind-tag' : 'owo-kind-tag owo-kind-tag--empty';
-      foot.appendChild(el('span', tagClass, entry.kind ? entry.kind.toUpperCase() : 'EMPTY'));
-      tile.appendChild(foot);
+      const metaText = entry.kind
+        ? `${entry.keyName} · ${entry.kind.toUpperCase()}`
+        : `${entry.keyName} · Empty`;
+      tile.appendChild(el('span', 'owo-keycap-meta owo-mono', metaText));
 
       tile.addEventListener('click', () => {
         state.selectedSlot = entry.slot;
+        state.lastCapturedChord = null;
+        state.lastTestFeedback = null;
         renderKeypadGrid();
         populateEditorForSelectedSlot();
       });
 
       grid.appendChild(tile);
-    }
+    });
 
     const inactive = core.inactiveBindingsForProfile(state.profile, state.actions);
     const wrap = document.getElementById('inactive-bindings-wrap');
@@ -271,6 +302,77 @@
         li.appendChild(right);
         list.appendChild(li);
       }
+    }
+  }
+
+  function renderCaptureFeedback() {
+    const node = document.getElementById('editor-capture-feedback');
+    const captureBtn = document.getElementById('btn-capture-trigger');
+    if (state.capturingKey) {
+      captureBtn.textContent = 'Listening… (Esc)';
+      captureBtn.classList.add('owo-btn-primary');
+      node.textContent = 'Press any key, hotkey chord, or keypad button to capture…';
+      node.classList.remove('is-hidden');
+      return;
+    }
+    captureBtn.textContent = 'Capture Key';
+    captureBtn.classList.remove('owo-btn-primary');
+    if (state.lastTestFeedback) {
+      node.textContent = state.lastTestFeedback;
+      node.classList.remove('is-hidden');
+    } else if (state.lastCapturedChord) {
+      node.textContent = `Captured trigger: ${state.lastCapturedChord}`;
+      node.classList.remove('is-hidden');
+    } else {
+      node.textContent = '';
+      node.classList.add('is-hidden');
+    }
+  }
+
+  function onCaptureKeyDown(event) {
+    if (!state.capturingKey) {
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      stopKeyCapture();
+      return;
+    }
+    const chord = core.formatCapturedKeyChord(event);
+    if (!chord) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    state.lastCapturedChord = chord;
+    state.lastTestFeedback = null;
+    stopKeyCapture();
+    updateTriggerDisplay();
+    renderCaptureFeedback();
+  }
+
+  function startKeyCapture() {
+    state.capturingKey = true;
+    state.lastTestFeedback = null;
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    renderCaptureFeedback();
+  }
+
+  function stopKeyCapture() {
+    state.capturingKey = false;
+    window.removeEventListener('keydown', onCaptureKeyDown, true);
+    renderCaptureFeedback();
+  }
+
+  function updateTriggerDisplay() {
+    const slot = state.selectedSlot;
+    const keyName = core.SLOT_KEY_NAMES[slot] || slot.toUpperCase();
+    const displayCode = (core.SLOT_DISPLAY_CODES && core.SLOT_DISPLAY_CODES[slot]) || keyName;
+    const triggerNode = document.getElementById('editor-trigger-display');
+    if (triggerNode) {
+      triggerNode.textContent = state.lastCapturedChord
+        ? `Pad ${displayCode} (${keyName}) · ${state.lastCapturedChord}`
+        : `Pad ${displayCode} · ${keyName}`;
     }
   }
 
@@ -312,7 +414,7 @@
         state.editorArgv[idx] = input.value;
       });
 
-      const removeBtn = el('button', 'owo-btn owo-btn-action', '×');
+      const removeBtn = el('button', 'owo-btn owo-btn-sm', '×');
       removeBtn.type = 'button';
       removeBtn.setAttribute('aria-label', `Remove argument ${idx + 1}`);
       removeBtn.disabled = state.editorArgv.length <= 1;
@@ -332,11 +434,15 @@
   function populateEditorForSelectedSlot() {
     const slot = state.selectedSlot;
     const keyName = core.SLOT_KEY_NAMES[slot] || slot.toUpperCase();
+    const displayCode = (core.SLOT_DISPLAY_CODES && core.SLOT_DISPLAY_CODES[slot]) || keyName;
     const existing = state.actions[slot] || null;
 
+    document.getElementById('editor-slot-heading').textContent = `SLOT / INTERCEPT EDITOR · ${displayCode}`;
     document.getElementById('editor-slot-subtitle').textContent = `Editing slot ${slot} (${keyName})`;
     document.getElementById('editor-slot-kbd').textContent = keyName;
     document.getElementById('editor-label').value = existing && existing.label ? existing.label : '';
+    updateTriggerDisplay();
+    renderCaptureFeedback();
 
     const kind = core.actionKindOf(existing) || 'type';
     document.getElementById('editor-type-input').value = kind === 'type' && existing ? existing.type : '';
@@ -406,7 +512,7 @@
       li.appendChild(label);
 
       const btns = el('div', 'owo-terminal-order-btns');
-      const upBtn = el('button', 'owo-btn owo-btn-action', '↑');
+      const upBtn = el('button', 'owo-btn owo-btn-sm', '↑');
       upBtn.type = 'button';
       upBtn.setAttribute('aria-label', `Move ${meta.label} up`);
       upBtn.disabled = idx === 0;
@@ -415,7 +521,7 @@
         renderHopCard();
       });
 
-      const downBtn = el('button', 'owo-btn owo-btn-action', '↓');
+      const downBtn = el('button', 'owo-btn owo-btn-sm', '↓');
       downBtn.type = 'button';
       downBtn.setAttribute('aria-label', `Move ${meta.label} down`);
       downBtn.disabled = idx === ordered.length - 1;
@@ -462,6 +568,52 @@
     return 'owo-pill--idle';
   }
 
+  function renderSetupRulesAndHardware() {
+    const rules = core.buildInterceptRules({
+      hopHotkey: state.hopHotkey,
+      enabled: state.enabled,
+      profile: state.profile,
+      actions: state.actions,
+    });
+    const rulesCount = document.getElementById('intercept-rules-count');
+    if (rulesCount) {
+      rulesCount.textContent = `${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}`;
+    }
+    const rulesList = document.getElementById('intercept-rules-list');
+    if (rulesList) {
+      clearNode(rulesList);
+      for (const rule of rules) {
+        const li = el('li', 'macros-rule-row');
+        li.appendChild(el('span', 'macros-rule-trigger owo-mono', rule.trigger));
+        li.appendChild(el('span', 'macros-rule-target owo-mono', `${rule.label} · ${rule.summary}`));
+        rulesList.appendChild(li);
+      }
+    }
+
+    const hwList = document.getElementById('hardware-profiles-list');
+    const hwCount = document.getElementById('hardware-devices-count');
+    if (hwCount) {
+      hwCount.textContent = `${core.PROFILES.length} DEVICES`;
+    }
+    if (hwList) {
+      clearNode(hwList);
+      for (const prof of core.PROFILES) {
+        const li = document.createElement('li');
+        const active = state.profile === prof.id;
+        const btn = el('button', active ? 'macros-device-row is-active' : 'macros-device-row');
+        btn.type = 'button';
+        btn.dataset.profile = prof.id;
+        btn.setAttribute('aria-pressed', String(active));
+        btn.appendChild(el('span', '', prof.deviceTitle || prof.label));
+        const badge = el('span', active ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle', active ? 'ACTIVE' : 'READY');
+        btn.appendChild(badge);
+        btn.addEventListener('click', () => handleSwitchProfile(prof.id));
+        li.appendChild(btn);
+        hwList.appendChild(li);
+      }
+    }
+  }
+
   function renderPermissionsAndHealth() {
     const accState = state.permissions.accessibility || 'not_granted';
     const accPill = document.getElementById('perm-accessibility-pill');
@@ -494,6 +646,8 @@
     const sockPill = document.getElementById('perm-socket-pill');
     sockPill.className = state.reachable ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--alert';
     sockPill.textContent = state.reachable ? '0600 AF_UNIX online' : '0600 AF_UNIX offline';
+
+    renderSetupRulesAndHardware();
 
     const kv = document.getElementById('daemon-health-kv');
     clearNode(kv);
@@ -614,6 +768,7 @@
       if (res && res.cancelled) {
         return;
       }
+      state.lastTestFeedback = `Saved ${state.selectedSlot} (${state.editorKind})`;
       ui.toast(`Saved slot ${state.selectedSlot}`, 'ok');
       await refreshAll();
     } catch (err) {
@@ -629,8 +784,12 @@
       if (res && res.cancelled) {
         return;
       }
+      state.lastTestFeedback = `Test executed ${state.selectedSlot} successfully`;
+      renderCaptureFeedback();
       ui.toast(`Executed ${state.selectedSlot}`, 'ok');
     } catch (err) {
+      state.lastTestFeedback = `Test failed: ${err.message || 'execution error'}`;
+      renderCaptureFeedback();
       setBanner(errNode, err.message || 'Failed to execute slot action');
     }
   }
@@ -643,6 +802,8 @@
       if (res && res.cancelled) {
         return;
       }
+      state.lastCapturedChord = null;
+      state.lastTestFeedback = `Cleared ${state.selectedSlot}`;
       ui.toast(`Cleared slot ${state.selectedSlot}`, 'ok');
       await refreshAll();
     } catch (err) {
@@ -727,10 +888,30 @@
     }
   }
 
+  async function handleReloadConfig() {
+    try {
+      await callMacrosTool('reload_config', {});
+      ui.toast('Reloaded macros.toml', 'ok');
+      await refreshAll();
+    } catch (err) {
+      ui.toast(err.message || 'Failed to reload macros.toml', 'error');
+    }
+  }
+
   function wireEvents() {
     document.getElementById('tab-keymap').addEventListener('click', () => setActiveTab('keymap', true));
     document.getElementById('tab-setup').addEventListener('click', () => setActiveTab('setup', true));
     document.getElementById('btn-refresh').addEventListener('click', () => refreshAll());
+    document.getElementById('btn-reload-config').addEventListener('click', handleReloadConfig);
+    document.getElementById('btn-refresh-diagnostics').addEventListener('click', () => refreshAll());
+
+    document.getElementById('btn-capture-trigger').addEventListener('click', () => {
+      if (state.capturingKey) {
+        stopKeyCapture();
+      } else {
+        startKeyCapture();
+      }
+    });
 
     const kindButtons = document.querySelectorAll('#editor-kind-switcher .owo-segment');
     for (const btn of kindButtons) {
@@ -761,6 +942,9 @@
   }
 
   function init() {
+    if (typeof ui.syncEmbeddedMode === 'function') {
+      ui.syncEmbeddedMode();
+    }
     bootstrapToken();
     bootstrapTheme();
 
