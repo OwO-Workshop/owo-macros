@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en" data-owo-theme="owo_brass">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>OwO Macros</title>
+  <link rel="icon" type="image/svg+xml" href="/icons/owo-macros.svg">
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/themes.css">
+  <link rel="stylesheet" href="/owo-ui.css">
+  <link rel="stylesheet" href="/macros/app.css">
+  <script src="/owo-ui.js" defer></script>
+  <script src="/macros/macros_core.js" defer></script>
+  <script src="/macros/app.js" defer></script>
+</head>
+<body>
+  <div class="owo-shell owo-shell--no-sidebar">
+    <header class="owo-topbar" role="banner">
+      <div class="owo-topbar-title">
+        <div class="owo-segmented" role="tablist" aria-label="OwO Macros sections" id="macros-tabs">
+          <button type="button" class="owo-segment is-active" role="tab" id="tab-keymap" aria-selected="true" data-tab="keymap">
+            Keymap &amp; Actions
+          </button>
+          <button type="button" class="owo-segment" role="tab" id="tab-setup" aria-selected="false" data-tab="setup">
+            Setup &amp; Permissions
+          </button>
+        </div>
+      </div>
+      <div class="owo-topbar-actions" id="macros-topbar-actions">
+        <button type="button" class="owo-btn" id="btn-refresh">Refresh</button>
+        <span class="owo-pill owo-pill--idle" id="macros-status-pill" aria-live="polite">connecting</span>
+      </div>
+    </header>
+
+    <main class="owo-main" id="macros-main" role="main">
+      <div class="owo-banner owo-banner--error is-hidden" id="macros-error-banner" role="alert"></div>
+
+      <section class="owo-stack" id="panel-keymap" role="tabpanel" aria-labelledby="tab-keymap">
+        <article class="owo-card" id="card-keypad">
+          <header class="owo-card-header">
+            <div>
+              <h2>Keypad Profile &amp; Keymap</h2>
+              <p class="owo-muted">Switch hardware presets non-destructively and click a keycap to edit its action.</p>
+            </div>
+            <div class="owo-segmented" role="group" aria-label="Keypad profile" id="profile-switcher"></div>
+          </header>
+          <div class="owo-card-body owo-stack">
+            <div class="owo-keypad-grid owo-keypad-grid--pad" id="keypad-grid" role="listbox" aria-label="Macro slots"></div>
+            <details class="owo-inactive-disclosure is-hidden" id="inactive-bindings-wrap">
+              <summary id="inactive-bindings-summary">Inactive bindings (other profile)</summary>
+              <ul class="owo-inactive-list" id="inactive-bindings-list"></ul>
+            </details>
+          </div>
+        </article>
+
+        <article class="owo-card" id="card-editor">
+          <header class="owo-card-header">
+            <div>
+              <h2>Macro Slot Action Editor</h2>
+              <p class="owo-muted" id="editor-slot-subtitle">Select a keycap above to configure its action.</p>
+            </div>
+            <span class="owo-kbd" id="editor-slot-kbd">F16</span>
+          </header>
+          <div class="owo-card-body owo-stack">
+            <div class="owo-field">
+              <label class="owo-label" for="editor-label">Label (optional, 1–64 chars)</label>
+              <input class="owo-input" id="editor-label" type="text" maxlength="64" placeholder="e.g. Run Tests">
+            </div>
+
+            <div class="owo-field">
+              <span class="owo-label">Action kind (oneOf: type XOR run XOR script)</span>
+              <div class="owo-segmented" role="group" aria-label="Action kind" id="editor-kind-switcher">
+                <button type="button" class="owo-segment is-active" data-kind="type" aria-pressed="true">Type Text</button>
+                <button type="button" class="owo-segment" data-kind="run" aria-pressed="false">Run Command</button>
+                <button type="button" class="owo-segment" data-kind="script" aria-pressed="false">User Script</button>
+              </div>
+            </div>
+
+            <div class="owo-field" id="editor-pane-type">
+              <div class="owo-field-head">
+                <label class="owo-label" for="editor-type-input">Literal text to type</label>
+                <span class="owo-mono owo-muted" id="editor-type-counter">0 / 1024</span>
+              </div>
+              <textarea class="owo-textarea owo-mono" id="editor-type-input" rows="4" maxlength="1024" placeholder="Literal text typed into the active application"></textarea>
+            </div>
+
+            <div class="owo-field is-hidden" id="editor-pane-run">
+              <div class="owo-field-head">
+                <span class="owo-label">Command argv (1–32 args, direct execve — no shell)</span>
+                <button type="button" class="owo-btn owo-btn-action" id="btn-add-arg">+ Add arg</button>
+              </div>
+              <div class="owo-argv-list" id="editor-argv-list"></div>
+              <p class="owo-muted owo-note">Executed directly via <code>execve</code> without a shell; pipes, globs, and quotes are literal arguments.</p>
+            </div>
+
+            <div class="owo-field is-hidden" id="editor-pane-script">
+              <label class="owo-label" for="editor-script-input">Executable script path (1–512 chars; no &ldquo;..&rdquo; traversal or symlinks)</label>
+              <input class="owo-input owo-mono" id="editor-script-input" type="text" maxlength="512" placeholder="~/.config/owo/scripts/my-macro.sh">
+            </div>
+
+            <div class="owo-banner owo-banner--error is-hidden" id="editor-inline-error" role="alert"></div>
+          </div>
+          <footer class="owo-card-footer owo-editor-actions">
+            <button type="button" class="owo-btn owo-btn-primary owo-btn-action" id="btn-save-slot">Save Slot</button>
+            <button type="button" class="owo-btn owo-btn-action" id="btn-test-slot">Test Run</button>
+            <button type="button" class="owo-btn owo-btn-danger owo-btn-action" id="btn-clear-slot">Clear</button>
+          </footer>
+        </article>
+
+        <article class="owo-card" id="card-hop">
+          <header class="owo-card-header">
+            <div>
+              <h2>F13 Hop Routing</h2>
+              <p class="owo-muted">Global hotkey toggle, Hop key assignment, OwO Mux probe timeout, and fallback terminal order.</p>
+            </div>
+            <label class="owo-toggle-wrap" for="hop-enabled">
+              <input type="checkbox" id="hop-enabled">
+              <span>Global Hotkeys Enabled</span>
+            </label>
+          </header>
+          <div class="owo-card-body owo-stack">
+            <div class="owo-form-grid">
+              <div class="owo-field">
+                <label class="owo-label" for="hop-hotkey-select">Hop hotkey (F1–F20)</label>
+                <div class="owo-row">
+                  <select class="owo-select owo-select--inline" id="hop-hotkey-select"></select>
+                  <button type="button" class="owo-btn owo-btn-action" id="btn-save-hop-key">Apply Key</button>
+                </div>
+                <div class="owo-collision-row is-hidden" id="hop-collision-wrap" role="status">
+                  <span class="owo-pill owo-pill--alert" id="hop-collision-pill">Collision</span>
+                </div>
+              </div>
+
+              <div class="owo-field">
+                <label class="owo-label" for="hop-timeout-input">Mux probe timeout (50–2000 ms)</label>
+                <input class="owo-input owo-mono" id="hop-timeout-input" type="number" min="50" max="2000" step="50" value="500">
+              </div>
+            </div>
+
+            <div class="owo-field">
+              <span class="owo-label">Fallback terminals priority (max 4, top wins when OwO Mux is inactive)</span>
+              <ul class="owo-terminal-list" id="fallback-terminals-list"></ul>
+            </div>
+
+            <div class="owo-banner owo-banner--error is-hidden" id="hop-inline-error" role="alert"></div>
+          </div>
+          <footer class="owo-card-footer">
+            <button type="button" class="owo-btn owo-btn-primary owo-btn-action" id="btn-save-hop-settings">Save Hop Settings</button>
+          </footer>
+        </article>
+      </section>
+
+      <section class="owo-stack is-hidden" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup">
+        <article class="owo-card" id="card-permissions">
+          <header class="owo-card-header">
+            <div>
+              <h2>macOS Permissions (TCC) &amp; Daemon Health</h2>
+              <p class="owo-muted">Grant Accessibility for global typing/hotkeys and Automation for terminal Hop fallback.</p>
+            </div>
+            <span class="owo-pill owo-pill--idle" id="perm-socket-pill">0600 AF_UNIX</span>
+          </header>
+          <div class="owo-card-body owo-stack">
+            <div class="owo-perm-grid">
+              <div class="owo-perm-row">
+                <div class="owo-perm-meta">
+                  <strong>Accessibility</strong>
+                  <span class="owo-muted">Required for typing macros and global hotkey dispatch.</span>
+                </div>
+                <div class="owo-perm-controls">
+                  <span class="owo-pill owo-pill--idle" id="perm-accessibility-pill">unknown</span>
+                  <button type="button" class="owo-btn owo-btn-primary owo-btn-action" id="btn-req-accessibility">Request</button>
+                  <button type="button" class="owo-btn owo-btn-action" id="btn-open-accessibility">Open Settings</button>
+                </div>
+              </div>
+
+              <div class="owo-perm-row">
+                <div class="owo-perm-meta">
+                  <strong>Automation (AppleEvents)</strong>
+                  <span class="owo-muted">Used to focus fallback terminals when OwO Mux is not active.</span>
+                  <div class="owo-auto-targets" id="perm-automation-targets"></div>
+                </div>
+                <div class="owo-perm-controls">
+                  <span class="owo-pill owo-pill--idle" id="perm-automation-pill">unknown</span>
+                  <button type="button" class="owo-btn owo-btn-action" id="btn-req-automation">Request</button>
+                  <button type="button" class="owo-btn owo-btn-action" id="btn-open-automation">Open Settings</button>
+                </div>
+              </div>
+            </div>
+
+            <dl class="owo-kv-list" id="daemon-health-kv"></dl>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

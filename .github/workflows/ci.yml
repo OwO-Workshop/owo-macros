@@ -49,6 +49,11 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: ./install.sh test
 
+      - name: Run OwO Macros UI bundle manifest & unit/fuzz tests
+        run: |
+          python3 scripts/gen-ui-manifest.py --check
+          node tests/ui_tests.mjs
+
       - name: Build OwO Macros.app (arm64-apple-macos15)
         env:
           TMPDIR: ${{ runner.temp }}
@@ -60,15 +65,22 @@ jobs:
           test -s "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns"
           file "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/AppIcon.icns" | grep -q "Mac OS X icon"
           test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/macros.toml"
+          test -f "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/ui/bundle-manifest.json"
           test -x "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources/uninstall.sh"
           python3 - "$RUNNER_TEMP/owo-macros-build/OwO Macros.app/Contents/Resources" ".owo-spec/schemas/v1/macros.schema.json" <<'PY'
-          import json, os, sys
+          import hashlib, json, os, sys
           res_dir, spec_schema_path = sys.argv[1], sys.argv[2]
           manifest = json.load(open(os.path.join(res_dir, "owo-component.json"), encoding="utf-8"))
           rel = manifest["config_schema_path"]
           assert not os.path.isabs(rel) and ".." not in rel.split("/"), rel
           bundled = json.load(open(os.path.join(res_dir, rel), encoding="utf-8"))
           assert bundled == json.load(open(spec_schema_path, encoding="utf-8")), "schema drift"
+          bundle_dir = os.path.join(res_dir, manifest["ui_surface"]["bundle_dir"])
+          bm = json.load(open(os.path.join(bundle_dir, "bundle-manifest.json"), encoding="utf-8"))
+          assert bm["schemaVersion"] == 1 and bm["surface"] == "macros" and bm["entry"] == "index.html"
+          for name, meta in bm["files"].items():
+              data = open(os.path.join(bundle_dir, name), "rb").read()
+              assert len(data) == meta["bytes"] and hashlib.sha256(data).hexdigest() == meta["sha256"], name
           PY
 
       - name: Verify Hardened Runtime and zero-network entitlements
