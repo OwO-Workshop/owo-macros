@@ -247,8 +247,17 @@ private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Boo
           st.st_size <= maxPolicyFileBytes else {
         return false
     }
-    guard let data = FileManager.default.contents(atPath: path),
-          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+    guard let data = FileManager.default.contents(atPath: path) else {
+        return false
+    }
+    let rawObj: Any
+    do {
+        rawObj = try JSONSerialization.jsonObject(with: data)
+    } catch {
+        log("ignoring unreadable approval card at \(path): \(error.localizedDescription)")
+        return false
+    }
+    guard let obj = rawObj as? [String: Any],
           let rawExp = obj["expires_at_secs"],
           let expSecs = parseStrictNonNegativeUInt64(rawExp) else {
         return false
@@ -258,8 +267,14 @@ private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Boo
 
 /// Safely prunes expired `apr_*.json` cards from the retired legacy `macros/approvals/` folder if present.
 func pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64) {
-    guard verifyPrivateDirectory(legacyMacrosApprovalsFolder),
-          let legacyFiles = try? FileManager.default.contentsOfDirectory(atPath: legacyMacrosApprovalsFolder) else {
+    guard verifyPrivateDirectory(legacyMacrosApprovalsFolder) else {
+        return
+    }
+    let legacyFiles: [String]
+    do {
+        legacyFiles = try FileManager.default.contentsOfDirectory(atPath: legacyMacrosApprovalsFolder)
+    } catch {
+        log("failed to list legacy approvals folder: \(error.localizedDescription)")
         return
     }
     for name in legacyFiles where name.hasPrefix("apr_") && name.hasSuffix(".json") {
@@ -303,9 +318,11 @@ private func persistStagedApprovalCard(_ card: StagedApprovalCard, nowEpochSecs:
     }
 
     let jsonDict = card.toJSONDictionary()
-    guard JSONSerialization.isValidJSONObject(jsonDict),
-          let data = try? JSONSerialization.data(withJSONObject: jsonDict, options: [.prettyPrinted, .sortedKeys]),
-          let text = String(data: data, encoding: .utf8) else {
+    guard JSONSerialization.isValidJSONObject(jsonDict) else {
+        throw LocalFileError.writeFailed("failed to encode Micro-Approval Card")
+    }
+    let data = try JSONSerialization.data(withJSONObject: jsonDict, options: [.prettyPrinted, .sortedKeys])
+    guard let text = String(data: data, encoding: .utf8) else {
         throw LocalFileError.writeFailed("failed to encode Micro-Approval Card")
     }
     let targetPath = approvalsDir + "/" + card.id + ".json"

@@ -392,29 +392,34 @@ func registerHotkeys(using config: MacrosConfig) {
     }
     registeredHotKeyRefs.removeAll()
     registeredKeys = bindings
-    hotkeyCountLock.lock()
-    cachedRegisteredHotkeyCount = bindings.count
-    hotkeyCountLock.unlock()
     activeConfig = config
 
     if bindings.isEmpty {
+        hotkeyCountLock.lock()
+        cachedRegisteredHotkeyCount = 0
+        hotkeyCountLock.unlock()
         log("macros disabled in \(macrosDisplayPath); unregistered global hotkeys")
         owoCtlClient?.publishLiveState()
         return
     }
 
-    for (index, entry) in registeredKeys.enumerated() {
-        for modifiers in [0, controlKey, optionKey, shiftKey, cmdKey] {
-            var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: owoHotKeySignature, id: UInt32(index))
-            let status = RegisterEventHotKey(entry.code, UInt32(modifiers), id, GetApplicationEventTarget(), 0, &ref)
-            if status == noErr, let ref {
-                registeredHotKeyRefs.append(ref)
-            } else {
-                log("couldn't register \(entry.key) on \(entry.name) with modifiers \(modifiers) (error \(status); another app may hold this hotkey)")
-            }
+    let modifierMasks = [0, controlKey, optionKey, shiftKey, cmdKey]
+    let outcome = registerCarbonBindings(registeredKeys, modifierMasks: modifierMasks) { index, code, modifiers in
+        var ref: EventHotKeyRef?
+        let id = EventHotKeyID(signature: owoHotKeySignature, id: index)
+        let status = RegisterEventHotKey(code, UInt32(modifiers), id, GetApplicationEventTarget(), 0, &ref)
+        if status == noErr, let ref {
+            registeredHotKeyRefs.append(ref)
+            return 0
         }
+        return status == noErr ? -1 : status
     }
+    for failure in outcome.failures {
+        log("couldn't register \(failure.key) on \(failure.name) with modifiers \(failure.modifiers) (error \(failure.status); another app may hold this hotkey)")
+    }
+    hotkeyCountLock.lock()
+    cachedRegisteredHotkeyCount = outcome.registeredBindingCount
+    hotkeyCountLock.unlock()
     owoCtlClient?.publishLiveState()
 }
 

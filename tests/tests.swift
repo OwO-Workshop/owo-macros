@@ -3343,5 +3343,63 @@ enum Tests {
             expect("fuzz #40 '\(label)' fails with \(expectedCode)", res.errCode, expectedCode)
             expect("fuzz #40 '\(label)' never succeeds", res.ok, false)
         }
+
+        // Wave 3 (#51): StageDockerPlanner rollback-on-AX-failure and registerCarbonBindings partial/full failure tracking
+        do {
+            let rectA = StageRect(x: 100, y: 100, width: 800, height: 600)
+            let eventA = StageEvent(rect: rectA, visible: true, focused: true, nativeFullscreen: false)
+            var planner = StageDockerPlanner()
+            let saved = planner
+            let cmd1 = planner.plan(next: eventA, targetWindowFullScreen: false)
+            expect("StageDockerPlanner emits applyFrame on first visible event", cmd1, .applyFrame(rectA, raise: true))
+            // Simulate AXError failure rollback: caller restores previous planner so retry re-emits applyFrame.
+            planner = saved
+            let cmdRetry = planner.plan(next: eventA, targetWindowFullScreen: false)
+            expect("StageDockerPlanner re-emits applyFrame after AXError rollback", cmdRetry, .applyFrame(rectA, raise: true))
+            // Duplicate event after successful apply emits noop.
+            let cmdDup = planner.plan(next: eventA, targetWindowFullScreen: false)
+            expect("StageDockerPlanner deduplicates identical event after success", cmdDup, .noop)
+            // Focus regain emits raise; rollback on AXRaise failure allows retry.
+            let unfocused = StageEvent(rect: rectA, visible: true, focused: false, nativeFullscreen: false)
+            _ = planner.plan(next: unfocused, targetWindowFullScreen: false)
+            let beforeRaise = planner
+            expect("StageDockerPlanner emits raise on focus regain", planner.plan(next: eventA, targetWindowFullScreen: false), .raise)
+            planner = beforeRaise
+            expect("StageDockerPlanner re-emits raise after AXRaise failure rollback", planner.plan(next: eventA, targetWindowFullScreen: false), .raise)
+            // Hide emits hide; rollback on AXMinimized failure allows retry.
+            let hidden = StageEvent(rect: rectA, visible: false, focused: false, nativeFullscreen: false)
+            let beforeHide = planner
+            expect("StageDockerPlanner emits hide when visible flips false", planner.plan(next: hidden, targetWindowFullScreen: false), .hide)
+            planner = beforeHide
+            expect("StageDockerPlanner re-emits hide after AXMinimized failure rollback", planner.plan(next: hidden, targetWindowFullScreen: false), .hide)
+        }
+
+        do {
+            let bindings = resolveCarbonHotkeys(.default) ?? []
+            expect("default config resolves 4 Carbon bindings", bindings.count, 4)
+            let masks = [0, 1, 2, 4, 8]
+
+            // All succeed
+            let allOk = registerCarbonBindings(bindings, modifierMasks: masks) { _, _, _ in 0 }
+            expect("registerCarbonBindings all-ok reports full binding count", allOk.registeredBindingCount, 4)
+            expect("registerCarbonBindings all-ok reports 20 combos", allOk.registeredComboCount, 20)
+            expect("registerCarbonBindings all-ok reports 0 failures", allOk.failures.count, 0)
+
+            // Partial failure: 2 of 4 bindings fail base registration (status -9878 / eventHotKeyExistsErr)
+            let partial = registerCarbonBindings(bindings, modifierMasks: masks) { index, _, modifiers in
+                if (index == 1 || index == 3) && modifiers == 0 { return -9878 }
+                return 0
+            }
+            expect("registerCarbonBindings partial failure reports actual 2 registered bindings", partial.registeredBindingCount, 2)
+            expect("registerCarbonBindings partial failure reports 18 combos", partial.registeredComboCount, 18)
+            expect("registerCarbonBindings partial failure records 2 failures", partial.failures.count, 2)
+            expect("registerCarbonBindings partial failure preserves OSStatus", partial.failures.first?.status, -9878)
+
+            // Total failure
+            let allFail = registerCarbonBindings(bindings, modifierMasks: masks) { _, _, _ in -9878 }
+            expect("registerCarbonBindings total failure reports 0 registered bindings", allFail.registeredBindingCount, 0)
+            expect("registerCarbonBindings total failure reports 0 combos", allFail.registeredComboCount, 0)
+            expect("registerCarbonBindings total failure records all 20 failures", allFail.failures.count, 20)
+        }
     }
 }

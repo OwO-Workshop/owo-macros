@@ -2,6 +2,6 @@
   "max_sockaddr_builders": 1,
   "max_unsafe_sites": 12,
   "max_file_loc": 1784,
-  "max_try_optional_sites": 22,
+  "max_try_optional_sites": 19,
   "max_applescript_calls": 5
 }
