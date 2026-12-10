@@ -1493,7 +1493,7 @@ configWatcher = watcher
 
 pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64(max(0, Date().timeIntervalSince1970)))
 
-let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
 let rpcServer = ControlSocketServer(version: appVersion)
 if rpcServer.start() {
     controlSocketServer = rpcServer
