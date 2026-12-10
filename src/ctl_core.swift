@@ -981,17 +981,21 @@ struct OwoCtlClientIdGenerator {
 
 // MARK: - AbilityManifest & Message Builders
 
-/// Returns the `risk_tier` and `requires_approval` metadata for a `MacrosTool`.
-func macrosToolRiskMetadata(_ tool: MacrosTool) -> (riskTier: String, requiresApproval: Bool) {
+/// Returns the `risk_tier` and policy-driven `requires_approval` metadata for a `MacrosTool`.
+func macrosToolRiskMetadata(
+    _ tool: MacrosTool,
+    policy: MacrosMcpPolicy = .defaultOpen
+) -> (riskTier: String, requiresApproval: Bool) {
+    let requiresApproval = policy.requiresApproval(for: tool)
     switch tool {
     case .getStatus, .listActions, .getProfile, .permissionStatus:
-        return ("read_only", false)
+        return ("read_only", requiresApproval)
     case .requestPermission, .openPermissionSettings:
-        return ("privileged", false)
+        return ("privileged", requiresApproval)
     case .setAction, .removeAction, .setProfile, .setHopHotkey:
-        return ("write", true)
+        return ("write", requiresApproval)
     case .runAction:
-        return ("privileged", true)
+        return ("privileged", requiresApproval)
     }
 }
 
@@ -1039,10 +1043,10 @@ private func macrosCommandOutputSchema(for commandName: String) -> [String: Any]
 }
 
 /// Builds the canonical `owo-ctl/v1` `AbilityManifest` (`abilities.schema.json`) for OwO Macros.
-func buildMacrosAbilityManifest() -> [String: Any] {
+func buildMacrosAbilityManifest(policy: MacrosMcpPolicy = .defaultOpen) -> [String: Any] {
     var commands: [[String: Any]] = MacrosTool.allCases.map { tool in
         let name = macrosCtlCommandName(for: tool)
-        let risk = macrosToolRiskMetadata(tool)
+        let risk = macrosToolRiskMetadata(tool, policy: policy)
         return [
             "name": name,
             "description": tool.description,
@@ -1143,14 +1147,15 @@ func buildOwoCtlRegisterEnvelope(
     id: UInt64,
     version: String,
     pid: UInt32,
-    directSocketPath: String = macrosSocketDisplayPath
+    directSocketPath: String = macrosSocketDisplayPath,
+    policy: MacrosMcpPolicy = .defaultOpen
 ) -> [String: Any] {
     var params: [String: Any] = [
         "service_id": macrosServiceName,
         "version": version,
         "pid": pid,
         "capabilities": owoCtlCapabilities,
-        "abilities": buildMacrosAbilityManifest(),
+        "abilities": buildMacrosAbilityManifest(policy: policy),
     ]
     if directSocketPath.utf8.count <= maxUnixSocketPathBytes && !directSocketPath.isEmpty {
         params["direct_socket_path"] = directSocketPath
@@ -1687,7 +1692,7 @@ func dispatchOwoCtlInbound(
                 "online": true,
                 "pid": snapshot.pid,
                 "capabilities": owoCtlCapabilities,
-                "abilities": buildMacrosAbilityManifest(),
+                "abilities": buildMacrosAbilityManifest(policy: snapshot.policy),
             ]
             return OwoCtlInboundOutcome(
                 replyEnvelope: ctlOkRes(id: id, result: ["products": [product]]),

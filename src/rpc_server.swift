@@ -126,9 +126,9 @@ private func readStrictPrivateRegularFile(at path: String, displayPath: String) 
     return .loaded(data)
 }
 
-/// Reads `~/.config/owo/mcp-policy.toml` with strict `0600` non-symlink verification for fail-closed policy gating.
-private func readStrictMcpPolicySource() -> McpPolicySource {
-    let parent = (mcpPolicyFile as NSString).deletingLastPathComponent
+/// Reads `~/.config/owo/mcp-policy.toml` (or an explicit path in tests) with strict `0600` non-symlink verification for fail-closed policy gating.
+func readStrictMcpPolicySource(at path: String = mcpPolicyFile) -> McpPolicySource {
+    let parent = (path as NSString).deletingLastPathComponent
     var parentStat = stat()
     if lstat(parent, &parentStat) != 0 {
         if errno == ENOENT { return .missing }
@@ -143,7 +143,7 @@ private func readStrictMcpPolicySource() -> McpPolicySource {
         return .unusable("unsafe parent folder permissions for \(mcpPolicyDisplayPath)")
     }
 
-    switch readStrictPrivateRegularFile(at: mcpPolicyFile, displayPath: mcpPolicyDisplayPath) {
+    switch readStrictPrivateRegularFile(at: path, displayPath: mcpPolicyDisplayPath) {
     case .missing:
         return .missing
     case .unusable(let reason):
@@ -412,6 +412,7 @@ func consumeOnDiskApprovalToken(_ request: ApprovalVerificationRequest) -> Appro
 /// Local `0600` `AF_UNIX` Service RPC v1 server owned by `OwO Macros.app`.
 final class ControlSocketServer {
     private let socketPath: String
+    private let policyFilePath: String
     private let version: String
     private let startTimeUptimeNs: UInt64
     private let acceptQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.rpc.accept", qos: .utility)
@@ -421,8 +422,9 @@ final class ControlSocketServer {
     private var listenFd: Int32 = -1
     private var stopped = false
 
-    init(socketPath: String = macrosControlSocketPath, version: String) {
+    init(socketPath: String = macrosControlSocketPath, policyFilePath: String = mcpPolicyFile, version: String) {
         self.socketPath = socketPath
+        self.policyFilePath = policyFilePath
         self.version = version
         self.startTimeUptimeNs = DispatchTime.now().uptimeNanoseconds
     }
@@ -654,9 +656,9 @@ final class ControlSocketServer {
         var config = MacrosConfig.default
         var configWarning: String? = nil
         var hotkeyCount = 0
-        var policy = MacrosMcpPolicy(tier: .readOnly, reason: nil)
+        var policy = MacrosMcpPolicy.defaultOpen
         if includeConfig {
-            policy = evaluateMacrosMcpPolicy(readStrictMcpPolicySource())
+            policy = evaluateMacrosMcpPolicy(readStrictMcpPolicySource(at: policyFilePath))
             let loaded = loadConfigFromDisk()
             config = loaded.config
             configWarning = loaded.warning
