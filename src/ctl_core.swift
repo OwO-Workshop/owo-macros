@@ -148,6 +148,7 @@ private let owoCtlErrorCodes: Set<String> = [
     "PTY_ANCESTRY_DENIED",
     "POLICY_DENIED",
     "APPROVAL_REQUIRED",
+    "LOCKED_BY_HUMAN",
     "SECRET_REJECTED",
     "RATE_LIMITED",
     "TOO_MANY_INFLIGHT",
@@ -796,6 +797,40 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         }
         guard let mode = params["handoff_mode"] as? String, owoCtlHubHandoffModes.contains(mode) else {
             return .failure(.schemaViolation("invalid hub.draining handoff_mode"))
+        }
+        return .success(())
+
+    case "config.set":
+        let hasPatch = params["patch"] != nil
+        let hasConfig = params["config"] != nil
+        guard hasPatch != hasConfig else {
+            return .failure(.schemaViolation("config.set requires exactly one of patch or config"))
+        }
+        return .success(())
+
+    case "approval.status":
+        guard let aprId = params["approval_id"] as? String, isValidApprovalToken(aprId) else {
+            return .failure(.schemaViolation("approval.status approval_id is invalid"))
+        }
+        return .success(())
+
+    case let m where m.hasSuffix(".job.progress"):
+        let validJobStates: Set<String> = ["queued", "running", "succeeded", "failed", "cancelled"]
+        guard let state = params["state"] as? String, validJobStates.contains(state) else {
+            return .failure(.schemaViolation("job.progress state is invalid"))
+        }
+        if let rawPct = params["progress_pct"] {
+            guard let pct = jsonStrictInt64(rawPct), pct >= 0, pct <= 100 else {
+                return .failure(.schemaViolation("job.progress progress_pct must be 0..100"))
+            }
+        }
+        if let rawRef = params["result_ref"] {
+            guard let ref = rawRef as? [String: Any],
+                  let path = ref["path"] as? String, !path.isEmpty,
+                  !path.split(separator: "/", omittingEmptySubsequences: false).contains(".."),
+                  let sha = ref["sha256"] as? String, isValidHex64(sha) else {
+                return .failure(.schemaViolation("job.progress result_ref is invalid"))
+            }
         }
         return .success(())
 
