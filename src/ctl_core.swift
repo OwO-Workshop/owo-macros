@@ -7,8 +7,6 @@ let owoCtlProtocolName = "owo-ctl"
 let owoCtlProtocolSemver = "2.0.0"
 let owoCtlMinProtocolSemver = "2.0.0"
 let owoCtlSpecVersion = "2.0.0"
-let owoCtlProtocolVersion = owoCtlProtocolSemver
-let owoCtlMinProtocolVersion = owoCtlMinProtocolSemver
 let owoCtlMaxFrameBytes = 262_144
 let owoCtlMaxEventPayloadBytes = 4_096
 let owoCtlMaxJsonDepth = 64
@@ -58,7 +56,7 @@ struct OwoCtlSemVer: Equatable, Comparable, CustomStringConvertible {
 }
 
 /// Fleet protocol compatibility verdict (`hello.schema.json#/$defs/protocolCompat`).
-enum OwoCtlProtocolCompat: String, Equatable, CaseIterable {
+enum OwoCtlProtocolCompat: String, Equatable {
     case current
     case minorBehind = "minor_behind"
     case minorAhead = "minor_ahead"
@@ -70,8 +68,6 @@ enum OwoCtlProtocolCompat: String, Equatable, CaseIterable {
 /// Verified outcome of a SemVer 2.0.0 `hello` handshake negotiation.
 struct NegotiatedOwoCtlVersion: Equatable {
     let negotiatedSemver: OwoCtlSemVer
-    let serverSemver: OwoCtlSemVer
-    let serverMinSemver: OwoCtlSemVer
     let compat: OwoCtlProtocolCompat
 }
 
@@ -79,13 +75,6 @@ struct NegotiatedOwoCtlVersion: Equatable {
 enum OwoCtlVersionError: Error, Equatable {
     case invalidFormat(String)
     case unsupportedVersion(String)
-
-    var message: String {
-        switch self {
-        case .invalidFormat(let msg), .unsupportedVersion(let msg):
-            return msg
-        }
-    }
 }
 
 /// Pure SemVer 2.0.0 `hello` result negotiator matching `owo-ctl/src/client.rs` and `version.rs`.
@@ -129,12 +118,7 @@ func negotiateOwoCtlHelloResult(
     }
     let expected = min(client, server)
     let floor = max(clientMin, serverMin)
-    guard expected >= floor,
-          negotiated >= clientMin,
-          negotiated <= client,
-          negotiated >= serverMin,
-          negotiated <= server,
-          negotiated == expected else {
+    guard expected >= floor, negotiated == expected else {
         return .failure(.unsupportedVersion("negotiated version \(negotiated) outside supported bounds (client=\(clientMin)..\(client), server=\(serverMin)..\(server))"))
     }
     let compat: OwoCtlProtocolCompat
@@ -147,8 +131,6 @@ func negotiateOwoCtlHelloResult(
     }
     return .success(NegotiatedOwoCtlVersion(
         negotiatedSemver: negotiated,
-        serverSemver: server,
-        serverMinSemver: serverMin,
         compat: compat
     ))
 }
@@ -301,6 +283,10 @@ private func isValidSurfacePath(_ value: String) -> Bool {
 
 private func isValidCapability(_ value: String) -> Bool {
     matchesAsciiRegex(value, pattern: "^[a-z][a-z0-9_.-]{1,63}$")
+}
+
+private func isValidSessionId(_ value: String) -> Bool {
+    matchesAsciiRegex(value, pattern: "^ses_[0-9a-f]{16,64}$")
 }
 
 /// Decodes and validates a 4-byte `u32 BE` frame length header before any payload allocation.
@@ -844,6 +830,30 @@ private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void
             guard let compatStr = rawCompat as? String, OwoCtlProtocolCompat(rawValue: compatStr) != nil else {
                 return .failure(.schemaViolation("hello result protocol_compat is invalid"))
             }
+        }
+        guard let daemonVer = result["daemon_version"] as? String, !daemonVer.isEmpty, daemonVer.count <= 64 else {
+            return .failure(.schemaViolation("hello result daemon_version must be 1..64 chars"))
+        }
+        guard let sessionId = result["session_id"] as? String, isValidSessionId(sessionId) else {
+            return .failure(.schemaViolation("hello result session_id is invalid"))
+        }
+        guard let maxFrame = jsonStrictInt64(result["max_frame_bytes"]),
+              maxFrame >= 4096, maxFrame <= Int64(owoCtlMaxFrameBytes) else {
+            return .failure(.schemaViolation("hello result max_frame_bytes must be 4096..\(owoCtlMaxFrameBytes)"))
+        }
+        guard let pingMs = jsonStrictInt64(result["ping_interval_ms"]), pingMs >= 1000, pingMs <= 60_000 else {
+            return .failure(.schemaViolation("hello result ping_interval_ms must be 1000..60000"))
+        }
+        guard let idleMs = jsonStrictInt64(result["idle_timeout_ms"]), idleMs >= 3000, idleMs <= 300_000 else {
+            return .failure(.schemaViolation("hello result idle_timeout_ms must be 3000..300000"))
+        }
+        guard let caps = result["capabilities"] as? [String], caps.count <= 64, caps.allSatisfy(isValidCapability) else {
+            return .failure(.schemaViolation("hello result capabilities must be <= 64 valid capability strings"))
+        }
+        guard let snapshot = result["snapshot"] as? [String: Any],
+              let theme = snapshot["theme_preset"] as? String, owoCtlThemePresets.contains(theme),
+              let configRev = jsonStrictInt64(snapshot["config_rev"]), configRev >= 0 else {
+            return .failure(.schemaViolation("hello result snapshot must carry valid theme_preset and config_rev >= 0"))
         }
     }
     if let diffs = result["diffs"] as? [[String: Any]] {

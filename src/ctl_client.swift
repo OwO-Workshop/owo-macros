@@ -46,6 +46,14 @@ private func socketNodeIdentity(at path: String) -> SocketNodeIdentity? {
     )
 }
 
+/// Strips ASCII control characters and clamps length before interpolating peer-supplied error metadata into logs/state.
+private func sanitizeCtlLogField(_ raw: Any?, fallback: String, maxLen: Int = 64) -> String {
+    guard let s = raw as? String, !s.isEmpty else { return fallback }
+    let cleaned = String(s.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+    guard !cleaned.isEmpty else { return fallback }
+    return cleaned.count > maxLen ? String(cleaned.prefix(maxLen)) : cleaned
+}
+
 /// Reads macOS `_CS_DARWIN_USER_TEMP_DIR` via `confstr(3)` (never falls back to `/tmp` or `$TMPDIR`).
 func darwinUserTempDirectory() -> String? {
     let needed = confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
@@ -433,14 +441,13 @@ final class OwoCtlClient {
     }
 
     /// Transitions to a non-spamming `versionMismatch` state that waits via `EVFILT_VNODE` until `owod.sock` is replaced.
-    private func enterVersionMismatch(_ reason: String, socketPath: String) {
-        let nodeId = socketNodeIdentity(at: socketPath)
+    private func enterVersionMismatch(_ reason: String, socketPath: String, socketIdentity: SocketNodeIdentity?) {
         stateLock.lock()
         let wasStopped = (state == .stopped)
         if !wasStopped {
             state = .versionMismatch(reason)
             negotiatedProtocolSemver = nil
-            mismatchSocketIdentity = nodeId
+            mismatchSocketIdentity = socketIdentity
         }
         stateLock.unlock()
         guard !wasStopped else { return }
@@ -487,7 +494,18 @@ final class OwoCtlClient {
             fd = Darwin.open(watchDir, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         }
         guard fd >= 0 else {
-            scheduleReconnect()
+            if case .versionMismatch = currentState() {
+                // Retry attaching the watcher on a slow cap instead of wedging permanently or spinning connect().
+                reconnectWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, case .versionMismatch = self.currentState() else { return }
+                    self.attachDirectoryWatcher(for: sockPath)
+                }
+                reconnectWorkItem = item
+                lifecycleQueue.asyncAfter(deadline: .now() + .milliseconds(Int(ctlMaxBackoffMs)), execute: item)
+            } else {
+                scheduleReconnect()
+            }
             return
         }
 
@@ -520,11 +538,28 @@ final class OwoCtlClient {
         }
         dirWatcher = source
         source.resume()
-        // Close the TOCTOU window where `owod.sock` appears between `lstat() == ENOENT` and `EVFILT_VNODE` arming.
-        if case .watching = currentState(), case .ready = inspectOwodSocketPath(sockPath) {
-            lifecycleQueue.async { [weak self] in
-                self?.attemptConnectOrWatch()
+        // Close TOCTOU windows where `owod.sock` appeared or was replaced before `EVFILT_VNODE` armed.
+        switch currentState() {
+        case .watching:
+            if case .ready = inspectOwodSocketPath(sockPath) {
+                lifecycleQueue.async { [weak self] in
+                    self?.attemptConnectOrWatch()
+                }
             }
+        case .versionMismatch:
+            let currentNode = socketNodeIdentity(at: sockPath)
+            stateLock.lock()
+            let prevNode = mismatchSocketIdentity
+            let changed = (currentNode == nil || prevNode == nil || currentNode != prevNode)
+            if changed { mismatchSocketIdentity = nil }
+            stateLock.unlock()
+            if changed {
+                lifecycleQueue.async { [weak self] in
+                    self?.attemptConnectOrWatch()
+                }
+            }
+        default:
+            break
         }
     }
 
@@ -569,6 +604,8 @@ final class OwoCtlClient {
                 dst[idx] = UInt8(bitPattern: b)
             }
         }
+        // Capture socket node identity before connect() so a concurrent socket replacement isn't mistaken for the old incompatible socket.
+        let connectedNodeId = socketNodeIdentity(at: path)
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -622,15 +659,15 @@ final class OwoCtlClient {
             let code = errObj?["code"] as? String
             _ = Darwin.close(fd)
             if code == "UNSUPPORTED_VERSION" {
-                let errMsg = (errObj?["message"] as? String) ?? "unsupported owo-ctl protocol version"
+                let errMsg = sanitizeCtlLogField(errObj?["message"], fallback: "unsupported owo-ctl protocol version", maxLen: 256)
                 if let data = errObj?["data"] as? [String: Any] {
-                    let srv = (data["server_version"] as? String) ?? "unknown"
-                    let srvMin = (data["server_min_version"] as? String) ?? "unknown"
-                    let cli = (data["client_version"] as? String) ?? owoCtlProtocolSemver
-                    let cmd = (data["upgrade_cmd"] as? String) ?? "owo update"
-                    enterVersionMismatch("\(errMsg) (server=\(srv), server_min=\(srvMin), client=\(cli), upgrade_cmd=\(cmd))", socketPath: path)
+                    let srv = sanitizeCtlLogField(data["server_version"], fallback: "unknown")
+                    let srvMin = sanitizeCtlLogField(data["server_min_version"], fallback: "unknown")
+                    let cli = sanitizeCtlLogField(data["client_version"], fallback: owoCtlProtocolSemver)
+                    let cmd = sanitizeCtlLogField(data["upgrade_cmd"], fallback: "owo update")
+                    enterVersionMismatch("\(errMsg) (server=\(srv), server_min=\(srvMin), client=\(cli), upgrade_cmd=\(cmd))", socketPath: path, socketIdentity: connectedNodeId)
                 } else {
-                    enterVersionMismatch("\(errMsg) (client=\(owoCtlProtocolSemver))", socketPath: path)
+                    enterVersionMismatch("\(errMsg) (client=\(owoCtlProtocolSemver))", socketPath: path, socketIdentity: connectedNodeId)
                 }
             } else {
                 scheduleReconnect()
@@ -648,7 +685,7 @@ final class OwoCtlClient {
             negotiated = ok
         case .failure(.unsupportedVersion(let reason)):
             _ = Darwin.close(fd)
-            enterVersionMismatch(reason, socketPath: path)
+            enterVersionMismatch(reason, socketPath: path, socketIdentity: connectedNodeId)
             return
         case .failure(.invalidFormat(let reason)):
             _ = Darwin.close(fd)

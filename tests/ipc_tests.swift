@@ -630,7 +630,11 @@ enum IpcTests {
             // 4d. Tier 2 (Integration): minor-behind negotiation (client 2.0.0 vs server 2.1.0)
             do {
                 let minorDir = "\(dir)/m"
-                try? FileManager.default.createDirectory(atPath: minorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                do {
+                    try FileManager.default.createDirectory(atPath: minorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    check(false, "failed to create minorDir \(minorDir): \(error)")
+                }
                 let minorSock = "\(minorDir)/o.sock"
                 let listenFd = bindUnixListener(at: minorSock, mode: 0o600) ?? -1
                 check(listenFd >= 0, "mock minor-2.1.0 owod socket bound")
@@ -688,7 +692,11 @@ enum IpcTests {
             // 4e. Tier 2 (Integration): major mismatch in helloResult -> fail closed to .versionMismatch without spinning
             do {
                 let majDir = "\(dir)/x"
-                try? FileManager.default.createDirectory(atPath: majDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                do {
+                    try FileManager.default.createDirectory(atPath: majDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    check(false, "failed to create majDir \(majDir): \(error)")
+                }
                 let majSock = "\(majDir)/o.sock"
                 let listenFd = bindUnixListener(at: majSock, mode: 0o600) ?? -1
                 check(listenFd >= 0, "mock major-mismatch owod socket bound")
@@ -743,7 +751,11 @@ enum IpcTests {
             // 4f. Tier 3 (Sim): owod UNSUPPORTED_VERSION -> zero spin -> EVFILT_VNODE socket replacement -> v2.0.0 recovery
             do {
                 let simDir = "\(dir)/s"
-                try? FileManager.default.createDirectory(atPath: simDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                do {
+                    try FileManager.default.createDirectory(atPath: simDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    check(false, "failed to create simDir \(simDir): \(error)")
+                }
                 let simSock = "\(simDir)/o.sock"
 
                 let v1ListenFd = bindUnixListener(at: simSock, mode: 0o600) ?? -1
@@ -789,7 +801,8 @@ enum IpcTests {
                 check(enteredMismatch, "sim: OwoCtlClient entered .versionMismatch with structured UNSUPPORTED_VERSION metadata")
 
                 // Touch an unrelated file in the watched directory to prove spurious directory events do NOT trigger reconnect spin.
-                FileManager.default.createFile(atPath: "\(simDir)/unrelated.tmp", contents: Data("x".utf8))
+                check(FileManager.default.createFile(atPath: "\(simDir)/unrelated.tmp", contents: Data("x".utf8)),
+                      "sim: created unrelated temp file in watched directory")
                 Thread.sleep(forTimeInterval: 0.4)
                 countLock.lock(); let acceptsBeforeUpgrade = v1Accepts; countLock.unlock()
                 check(acceptsBeforeUpgrade == 1, "sim: zero reconnect spin on UNSUPPORTED_VERSION (accepts=\(acceptsBeforeUpgrade))")
