@@ -164,6 +164,7 @@ final class OwoCtlClient {
     private let onBrokeredConfig: (_ config: BrokeredMacrosConfig) -> Void
     private let onDrainAndExit: (_ deadlineMs: Int) -> Void
     private let nextApprovalId: () -> String
+    private let runtimeHooks: RpcRuntimeHooks
     private let logMessage: (String) -> Void
 
     private let lifecycleQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-lifecycle", qos: .utility)
@@ -201,6 +202,7 @@ final class OwoCtlClient {
         onBrokeredConfig: @escaping (_ config: BrokeredMacrosConfig) -> Void,
         onDrainAndExit: @escaping (_ deadlineMs: Int) -> Void,
         nextApprovalId: @escaping () -> String,
+        runtimeHooks: RpcRuntimeHooks = makeLiveRpcRuntimeHooks(),
         logMessage: @escaping (String) -> Void
     ) {
         self.version = version
@@ -212,6 +214,7 @@ final class OwoCtlClient {
         self.onBrokeredConfig = onBrokeredConfig
         self.onDrainAndExit = onDrainAndExit
         self.nextApprovalId = nextApprovalId
+        self.runtimeHooks = runtimeHooks
         self.logMessage = logMessage
 
         let env = ProcessInfo.processInfo.environment
@@ -786,7 +789,7 @@ final class OwoCtlClient {
                 needsAutomation = (cmd == "macros.permission_status" || cmd == "macros.request_permission")
                 if cmd.hasPrefix("macros."),
                    let tool = MacrosTool.resolve(String(cmd.dropFirst("macros.".count))) {
-                    serializeMutation = tool.isDestructive
+                    serializeMutation = tool.isDestructive || tool == .reloadConfig
                 } else {
                     serializeMutation = false
                 }
@@ -809,7 +812,8 @@ final class OwoCtlClient {
                     isMacroExecuting: self.isMacroExecuting(),
                     lastConfigBlake3: lastBlake3,
                     nextApprovalId: self.nextApprovalId,
-                    consumeApprovalToken: consumeOnDiskApprovalToken
+                    consumeApprovalToken: consumeOnDiskApprovalToken,
+                    hooks: self.runtimeHooks
                 )
                 if case .rpcSideEffect(let rpcEffect) = outcome.sideEffect {
                     let errMsg = self.executeRpcSideEffect(rpcEffect, snapshot.nowEpochSecs)

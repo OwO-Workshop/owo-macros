@@ -334,12 +334,14 @@ struct MacrosMcpPolicy: Equatable {
     /// Returns whether `tool` requires an opt-in Micro-Approval Card + single-use `approval_token` under this policy.
     func requiresApproval(for tool: MacrosTool) -> Bool {
         switch tool {
-        case .setAction, .removeAction, .setProfile, .setHopHotkey:
+        case .setAction, .removeAction, .setProfile, .setHopHotkey,
+             .setEnabled, .setHopSettings, .repairConfig:
             return tier == .promptUser || requireApprovalForWrites
-        case .runAction:
+        case .runAction, .hop:
             return tier == .promptUser || requireApprovalForExec
         case .getStatus, .listActions, .getProfile, .permissionStatus,
-             .requestPermission, .openPermissionSettings:
+             .requestPermission, .openPermissionSettings, .reloadConfig,
+             .version, .health:
             return false
         }
     }
@@ -753,7 +755,7 @@ private func encodeToolResult(_ payload: [String: Any], isError: Bool = false) -
     ]
 }
 
-/// All 11 mandatory Pillar 5 `owo_macros_*` tools per `.owo-spec/products/owo-macros.md` §3.
+/// All 18 Pillar 5 `owo_macros_*` tools shared identically across `control.sock` and `owod.sock`.
 enum MacrosTool: String, CaseIterable, Equatable {
     case getStatus = "owo_macros_get_status"
     case listActions = "owo_macros_list_actions"
@@ -766,29 +768,42 @@ enum MacrosTool: String, CaseIterable, Equatable {
     case setProfile = "owo_macros_set_profile"
     case setHopHotkey = "owo_macros_set_hop_hotkey"
     case runAction = "owo_macros_run_action"
+    case hop = "owo_macros_hop"
+    case setEnabled = "owo_macros_set_enabled"
+    case setHopSettings = "owo_macros_set_hop_settings"
+    case reloadConfig = "owo_macros_reload_config"
+    case repairConfig = "owo_macros_repair_config"
+    case version = "owo_macros_version"
+    case health = "owo_macros_health"
 
-    /// Resolves either the full wire name (`owo_macros_<action>`) or the short action name (`<action>`).
+    /// Resolves the full wire name (`owo_macros_<action>`), short name (`<action>`), or `reset_config` alias.
     static func resolve(_ rawName: String) -> MacrosTool? {
+        if rawName == "reset_config" || rawName == "owo_macros_reset_config" {
+            return .repairConfig
+        }
         if let exact = MacrosTool(rawValue: rawName) { return exact }
         return MacrosTool(rawValue: "owo_macros_" + rawName)
     }
 
     var isReadOnly: Bool {
         switch self {
-        case .getStatus, .listActions, .getProfile, .permissionStatus:
+        case .getStatus, .listActions, .getProfile, .permissionStatus, .version, .health:
             return true
         case .requestPermission, .openPermissionSettings,
-             .setAction, .removeAction, .setProfile, .setHopHotkey, .runAction:
+             .setAction, .removeAction, .setProfile, .setHopHotkey, .runAction,
+             .hop, .setEnabled, .setHopSettings, .reloadConfig, .repairConfig:
             return false
         }
     }
 
     var isDestructive: Bool {
         switch self {
-        case .setAction, .removeAction, .setProfile, .setHopHotkey, .runAction:
+        case .setAction, .removeAction, .setProfile, .setHopHotkey, .runAction,
+             .hop, .setEnabled, .setHopSettings, .repairConfig:
             return true
         case .getStatus, .listActions, .getProfile, .permissionStatus,
-             .requestPermission, .openPermissionSettings:
+             .requestPermission, .openPermissionSettings, .reloadConfig,
+             .version, .health:
             return false
         }
     }
@@ -817,13 +832,28 @@ enum MacrosTool: String, CaseIterable, Equatable {
             return "Change hop_hotkey in macros.toml."
         case .runAction:
             return "Execute a configured macro action."
+        case .hop:
+            return "Trigger the F13 Hop flow across OwO Mux and configured fallback terminals."
+        case .setEnabled:
+            return "Enable or disable global hotkey handling in macros.toml."
+        case .setHopSettings:
+            return "Update mux_probe_timeout_ms (50..2000) and/or fallback_terminals order in macros.toml."
+        case .reloadConfig:
+            return "Force an immediate reload of macros.toml and hotkey registrations."
+        case .repairConfig:
+            return "Atomically back up malformed macros.toml (0600), write a valid default or replacement config, and reload."
+        case .version:
+            return "Return OwO Macros app version, bundle identifier, and control protocol version."
+        case .health:
+            return "Return OwO Macros daemon health, uptime, and subsystem status."
         }
     }
 
     var inputSchema: [String: Any] {
         let slotNames = MacroSlot.allCases.map(\.rawValue)
         switch self {
-        case .getStatus, .listActions, .getProfile, .permissionStatus:
+        case .getStatus, .listActions, .getProfile, .permissionStatus,
+             .hop, .reloadConfig, .version, .health:
             return ["type": "object", "additionalProperties": false, "properties": [:]]
         case .requestPermission:
             return [
@@ -882,6 +912,42 @@ enum MacrosTool: String, CaseIterable, Equatable {
                 "required": ["hop_hotkey"],
                 "properties": [
                     "hop_hotkey": ["type": "string", "minLength": 1, "maxLength": 64],
+                ],
+            ]
+        case .setEnabled:
+            return [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["enabled"],
+                "properties": [
+                    "enabled": ["type": "boolean"],
+                ],
+            ]
+        case .setHopSettings:
+            return [
+                "type": "object",
+                "additionalProperties": false,
+                "properties": [
+                    "mux_probe_timeout_ms": [
+                        "type": "integer",
+                        "minimum": minMuxProbeTimeoutMs,
+                        "maximum": maxMuxProbeTimeoutMs,
+                    ],
+                    "fallback_terminals": [
+                        "type": "array",
+                        "items": ["type": "string", "enum": FallbackTerminal.allCases.map(\.rawValue)],
+                        "maxItems": FallbackTerminal.allCases.count,
+                        "uniqueItems": true,
+                    ],
+                ],
+            ]
+        case .repairConfig:
+            return [
+                "type": "object",
+                "additionalProperties": false,
+                "properties": [
+                    "toml": ["type": "string", "minLength": 1, "maxLength": 65_536],
+                    "force": ["type": "boolean"],
                 ],
             ]
         }
@@ -965,6 +1031,169 @@ struct StagedApprovalCard: Equatable {
         if let slot { dict["slot"] = slot }
         return dict
     }
+}
+
+/// Structured routing outcome returned by `owo_macros_hop` (`macros.hop`).
+struct MacrosHopOutcome: Equatable {
+    let status: String // "ok" | "noop"
+    let route: String  // "owod_mux" | "direct_mux" | "fallback_terminal" | "none"
+    let action: String // "next_attention" | "cycle_sessions" | "focus" | "activate" | "nothing"
+    let targetApp: String?
+    let sessionId: String?
+    let reason: String?
+
+    func toJSONDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "status": status,
+            "service": macrosServiceName,
+            "tool": MacrosTool.hop.rawValue,
+            "route": route,
+            "action": action,
+        ]
+        if let targetApp { dict["target_app"] = targetApp }
+        if let sessionId { dict["session_id"] = sessionId }
+        if let reason { dict["reason"] = reason }
+        return dict
+    }
+}
+
+/// Structured refreshed status returned by `owo_macros_reload_config` (`macros.reload_config`).
+struct MacrosReloadOutcome: Equatable {
+    let config: MacrosConfig
+    let configWarning: String?
+    let registeredHotkeyCount: Int
+
+    func toJSONDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "status": configWarning == nil ? "reloaded" : "degraded",
+            "service": macrosServiceName,
+            "tool": MacrosTool.reloadConfig.rawValue,
+            "config_path": macrosDisplayPath,
+            "enabled": config.enabled,
+            "keypad_profile": config.keypadProfile.rawValue,
+            "hop_hotkey": config.hopHotkey,
+            "registered_hotkey_count": max(0, registeredHotkeyCount),
+            "action_count": config.actions.count,
+        ]
+        if let configWarning { dict["config_warning"] = configWarning }
+        return dict
+    }
+}
+
+/// Structured result of atomically backing up and replacing `macros.toml`.
+struct MacrosRepairOutcome: Equatable {
+    let backupPath: String?
+}
+
+/// Typed error returned by atomic config repair/backup.
+struct MacrosRepairError: Error, Equatable {
+    let message: String
+}
+
+/// Runtime hooks injected by the thin Darwin/AppKit shell for tools whose response carries live execution outcomes.
+struct RpcRuntimeHooks {
+    var performHop: (RpcRuntimeSnapshot) -> MacrosHopOutcome
+    var performReloadConfig: (RpcRuntimeSnapshot) -> MacrosReloadOutcome
+    var performRepairConfig: (_ replacementToml: String, _ nowEpochSecs: UInt64) -> Result<MacrosRepairOutcome, MacrosRepairError>
+
+    static let pureDefault = RpcRuntimeHooks(
+        performHop: { snapshot in
+            if let warning = snapshot.configWarning {
+                return MacrosHopOutcome(
+                    status: "noop",
+                    route: "none",
+                    action: "nothing",
+                    targetApp: nil,
+                    sessionId: nil,
+                    reason: warning
+                )
+            }
+            if !snapshot.config.enabled {
+                return MacrosHopOutcome(
+                    status: "noop",
+                    route: "none",
+                    action: "nothing",
+                    targetApp: nil,
+                    sessionId: nil,
+                    reason: "macros are disabled in macros.toml"
+                )
+            }
+            if let first = snapshot.config.fallbackTerminals.first {
+                return MacrosHopOutcome(
+                    status: "ok",
+                    route: "fallback_terminal",
+                    action: "activate",
+                    targetApp: first.bundleID,
+                    sessionId: nil,
+                    reason: nil
+                )
+            }
+            return MacrosHopOutcome(
+                status: "noop",
+                route: "none",
+                action: "nothing",
+                targetApp: nil,
+                sessionId: nil,
+                reason: "no active OwO Mux or fallback terminal sessions"
+            )
+        },
+        performReloadConfig: { snapshot in
+            MacrosReloadOutcome(
+                config: snapshot.config,
+                configWarning: snapshot.configWarning,
+                registeredHotkeyCount: snapshot.registeredHotkeyCount
+            )
+        },
+        performRepairConfig: { _, nowEpochSecs in
+            .success(MacrosRepairOutcome(backupPath: "\(macrosDisplayPath).broken.\(nowEpochSecs).bak"))
+        }
+    )
+}
+
+/// Builds the canonical `macros.version` / `owo_macros_version` output payload.
+func buildMacrosVersionOutput(snapshot: RpcRuntimeSnapshot) -> [String: Any] {
+    var output: [String: Any] = [
+        "service": macrosServiceName,
+        "version": snapshot.version,
+        "bundle_id": macrosBundleIdentifier,
+        "protocol": "\(owoCtlProtocolName)/\(owoCtlProtocolSemver)",
+        "protocol_semver": owoCtlProtocolSemver,
+        "min_protocol_semver": owoCtlMinProtocolSemver,
+    ]
+    if let negotiated = snapshot.negotiatedProtocolSemver {
+        output["negotiated_protocol_semver"] = negotiated
+    }
+    return output
+}
+
+/// Builds the canonical `macros.health` / `owo_macros_health` output payload.
+func buildMacrosHealthOutput(snapshot: RpcRuntimeSnapshot) -> [String: Any] {
+    let degraded = !snapshot.accessibilityGranted || snapshot.configWarning != nil || !snapshot.config.enabled
+    let status = degraded ? "degraded" : "healthy"
+    let subsystems: [[String: Any]] = [
+        [
+            "name": "hotkeys",
+            "status": snapshot.config.enabled ? "healthy" : "degraded",
+            "detail": "\(snapshot.registeredHotkeyCount) registered",
+        ],
+        [
+            "name": "accessibility",
+            "status": snapshot.accessibilityGranted ? "healthy" : "degraded",
+            "detail": snapshot.accessibilityGranted ? "granted" : "not_granted",
+        ],
+        [
+            "name": "config",
+            "status": snapshot.configWarning == nil ? "healthy" : "degraded",
+            "detail": String((snapshot.configWarning ?? "loaded").prefix(256)),
+        ],
+    ]
+    return [
+        "service_id": macrosServiceName,
+        "status": status,
+        "version": snapshot.version,
+        "uptime_secs": snapshot.uptimeSecs,
+        "subsystems": subsystems,
+    ]
 }
 
 /// Side effect emitted by pure Service RPC v1 dispatch for the thin AppKit/Darwin shell to perform.
@@ -1110,7 +1339,8 @@ func dispatchRpcFrame(
     _ frameData: Data,
     snapshot: RpcRuntimeSnapshot,
     nextApprovalId: () -> String,
-    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult = defaultFailClosedApprovalConsumer
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult = defaultFailClosedApprovalConsumer,
+    hooks: RpcRuntimeHooks = .pureDefault
 ) -> RpcDispatchOutcome {
     let request: RpcRequest
     switch parseRpcRequestFrame(frameData) {
@@ -1174,7 +1404,8 @@ func dispatchRpcFrame(
             request: request,
             snapshot: snapshot,
             nextApprovalId: nextApprovalId,
-            consumeApprovalToken: consumeApprovalToken
+            consumeApprovalToken: consumeApprovalToken,
+            hooks: hooks
         )
 
     default:
@@ -1231,12 +1462,13 @@ private func extractApprovalToken(
     return (.present(tokenStr), cleanArgs)
 }
 
-/// Dispatches `tools/call` for the 11 `owo_macros_*` tools under `mcp-policy.toml` gating (default-open `allow` with opt-in restrictions).
+/// Dispatches `tools/call` for all 18 `owo_macros_*` tools under `mcp-policy.toml` gating (default-open `allow` with opt-in restrictions).
 private func dispatchToolCall(
     request: RpcRequest,
     snapshot: RpcRuntimeSnapshot,
     nextApprovalId: () -> String,
-    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult,
+    hooks: RpcRuntimeHooks
 ) -> RpcDispatchOutcome {
     func rpcErr(_ code: Int, _ message: String) -> RpcDispatchOutcome {
         RpcDispatchOutcome(id: request.id, responseData: encodeRpcError(id: request.id, code: code, message: message), sideEffect: .none)
@@ -1677,5 +1909,254 @@ private func dispatchToolCall(
                 ], sideEffect: .executeMacroAction(slot: slot, action: action))
             }
         )
+
+    case .hop:
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
+        return gateDestructiveAction(
+            buildCard: { argsSha in
+                StagedApprovalCard(
+                    id: nextApprovalId(),
+                    title: "Trigger F13 Hop",
+                    badge: McpPolicyTier.promptUser.rawValue,
+                    summary: "Trigger F13 Hop across OwO Mux and configured fallback terminals",
+                    scope: "macros.hop",
+                    command: canonicalCommand,
+                    tool: tool.rawValue,
+                    argumentsSha256: argsSha,
+                    diffLines: ["! hop via OwO Mux or fallback_terminals (\(snapshot.config.fallbackTerminals.map(\.rawValue).joined(separator: ", ")))"],
+                    danger: false,
+                    createdAtSecs: snapshot.nowEpochSecs,
+                    expiresAtSecs: expiresAt,
+                    proposedToml: nil,
+                    slot: nil
+                )
+            },
+            onApproved: {
+                let outcome = hooks.performHop(snapshot)
+                return rpcOk(outcome.toJSONDictionary())
+            }
+        )
+
+    case .setEnabled:
+        if let err = rejectUnknownArgs(arguments, allowed: ["enabled"], tool: tool) { return rpcErr(-32602, err) }
+        if let warning = snapshot.configWarning {
+            return rpcErr(-32000, "refusing to stage config mutation while \(macrosDisplayPath) has a load error: \(warning)")
+        }
+        guard let enabled = jsonStrictBool(arguments["enabled"]) else {
+            return rpcErr(-32602, "enabled must be a boolean")
+        }
+        var candidate = snapshot.config
+        candidate.enabled = enabled
+        switch validateMacrosConfig(candidate) {
+        case .failure(let err):
+            return rpcErr(-32602, err.description)
+        case .success(let valid):
+            let updatedToml = formatMacrosToml(valid)
+            return gateDestructiveAction(
+                buildCard: { argsSha in
+                    StagedApprovalCard(
+                        id: nextApprovalId(),
+                        title: enabled ? "Enable OwO Macros hotkeys" : "Disable OwO Macros hotkeys",
+                        badge: McpPolicyTier.promptUser.rawValue,
+                        summary: "Set macros.enabled = \(enabled) in \(macrosDisplayPath)",
+                        scope: macrosDisplayPath,
+                        command: canonicalCommand,
+                        tool: tool.rawValue,
+                        argumentsSha256: argsSha,
+                        diffLines: [
+                            "- enabled = \(snapshot.config.enabled)",
+                            "+ enabled = \(enabled)",
+                        ],
+                        danger: false,
+                        createdAtSecs: snapshot.nowEpochSecs,
+                        expiresAtSecs: expiresAt,
+                        proposedToml: updatedToml,
+                        slot: nil
+                    )
+                },
+                onApproved: {
+                    rpcOk([
+                        "status": "applied",
+                        "service": macrosServiceName,
+                        "tool": tool.rawValue,
+                        "enabled": enabled,
+                        "config_path": macrosDisplayPath,
+                    ], sideEffect: .applyConfigToml(toml: updatedToml, summary: "set_enabled \(enabled)"))
+                }
+            )
+        }
+
+    case .setHopSettings:
+        if let err = rejectUnknownArgs(arguments, allowed: ["mux_probe_timeout_ms", "fallback_terminals"], tool: tool) {
+            return rpcErr(-32602, err)
+        }
+        if let warning = snapshot.configWarning {
+            return rpcErr(-32000, "refusing to stage config mutation while \(macrosDisplayPath) has a load error: \(warning)")
+        }
+        let hasTimeout = arguments["mux_probe_timeout_ms"] != nil
+        let hasTerminals = arguments["fallback_terminals"] != nil
+        guard hasTimeout || hasTerminals else {
+            return rpcErr(-32602, "set_hop_settings requires at least one of 'mux_probe_timeout_ms' or 'fallback_terminals'")
+        }
+        var candidate = snapshot.config
+        var diffLines: [String] = []
+        if let rawTimeout = arguments["mux_probe_timeout_ms"] {
+            guard let timeout64 = jsonStrictInt64(rawTimeout),
+                  timeout64 >= Int64(minMuxProbeTimeoutMs),
+                  timeout64 <= Int64(maxMuxProbeTimeoutMs) else {
+                return rpcErr(-32602, "mux_probe_timeout_ms must be an integer between \(minMuxProbeTimeoutMs) and \(maxMuxProbeTimeoutMs)")
+            }
+            let timeout = Int(timeout64)
+            candidate.muxProbeTimeoutMs = timeout
+            diffLines.append("- mux_probe_timeout_ms = \(snapshot.config.muxProbeTimeoutMs)")
+            diffLines.append("+ mux_probe_timeout_ms = \(timeout)")
+        }
+        if let rawTerminals = arguments["fallback_terminals"] {
+            guard let rawList = rawTerminals as? [Any] else {
+                return rpcErr(-32602, "fallback_terminals must be an array of strings (ghostty, iterm2, terminal)")
+            }
+            var parsedTerminals: [FallbackTerminal] = []
+            var seen = Set<FallbackTerminal>()
+            for item in rawList {
+                guard let name = item as? String, let term = FallbackTerminal(rawValue: name) else {
+                    return rpcErr(-32602, "fallback_terminals items must be 'ghostty', 'iterm2', or 'terminal'")
+                }
+                guard seen.insert(term).inserted else {
+                    return rpcErr(-32602, "fallback_terminals must not contain duplicate entries")
+                }
+                parsedTerminals.append(term)
+            }
+            candidate.fallbackTerminals = parsedTerminals
+            diffLines.append("- fallback_terminals = [\(snapshot.config.fallbackTerminals.map(\.rawValue).joined(separator: ", "))]")
+            diffLines.append("+ fallback_terminals = [\(parsedTerminals.map(\.rawValue).joined(separator: ", "))]")
+        }
+        switch validateMacrosConfig(candidate) {
+        case .failure(let err):
+            return rpcErr(-32602, err.description)
+        case .success(let valid):
+            let updatedToml = formatMacrosToml(valid)
+            return gateDestructiveAction(
+                buildCard: { argsSha in
+                    StagedApprovalCard(
+                        id: nextApprovalId(),
+                        title: "Update F13 Hop settings",
+                        badge: McpPolicyTier.promptUser.rawValue,
+                        summary: "Update hop settings in \(macrosDisplayPath)",
+                        scope: macrosDisplayPath,
+                        command: canonicalCommand,
+                        tool: tool.rawValue,
+                        argumentsSha256: argsSha,
+                        diffLines: diffLines,
+                        danger: false,
+                        createdAtSecs: snapshot.nowEpochSecs,
+                        expiresAtSecs: expiresAt,
+                        proposedToml: updatedToml,
+                        slot: nil
+                    )
+                },
+                onApproved: {
+                    rpcOk([
+                        "status": "applied",
+                        "service": macrosServiceName,
+                        "tool": tool.rawValue,
+                        "mux_probe_timeout_ms": valid.muxProbeTimeoutMs,
+                        "fallback_terminals": valid.fallbackTerminals.map(\.rawValue),
+                        "config_path": macrosDisplayPath,
+                    ], sideEffect: .applyConfigToml(toml: updatedToml, summary: "set_hop_settings"))
+                }
+            )
+        }
+
+    case .reloadConfig:
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
+        let outcome = hooks.performReloadConfig(snapshot)
+        return rpcOk(outcome.toJSONDictionary())
+
+    case .repairConfig:
+        if let err = rejectUnknownArgs(arguments, allowed: ["toml", "force"], tool: tool) { return rpcErr(-32602, err) }
+        let force: Bool
+        if let rawForce = arguments["force"] {
+            guard let parsedForce = jsonStrictBool(rawForce) else {
+                return rpcErr(-32602, "force must be a boolean")
+            }
+            force = parsedForce
+        } else {
+            force = false
+        }
+        let hadWarning = snapshot.configWarning != nil
+        if !hadWarning && !force {
+            return rpcErr(-32602, "\(macrosDisplayPath) has no load error; pass force: true to reset or replace a healthy config")
+        }
+        let mode: String
+        let validatedConfig: MacrosConfig
+        if let rawToml = arguments["toml"] {
+            guard let tomlStr = rawToml as? String, !tomlStr.isEmpty, tomlStr.utf8.count <= 65_536 else {
+                return rpcErr(-32602, "toml must be a non-empty string of at most 65536 bytes")
+            }
+            switch parseMacrosToml(tomlStr) {
+            case .failure(let err):
+                return rpcErr(-32602, "invalid replacement macros.toml: \(err.description)")
+            case .success(let valid):
+                validatedConfig = valid
+                mode = "replace"
+            }
+        } else {
+            validatedConfig = .default
+            mode = "reset"
+        }
+        let replacementToml = formatMacrosToml(validatedConfig)
+        return gateDestructiveAction(
+            buildCard: { argsSha in
+                StagedApprovalCard(
+                    id: nextApprovalId(),
+                    title: mode == "reset" ? "Reset macros.toml to defaults" : "Replace macros.toml",
+                    badge: McpPolicyTier.promptUser.rawValue,
+                    summary: "Back up \(macrosDisplayPath) (0600) and write validated \(mode) config",
+                    scope: macrosDisplayPath,
+                    command: canonicalCommand,
+                    tool: tool.rawValue,
+                    argumentsSha256: argsSha,
+                    diffLines: [
+                        "! backup \(macrosDisplayPath) -> \(macrosDisplayPath).broken.<ts>.bak (0600)",
+                        "+ write validated \(mode) config (profile=\(validatedConfig.keypadProfile.rawValue), enabled=\(validatedConfig.enabled), hop=\(validatedConfig.hopHotkey))",
+                    ],
+                    danger: true,
+                    createdAtSecs: snapshot.nowEpochSecs,
+                    expiresAtSecs: expiresAt,
+                    proposedToml: replacementToml,
+                    slot: nil
+                )
+            },
+            onApproved: {
+                switch hooks.performRepairConfig(replacementToml, snapshot.nowEpochSecs) {
+                case .failure(let err):
+                    return rpcErr(-32000, "failed to repair \(macrosDisplayPath): \(err.message)")
+                case .success(let repairOutcome):
+                    var payload: [String: Any] = [
+                        "status": "repaired",
+                        "service": macrosServiceName,
+                        "tool": tool.rawValue,
+                        "mode": mode,
+                        "config_path": macrosDisplayPath,
+                        "had_config_warning": hadWarning,
+                        "enabled": validatedConfig.enabled,
+                        "keypad_profile": validatedConfig.keypadProfile.rawValue,
+                        "hop_hotkey": validatedConfig.hopHotkey,
+                    ]
+                    if let backupPath = repairOutcome.backupPath {
+                        payload["backup_path"] = backupPath
+                    }
+                    return rpcOk(payload)
+                }
+            }
+        )
+
+    case .version:
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
+        return rpcOk(buildMacrosVersionOutput(snapshot: snapshot))
+
+    case .health:
+        if let err = rejectUnknownArgs(arguments, allowed: [], tool: tool) { return rpcErr(-32602, err) }
+        return rpcOk(buildMacrosHealthOutput(snapshot: snapshot))
     }
 }

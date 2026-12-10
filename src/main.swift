@@ -927,24 +927,44 @@ func pressed(_ key: Key) {
         }
     }
 
+    _ = performHopWithOutcome(prefetchedToml: tomlState)
+}
+
+/// Executes the `F13` Hop flow and returns its structured routing outcome (shared by physical `F13` and `owo_macros_hop`).
+func performHopWithOutcome(prefetchedToml: ConfigFileRead? = nil) -> MacrosHopOutcome {
+    let tomlState = prefetchedToml ?? readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
+    if prefetchedToml == nil {
+        reloadConfigIfChanged(prefetchedToml: tomlState)
+    }
+
     var world = World()
     var effectiveConfig = activeConfig
     if case .loaded(let toml) = tomlState {
         switch parseMacrosToml(toml) {
         case .failure(let error):
-            return act(.nothing(error.description), key)
+            let reason = error.description
+            act(.nothing(reason), .cycle)
+            return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
         case .success(let parsed):
             effectiveConfig = parsed
             if !parsed.enabled {
-                return act(.nothing("macros are disabled in macros.toml"), key)
+                let reason = "macros are disabled in macros.toml"
+                act(.nothing(reason), .cycle)
+                return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
             }
         }
     } else if case .unusable(let reason) = tomlState {
-        return act(.nothing(reason), key)
+        act(.nothing(reason), .cycle)
+        return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
+    } else if !effectiveConfig.enabled {
+        let reason = "macros are disabled in macros.toml"
+        act(.nothing(reason), .cycle)
+        return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
     }
 
     let timeoutMs = Int32(effectiveConfig.muxProbeTimeoutMs)
     let mux = probeOwoMux(timeoutMs: timeoutMs)
+    let muxRoute = (owoCtlClient?.isConnected == true) ? "owod_mux" : "direct_mux"
     world.owoMuxLive = mux.live
     world.owoMuxHasAttention = mux.hasAttention
     world.fallbackTerminals = effectiveConfig.fallbackTerminals
@@ -959,7 +979,93 @@ func pressed(_ key: Key) {
             }
         }
     }
-    act(decide(key, world), key, timeoutMs: timeoutMs)
+
+    let effect = decide(.cycle, world)
+    act(effect, .cycle, timeoutMs: timeoutMs)
+
+    switch effect {
+    case .owoMuxNextAttention:
+        return MacrosHopOutcome(
+            status: "ok",
+            route: muxRoute,
+            action: "next_attention",
+            targetApp: "dev.constdecimalserrno.owo-mux",
+            sessionId: nil,
+            reason: nil
+        )
+    case .owoMuxCycleNext:
+        return MacrosHopOutcome(
+            status: "ok",
+            route: muxRoute,
+            action: "cycle_sessions",
+            targetApp: "dev.constdecimalserrno.owo-mux",
+            sessionId: nil,
+            reason: nil
+        )
+    case .focus(let app, let session):
+        return MacrosHopOutcome(
+            status: "ok",
+            route: "fallback_terminal",
+            action: "focus",
+            targetApp: app,
+            sessionId: session,
+            reason: nil
+        )
+    case .activate(let app):
+        return MacrosHopOutcome(
+            status: "ok",
+            route: "fallback_terminal",
+            action: "activate",
+            targetApp: app,
+            sessionId: nil,
+            reason: nil
+        )
+    case .nothing(let why):
+        return MacrosHopOutcome(
+            status: "noop",
+            route: "none",
+            action: "nothing",
+            targetApp: nil,
+            sessionId: nil,
+            reason: why
+        )
+    case .type, .run, .script:
+        return MacrosHopOutcome(
+            status: "noop",
+            route: "none",
+            action: "nothing",
+            targetApp: nil,
+            sessionId: nil,
+            reason: "unexpected non-hop effect"
+        )
+    }
+}
+
+/// Runs `performHopWithOutcome()` on the main thread for `owo_macros_hop` RPC/IPC calls.
+func performHopFromRpc() -> MacrosHopOutcome {
+    if Thread.isMainThread {
+        return performHopWithOutcome()
+    }
+    return DispatchQueue.main.sync {
+        performHopWithOutcome()
+    }
+}
+
+/// Forces `reloadConfigIfChanged()` on the main thread and returns the refreshed config/warning/hotkey state.
+func reloadConfigFromRpc() -> MacrosReloadOutcome {
+    let perform: () -> MacrosReloadOutcome = {
+        reloadConfigIfChanged()
+        let loaded = loadConfigFromDisk()
+        return MacrosReloadOutcome(
+            config: loaded.config,
+            configWarning: loaded.warning,
+            registeredHotkeyCount: currentRegisteredHotkeyCount()
+        )
+    }
+    if Thread.isMainThread {
+        return perform()
+    }
+    return DispatchQueue.main.sync(execute: perform)
 }
 
 private func scriptNodeMeta(from st: stat) -> ScriptNodeMeta {

@@ -1103,13 +1103,16 @@ enum Tests {
         let descRes = decodeRpcJSON(descOut.responseData)?["result"] as? [String: Any]
         expect("service/describe returns protocol_version=1", (descRes?["protocol_version"] as? NSNumber)?.intValue, 1)
         let descTools = (descRes?["tools"] as? [[String: Any]]) ?? []
-        expect("service/describe advertises all 11 owo_macros_* tools", descTools.count, 11)
+        expect("service/describe advertises all 18 owo_macros_* tools", descTools.count, 18)
         let advertisedNames = Set(descTools.compactMap { $0["name"] as? String })
         let expectedNames: Set<String> = [
             "owo_macros_get_status", "owo_macros_list_actions", "owo_macros_get_profile",
             "owo_macros_permission_status", "owo_macros_request_permission", "owo_macros_open_permission_settings",
             "owo_macros_set_action", "owo_macros_remove_action", "owo_macros_set_profile",
             "owo_macros_set_hop_hotkey", "owo_macros_run_action",
+            "owo_macros_hop", "owo_macros_set_enabled", "owo_macros_set_hop_settings",
+            "owo_macros_reload_config", "owo_macros_repair_config",
+            "owo_macros_version", "owo_macros_health",
         ]
         expect("service/describe tool names match spec exactly", advertisedNames, expectedNames)
 
@@ -1494,16 +1497,19 @@ enum Tests {
         expect("client req.id 3", idGen.next(), UInt64(3))
         expect("client req.id 5", idGen.next(), UInt64(5))
 
-        // 14. AbilityManifest schema completeness & dynamic requires_approval (11 actions + version + health, events, surfaces)
+        // 14. AbilityManifest schema completeness & dynamic requires_approval (all 18 unified tools, events, surfaces)
         let manifest = buildMacrosAbilityManifest(policy: .defaultOpen)
         let manifestCmds = (manifest["commands"] as? [[String: Any]]) ?? []
-        expect("AbilityManifest exposes 13 commands (11 actions + version + health)", manifestCmds.count, 13)
+        expect("AbilityManifest exposes 18 commands (full parity + version + health)", manifestCmds.count, 18)
         let cmdNames = Set(manifestCmds.compactMap { $0["name"] as? String })
         let expectedCmdNames: Set<String> = [
             "macros.get_status", "macros.list_actions", "macros.get_profile",
             "macros.permission_status", "macros.request_permission", "macros.open_permission_settings",
             "macros.set_action", "macros.remove_action", "macros.set_profile",
-            "macros.set_hop_hotkey", "macros.run_action", "macros.version", "macros.health",
+            "macros.set_hop_hotkey", "macros.run_action",
+            "macros.hop", "macros.set_enabled", "macros.set_hop_settings",
+            "macros.reload_config", "macros.repair_config",
+            "macros.version", "macros.health",
         ]
         expect("AbilityManifest command names exact match", cmdNames, expectedCmdNames)
         let defaultApprovalNames = Set(manifestCmds.compactMap { cmd -> String? in
@@ -1515,9 +1521,10 @@ enum Tests {
         let promptApprovalNames = Set(promptManifestCmds.compactMap { cmd -> String? in
             (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
         })
-        expect("AbilityManifest requires_approval true for exact 5 mutating/exec actions under prompt-user", promptApprovalNames, [
+        expect("AbilityManifest requires_approval true for exact 9 mutating/exec actions under prompt-user", promptApprovalNames, [
             "macros.set_action", "macros.remove_action", "macros.set_profile",
             "macros.set_hop_hotkey", "macros.run_action",
+            "macros.hop", "macros.set_enabled", "macros.set_hop_settings", "macros.repair_config",
         ])
 
         let execOnlyGateManifestCmds = (buildMacrosAbilityManifest(
@@ -1526,8 +1533,8 @@ enum Tests {
         let execOnlyApprovalNames = Set(execOnlyGateManifestCmds.compactMap { cmd -> String? in
             (cmd["requires_approval"] as? Bool) == true ? (cmd["name"] as? String) : nil
         })
-        expect("AbilityManifest requires_approval true only for macros.run_action when allow_unapproved_exec = false",
-               execOnlyApprovalNames, ["macros.run_action"])
+        expect("AbilityManifest requires_approval true only for exec commands when allow_unapproved_exec = false",
+               execOnlyApprovalNames, ["macros.run_action", "macros.hop"])
 
         // Verify risk_tier remains intact even when requires_approval is false under default allow
         let riskByName = Dictionary<String, String>(uniqueKeysWithValues: manifestCmds.compactMap { cmd -> (String, String)? in
@@ -2953,10 +2960,11 @@ enum Tests {
         mode = "prompt-user"
         """))
         let s2 = makeSnap(p2)
-        expect("sim phase 2 (prompt-user): abilities.get marks all 5 destructive commands requires_approval",
+        expect("sim phase 2 (prompt-user): abilities.get marks all 9 destructive commands requires_approval",
                approvalSetFromAbilitiesGet(s2), [
                    "macros.set_action", "macros.remove_action", "macros.set_profile",
                    "macros.set_hop_hotkey", "macros.run_action",
+                   "macros.hop", "macros.set_enabled", "macros.set_hop_settings", "macros.repair_config",
                ])
         expect("sim phase 2 (prompt-user): macros.set_profile returns APPROVAL_REQUIRED",
                invokeViaCtl("macros.set_profile", arguments: ["keypad_profile": "wooting-uwu"], snap: s2).code, "APPROVAL_REQUIRED")
@@ -2973,8 +2981,8 @@ enum Tests {
         allow_unapproved_exec = false
         """))
         let s3 = makeSnap(p3)
-        expect("sim phase 3 (allow + exec gate): abilities.get marks only macros.run_action requires_approval",
-               approvalSetFromAbilitiesGet(s3), ["macros.run_action"])
+        expect("sim phase 3 (allow + exec gate): abilities.get marks only exec commands requires_approval",
+               approvalSetFromAbilitiesGet(s3), ["macros.run_action", "macros.hop"])
         expect("sim phase 3 (allow + exec gate): macros.set_profile succeeds directly",
                invokeViaCtl("macros.set_profile", arguments: ["keypad_profile": "wooting-uwu"], snap: s3).ok, true)
         expect("sim phase 3 (allow + exec gate): macros.run_action returns APPROVAL_REQUIRED",
@@ -3037,6 +3045,278 @@ enum Tests {
             let res = invokeViaCtl("macros.set_action", arguments: args, snap: s1)
             expect("fuzz RULE-036 '\(label)' rejected with SECRET_REJECTED under allow", res.code, "SECRET_REJECTED")
             expect("fuzz RULE-036 '\(label)' never succeeds", res.ok, false)
+        }
+
+        // MARK: - Action Parity (#40): describeMacrosService vs AbilityManifest, New Tools, Concrete output_schema, Fuzzing
+
+        func validateJSONAgainstSchema(_ value: Any, schema: [String: Any], path: String = "$") -> [String] {
+            var errors: [String] = []
+            guard let expectedType = schema["type"] as? String else {
+                return ["\(path): schema missing 'type'"]
+            }
+            switch expectedType {
+            case "string":
+                guard let str = value as? String else {
+                    return ["\(path): expected string, got \(type(of: value))"]
+                }
+                if let minLen = schema["minLength"] as? Int, str.count < minLen {
+                    errors.append("\(path): string shorter than minLength \(minLen)")
+                }
+                if let maxLen = schema["maxLength"] as? Int, str.count > maxLen {
+                    errors.append("\(path): string longer than maxLength \(maxLen)")
+                }
+                if let allowed = schema["enum"] as? [String], !allowed.contains(str) {
+                    errors.append("\(path): value '\(str)' not in enum \(allowed)")
+                }
+            case "boolean":
+                if jsonStrictBool(value) == nil {
+                    errors.append("\(path): expected boolean")
+                }
+            case "integer":
+                guard let intVal = jsonStrictInt64(value) else {
+                    return ["\(path): expected integer"]
+                }
+                if let minVal = schema["minimum"] as? Int, intVal < Int64(minVal) {
+                    errors.append("\(path): integer \(intVal) < minimum \(minVal)")
+                }
+                if let maxVal = schema["maximum"] as? Int, intVal > Int64(maxVal) {
+                    errors.append("\(path): integer \(intVal) > maximum \(maxVal)")
+                }
+            case "array":
+                guard let arr = value as? [Any] else {
+                    return ["\(path): expected array"]
+                }
+                if let minItems = schema["minItems"] as? Int, arr.count < minItems {
+                    errors.append("\(path): array shorter than minItems \(minItems)")
+                }
+                if let maxItems = schema["maxItems"] as? Int, arr.count > maxItems {
+                    errors.append("\(path): array longer than maxItems \(maxItems)")
+                }
+                if let unique = schema["uniqueItems"] as? Bool, unique {
+                    let strings = arr.compactMap { $0 as? String }
+                    if strings.count == arr.count && Set(strings).count != strings.count {
+                        errors.append("\(path): array violates uniqueItems")
+                    }
+                }
+                if let itemSchema = schema["items"] as? [String: Any] {
+                    for (idx, item) in arr.enumerated() {
+                        errors.append(contentsOf: validateJSONAgainstSchema(item, schema: itemSchema, path: "\(path)[\(idx)]"))
+                    }
+                }
+            case "object":
+                guard let obj = value as? [String: Any] else {
+                    return ["\(path): expected object"]
+                }
+                let props = (schema["properties"] as? [String: [String: Any]]) ?? [:]
+                if let req = schema["required"] as? [String] {
+                    for key in req where obj[key] == nil {
+                        errors.append("\(path): missing required key '\(key)'")
+                    }
+                }
+                for (key, val) in obj {
+                    if let propSchema = props[key] {
+                        errors.append(contentsOf: validateJSONAgainstSchema(val, schema: propSchema, path: "\(path).\(key)"))
+                    } else if let addlBool = schema["additionalProperties"] as? Bool {
+                        if !addlBool {
+                            errors.append("\(path): unexpected additional property '\(key)'")
+                        }
+                    } else if let addlSchema = schema["additionalProperties"] as? [String: Any] {
+                        errors.append(contentsOf: validateJSONAgainstSchema(val, schema: addlSchema, path: "\(path).\(key)"))
+                    }
+                }
+            default:
+                errors.append("\(path): unsupported schema type '\(expectedType)'")
+            }
+            return errors
+        }
+
+        // 1. Exact parity between describeMacrosService() (control.sock) and buildMacrosAbilityManifest() (owod.sock)
+        let descParity = describeMacrosService(version: "0.1.0")
+        let descTools = (descParity["tools"] as? [[String: Any]]) ?? []
+        let descActionSet = Set(descTools.compactMap { ($0["name"] as? String).map { String($0.dropFirst("owo_macros_".count)) } })
+        let manifestParity = buildMacrosAbilityManifest(policy: .defaultOpen)
+        let manifestCommands = (manifestParity["commands"] as? [[String: Any]]) ?? []
+        let manifestActionSet = Set(manifestCommands.compactMap { ($0["name"] as? String).map { String($0.dropFirst("macros.".count)) } })
+        expect("parity: describeMacrosService and AbilityManifest expose identical 18 actions", descActionSet, manifestActionSet)
+        expect("parity: describeMacrosService includes owo_macros_version and owo_macros_health",
+               descActionSet.contains("version") && descActionSet.contains("health"), true)
+        expect("parity: reset_config resolves to repair_config", MacrosTool.resolve("reset_config"), .repairConfig)
+        expect("parity: owo_macros_reset_config resolves to repair_config", MacrosTool.resolve("owo_macros_reset_config"), .repairConfig)
+
+        // 2. Concrete Draft 2020-12 output_schema for EVERY command + runtime payload conformance
+        var parityConfig = MacrosConfig.default
+        parityConfig.actions[.f17] = MacroAction(label: "Approve", kind: .type("yes"))
+        parityConfig.actions[.f18] = MacroAction(label: "No", kind: .type("no"))
+        let paritySnap = RpcRuntimeSnapshot(
+            version: "0.1.0",
+            pid: 4242,
+            uptimeSecs: 120,
+            nowEpochSecs: 1_700_000_000,
+            config: parityConfig,
+            configWarning: nil,
+            registeredHotkeyCount: 4,
+            policy: .defaultOpen,
+            accessibilityGranted: true,
+            automationPermissions: [FallbackTerminal.ghostty.bundleID: "granted"],
+            negotiatedProtocolSemver: "2.0.0"
+        )
+        var brokenSnap = paritySnap
+        brokenSnap.configWarning = "macros.toml syntax error on line 2"
+
+        let sampleCalls: [(String, [String: Any], RpcRuntimeSnapshot)] = [
+            ("macros.get_status", [:], paritySnap),
+            ("macros.list_actions", [:], paritySnap),
+            ("macros.get_profile", [:], paritySnap),
+            ("macros.permission_status", [:], paritySnap),
+            ("macros.request_permission", ["permission": "accessibility"], paritySnap),
+            ("macros.open_permission_settings", ["permission": "accessibility"], paritySnap),
+            ("macros.set_action", ["slot": "f16", "label": "Hi", "type": "hello"], paritySnap),
+            ("macros.remove_action", ["slot": "f17"], paritySnap),
+            ("macros.set_profile", ["keypad_profile": "wooting-uwu"], paritySnap),
+            ("macros.set_hop_hotkey", ["hop_hotkey": "F14"], paritySnap),
+            ("macros.run_action", ["slot": "f17"], paritySnap),
+            ("macros.hop", [:], paritySnap),
+            ("macros.set_enabled", ["enabled": false], paritySnap),
+            ("macros.set_hop_settings", ["mux_probe_timeout_ms": 250, "fallback_terminals": ["iterm2", "ghostty"]], paritySnap),
+            ("macros.reload_config", [:], paritySnap),
+            ("macros.repair_config", [:], brokenSnap),
+            ("macros.version", [:], paritySnap),
+            ("macros.health", [:], paritySnap),
+        ]
+        expect("parity: sampleCalls covers all 18 commands", sampleCalls.count, manifestCommands.count)
+        let schemaByName = Dictionary<String, [String: Any]>(uniqueKeysWithValues: manifestCommands.compactMap { cmd -> (String, [String: Any])? in
+            guard let name = cmd["name"] as? String, let schema = cmd["output_schema"] as? [String: Any] else { return nil }
+            return (name, schema)
+        })
+        for (cmdName, args, snap) in sampleCalls {
+            let schema = schemaByName[cmdName] ?? [:]
+            let reqKeys = (schema["required"] as? [String]) ?? []
+            let props = (schema["properties"] as? [String: Any]) ?? [:]
+            expect("output_schema \(cmdName) is concrete (non-empty required)", reqKeys.isEmpty, false)
+            expect("output_schema \(cmdName) is concrete (non-empty properties)", props.isEmpty, false)
+            expect("output_schema \(cmdName) sets additionalProperties = false", schema["additionalProperties"] as? Bool, false)
+
+            let ctlOut = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 99, "method": "command.invoke", "params": ["command": cmdName, "arguments": args]],
+                snapshot: snap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_schema0000000000000000000000" }
+            )
+            expect("output_schema \(cmdName) command.invoke ok", ctlOut.replyEnvelope?["ok"] as? Bool, true)
+            let outputObj = ((ctlOut.replyEnvelope?["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
+            let schemaErrors = validateJSONAgainstSchema(outputObj, schema: schema)
+            expect("output_schema \(cmdName) validates runtime payload (\(schemaErrors.joined(separator: "; ")))", schemaErrors.isEmpty, true)
+        }
+
+        // 3. Unit tests for set_enabled, set_hop_settings, reload_config, repair_config, hop, version, health over control.sock
+        func callControlSock(_ toolName: String, args: [String: Any], snap: RpcRuntimeSnapshot) -> (ok: Bool, errCode: Int?, payload: [String: Any]?, sideEffect: RpcSideEffect) {
+            let reqObj: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": ["name": toolName, "arguments": args],
+            ]
+            let reqData = (try? JSONSerialization.data(withJSONObject: reqObj, options: [])) ?? Data()
+            let out = dispatchRpcFrame(reqData, snapshot: snap, nextApprovalId: { "apr_parity0000000000000000000000" })
+            guard let resp = try? JSONSerialization.jsonObject(with: out.responseData, options: []) as? [String: Any] else {
+                return (false, nil, nil, out.sideEffect)
+            }
+            if let err = resp["error"] as? [String: Any] {
+                return (false, (err["code"] as? NSNumber)?.intValue, nil, out.sideEffect)
+            }
+            if let result = resp["result"] as? [String: Any],
+               let content = result["content"] as? [[String: Any]],
+               let text = content.first?["text"] as? String,
+               let parsed = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: []) as? [String: Any] {
+                return (true, nil, parsed, out.sideEffect)
+            }
+            return (true, nil, nil, out.sideEffect)
+        }
+
+        // set_enabled TOML round-trip
+        let disableRes = callControlSock("owo_macros_set_enabled", args: ["enabled": false], snap: paritySnap)
+        expect("set_enabled(false) succeeds", disableRes.ok, true)
+        expect("set_enabled(false) returns enabled = false", disableRes.payload?["enabled"] as? Bool, false)
+        if case .applyConfigToml(let toml, _) = disableRes.sideEffect,
+           case .success(let reparsed) = parseMacrosToml(toml) {
+            expect("set_enabled(false) writes enabled = false in macros.toml", reparsed.enabled, false)
+        } else {
+            expect("set_enabled(false) emits valid applyConfigToml", false, true)
+        }
+        expect("set_enabled fails closed when configWarning != nil",
+               callControlSock("owo_macros_set_enabled", args: ["enabled": true], snap: brokenSnap).errCode, -32000)
+
+        // set_hop_settings round-trip (both fields, timeout only, terminals only)
+        let hopSettingsRes = callControlSock(
+            "owo_macros_set_hop_settings",
+            args: ["mux_probe_timeout_ms": 50, "fallback_terminals": ["terminal", "iterm2", "ghostty"]],
+            snap: paritySnap
+        )
+        expect("set_hop_settings(50, [terminal,iterm2,ghostty]) succeeds", hopSettingsRes.ok, true)
+        if case .applyConfigToml(let toml, _) = hopSettingsRes.sideEffect,
+           case .success(let reparsed) = parseMacrosToml(toml) {
+            expect("set_hop_settings writes mux_probe_timeout_ms = 50", reparsed.muxProbeTimeoutMs, 50)
+            expect("set_hop_settings preserves fallback_terminals order",
+                   reparsed.fallbackTerminals, [.terminal, .iterm2, .ghostty])
+        } else {
+            expect("set_hop_settings emits valid applyConfigToml", false, true)
+        }
+        let hopTimeoutOnly = callControlSock("owo_macros_set_hop_settings", args: ["mux_probe_timeout_ms": 2000], snap: paritySnap)
+        expect("set_hop_settings(2000) upper bound succeeds", hopTimeoutOnly.ok, true)
+        expect("set_hop_settings(2000) keeps existing fallback_terminals",
+               hopTimeoutOnly.payload?["fallback_terminals"] as? [String], ["ghostty", "iterm2"])
+        expect("set_hop_settings fails closed when configWarning != nil",
+               callControlSock("owo_macros_set_hop_settings", args: ["mux_probe_timeout_ms": 300], snap: brokenSnap).errCode, -32000)
+
+        // repair_config gating & replacement validation
+        expect("repair_config refuses healthy config without force",
+               callControlSock("owo_macros_repair_config", args: [:], snap: paritySnap).errCode, -32602)
+        let forceReset = callControlSock("owo_macros_repair_config", args: ["force": true], snap: paritySnap)
+        expect("repair_config allows healthy config with force: true", forceReset.ok, true)
+        expect("repair_config force reset reports mode = reset", forceReset.payload?["mode"] as? String, "reset")
+        let replaceToml = "schema_version = 1\n\n[macros]\nenabled = true\nkeypad_profile = \"wooting-uwu\"\nhop_hotkey = \"F13\"\nmux_probe_timeout_ms = 300\nfallback_terminals = [\"iterm2\"]\n"
+        let brokenReplace = callControlSock("owo_macros_repair_config", args: ["toml": replaceToml], snap: brokenSnap)
+        expect("repair_config replaces malformed config with validated toml", brokenReplace.ok, true)
+        expect("repair_config replace reports mode = replace", brokenReplace.payload?["mode"] as? String, "replace")
+        expect("repair_config replace reports keypad_profile = wooting-uwu", brokenReplace.payload?["keypad_profile"] as? String, "wooting-uwu")
+
+        // version & health callable over control.sock tools/call
+        let verRpc = callControlSock("owo_macros_version", args: [:], snap: paritySnap)
+        expect("control.sock tools/call owo_macros_version succeeds", verRpc.ok, true)
+        expect("control.sock tools/call owo_macros_version returns protocol_semver 2.0.0", verRpc.payload?["protocol_semver"] as? String, "2.0.0")
+        let hlthRpc = callControlSock("owo_macros_health", args: [:], snap: paritySnap)
+        expect("control.sock tools/call owo_macros_health succeeds", hlthRpc.ok, true)
+        expect("control.sock tools/call owo_macros_health returns healthy", hlthRpc.payload?["status"] as? String, "healthy")
+
+        // 4. Tier 4 (Agent Fuzzing): invalid inputs on all new tools must fail with -32602 or SECRET_REJECTED
+        let fuzzInvalidCalls: [(String, String, [String: Any], RpcRuntimeSnapshot, Int)] = [
+            ("set_enabled string true", "owo_macros_set_enabled", ["enabled": "true"], paritySnap, -32602),
+            ("set_enabled integer 1", "owo_macros_set_enabled", ["enabled": 1], paritySnap, -32602),
+            ("set_enabled unknown arg", "owo_macros_set_enabled", ["enabled": true, "extra": 1], paritySnap, -32602),
+            ("set_hop_settings empty", "owo_macros_set_hop_settings", [:], paritySnap, -32602),
+            ("set_hop_settings timeout 49", "owo_macros_set_hop_settings", ["mux_probe_timeout_ms": 49], paritySnap, -32602),
+            ("set_hop_settings timeout 2001", "owo_macros_set_hop_settings", ["mux_probe_timeout_ms": 2001], paritySnap, -32602),
+            ("set_hop_settings timeout negative", "owo_macros_set_hop_settings", ["mux_probe_timeout_ms": -100], paritySnap, -32602),
+            ("set_hop_settings timeout bool", "owo_macros_set_hop_settings", ["mux_probe_timeout_ms": true], paritySnap, -32602),
+            ("set_hop_settings timeout string", "owo_macros_set_hop_settings", ["mux_probe_timeout_ms": "500"], paritySnap, -32602),
+            ("set_hop_settings duplicate terminal", "owo_macros_set_hop_settings", ["fallback_terminals": ["ghostty", "ghostty"]], paritySnap, -32602),
+            ("set_hop_settings unknown terminal", "owo_macros_set_hop_settings", ["fallback_terminals": ["alacritty"]], paritySnap, -32602),
+            ("set_hop_settings non-array terminal", "owo_macros_set_hop_settings", ["fallback_terminals": "ghostty"], paritySnap, -32602),
+            ("hop unknown arg", "owo_macros_hop", ["target": "ghostty"], paritySnap, -32602),
+            ("reload_config unknown arg", "owo_macros_reload_config", ["force": true], paritySnap, -32602),
+            ("repair_config invalid force type", "owo_macros_repair_config", ["force": "yes"], brokenSnap, -32602),
+            ("repair_config malformed replacement toml", "owo_macros_repair_config", ["toml": "schema_version = 1\n[macros\n"], brokenSnap, -32602),
+            ("repair_config wrong schema_version", "owo_macros_repair_config", ["toml": "schema_version = 99\n"], brokenSnap, -32602),
+            ("repair_config empty toml", "owo_macros_repair_config", ["toml": ""], brokenSnap, -32602),
+            ("repair_config RULE-036 secret in toml", "owo_macros_repair_config", ["toml": "schema_version = 1\n[macros.actions.f16]\ntype = \"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"\n"], brokenSnap, rpcErrorSecretRejected),
+            ("version rejects args", "owo_macros_version", ["verbose": true], paritySnap, -32602),
+            ("health rejects args", "owo_macros_health", ["verbose": true], paritySnap, -32602),
+        ]
+        for (label, toolName, args, snap, expectedCode) in fuzzInvalidCalls {
+            let res = callControlSock(toolName, args: args, snap: snap)
+            expect("fuzz #40 '\(label)' fails with \(expectedCode)", res.errCode, expectedCode)
+            expect("fuzz #40 '\(label)' never succeeds", res.ok, false)
         }
     }
 }

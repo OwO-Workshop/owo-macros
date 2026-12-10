@@ -1023,14 +1023,13 @@ func macrosToolRiskMetadata(
 ) -> (riskTier: String, requiresApproval: Bool) {
     let requiresApproval = policy.requiresApproval(for: tool)
     switch tool {
-    case .getStatus, .listActions, .getProfile, .permissionStatus:
+    case .getStatus, .listActions, .getProfile, .permissionStatus, .version, .health:
         return ("read_only", requiresApproval)
-    case .requestPermission, .openPermissionSettings:
+    case .requestPermission, .openPermissionSettings, .runAction, .hop:
         return ("privileged", requiresApproval)
-    case .setAction, .removeAction, .setProfile, .setHopHotkey:
+    case .setAction, .removeAction, .setProfile, .setHopHotkey,
+         .setEnabled, .setHopSettings, .reloadConfig, .repairConfig:
         return ("write", requiresApproval)
-    case .runAction:
-        return ("privileged", requiresApproval)
     }
 }
 
@@ -1040,12 +1039,297 @@ func macrosCtlCommandName(for tool: MacrosTool) -> String {
     return "\(macrosServiceName).\(suffix)"
 }
 
-/// Builds the Draft 2020-12 `output_schema` for each `macros.*` command.
-private func macrosCommandOutputSchema(for commandName: String) -> [String: Any] {
+/// Builds the concrete Draft 2020-12 `output_schema` for each of the 18 `macros.*` commands.
+func macrosCommandOutputSchema(for commandName: String) -> [String: Any] {
+    let slotEnum = MacroSlot.allCases.map(\.rawValue)
+    let profileEnum = KeypadProfile.allCases.map(\.rawValue)
+    let terminalEnum = FallbackTerminal.allCases.map(\.rawValue)
+    let policyTierEnum = ["off", "deny", "read-only", "prompt-user", "allow"]
+    let macroActionOutputSchema: [String: Any] = [
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": [
+            "kind": ["type": "string", "enum": ["type", "run", "script"]],
+            "label": ["type": "string", "minLength": 1, "maxLength": 64],
+            "type": ["type": "string", "minLength": 1, "maxLength": 1024],
+            "run": [
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 32,
+                "items": ["type": "string", "minLength": 1, "maxLength": 512],
+            ],
+            "script": ["type": "string", "minLength": 1, "maxLength": 512],
+        ],
+    ]
+
     switch commandName {
+    case "macros.get_status":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "service", "bundle_id", "version", "pid", "uptime_secs",
+                "enabled", "keypad_profile", "hop_hotkey", "mux_probe_timeout_ms",
+                "fallback_terminals", "registered_hotkey_count", "action_count",
+                "config_path", "socket_path", "policy_tier", "accessibility_granted",
+            ],
+            "properties": [
+                "service": ["type": "string"],
+                "bundle_id": ["type": "string"],
+                "version": ["type": "string"],
+                "pid": ["type": "integer", "minimum": 1],
+                "uptime_secs": ["type": "integer", "minimum": 0],
+                "enabled": ["type": "boolean"],
+                "keypad_profile": ["type": "string", "enum": profileEnum],
+                "hop_hotkey": ["type": "string", "minLength": 1, "maxLength": 64],
+                "mux_probe_timeout_ms": ["type": "integer", "minimum": minMuxProbeTimeoutMs, "maximum": maxMuxProbeTimeoutMs],
+                "fallback_terminals": [
+                    "type": "array",
+                    "items": ["type": "string", "enum": terminalEnum],
+                    "uniqueItems": true,
+                ],
+                "registered_hotkey_count": ["type": "integer", "minimum": 0],
+                "action_count": ["type": "integer", "minimum": 0],
+                "config_path": ["type": "string"],
+                "socket_path": ["type": "string"],
+                "policy_tier": ["type": "string", "enum": policyTierEnum],
+                "accessibility_granted": ["type": "boolean"],
+                "config_warning": ["type": "string"],
+            ],
+        ]
+
+    case "macros.list_actions":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["keypad_profile", "actions"],
+            "properties": [
+                "keypad_profile": ["type": "string", "enum": profileEnum],
+                "actions": [
+                    "type": "object",
+                    "additionalProperties": macroActionOutputSchema,
+                ],
+            ],
+        ]
+
+    case "macros.get_profile":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "keypad_profile", "default_slots", "hop_hotkey",
+                "enabled", "mux_probe_timeout_ms", "fallback_terminals",
+            ],
+            "properties": [
+                "keypad_profile": ["type": "string", "enum": profileEnum],
+                "default_slots": ["type": "array", "items": ["type": "string", "enum": slotEnum]],
+                "hop_hotkey": ["type": "string", "minLength": 1, "maxLength": 64],
+                "enabled": ["type": "boolean"],
+                "mux_probe_timeout_ms": ["type": "integer", "minimum": minMuxProbeTimeoutMs, "maximum": maxMuxProbeTimeoutMs],
+                "fallback_terminals": [
+                    "type": "array",
+                    "items": ["type": "string", "enum": terminalEnum],
+                    "uniqueItems": true,
+                ],
+            ],
+        ]
+
+    case "macros.permission_status":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["bundle_id", "accessibility", "automation"],
+            "properties": [
+                "bundle_id": ["type": "string"],
+                "accessibility": ["type": "string", "enum": ["granted", "not_granted"]],
+                "automation": [
+                    "type": "object",
+                    "additionalProperties": ["type": "string"],
+                ],
+            ],
+        ]
+
+    case "macros.request_permission":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["permission", "prompted", "status"],
+            "properties": [
+                "permission": ["type": "string", "enum": ["accessibility", "automation"]],
+                "target_bundle_id": ["type": "string", "enum": allFallbackTerminalBundleIDs],
+                "prompted": ["type": "boolean"],
+                "status": ["type": "string"],
+            ],
+        ]
+
+    case "macros.open_permission_settings":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["permission", "opened", "url"],
+            "properties": [
+                "permission": ["type": "string", "enum": ["accessibility", "automation"]],
+                "opened": ["type": "boolean"],
+                "url": ["type": "string"],
+            ],
+        ]
+
+    case "macros.set_action", "macros.remove_action":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "slot", "config_path"],
+            "properties": [
+                "status": ["type": "string", "enum": ["applied"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "slot": ["type": "string", "enum": slotEnum],
+                "config_path": ["type": "string"],
+            ],
+        ]
+
+    case "macros.set_profile":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "keypad_profile", "config_path"],
+            "properties": [
+                "status": ["type": "string", "enum": ["applied"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "keypad_profile": ["type": "string", "enum": profileEnum],
+                "config_path": ["type": "string"],
+            ],
+        ]
+
+    case "macros.set_hop_hotkey":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "hop_hotkey", "config_path"],
+            "properties": [
+                "status": ["type": "string", "enum": ["applied"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "hop_hotkey": ["type": "string", "minLength": 1, "maxLength": 64],
+                "config_path": ["type": "string"],
+            ],
+        ]
+
+    case "macros.run_action":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "slot", "kind"],
+            "properties": [
+                "status": ["type": "string", "enum": ["executed"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "slot": ["type": "string", "enum": slotEnum],
+                "kind": ["type": "string", "enum": ["type", "run", "script"]],
+            ],
+        ]
+
+    case "macros.hop":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "route", "action"],
+            "properties": [
+                "status": ["type": "string", "enum": ["ok", "noop"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "route": ["type": "string", "enum": ["owod_mux", "direct_mux", "fallback_terminal", "none"]],
+                "action": ["type": "string", "enum": ["next_attention", "cycle_sessions", "focus", "activate", "nothing"]],
+                "target_app": ["type": "string"],
+                "session_id": ["type": "string"],
+                "reason": ["type": "string"],
+            ],
+        ]
+
+    case "macros.set_enabled":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "enabled", "config_path"],
+            "properties": [
+                "status": ["type": "string", "enum": ["applied"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "enabled": ["type": "boolean"],
+                "config_path": ["type": "string"],
+            ],
+        ]
+
+    case "macros.set_hop_settings":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "service", "tool", "mux_probe_timeout_ms", "fallback_terminals", "config_path"],
+            "properties": [
+                "status": ["type": "string", "enum": ["applied"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "mux_probe_timeout_ms": ["type": "integer", "minimum": minMuxProbeTimeoutMs, "maximum": maxMuxProbeTimeoutMs],
+                "fallback_terminals": [
+                    "type": "array",
+                    "items": ["type": "string", "enum": terminalEnum],
+                    "uniqueItems": true,
+                ],
+                "config_path": ["type": "string"],
+            ],
+        ]
+
+    case "macros.reload_config":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "status", "service", "tool", "config_path",
+                "enabled", "keypad_profile", "hop_hotkey",
+                "registered_hotkey_count", "action_count",
+            ],
+            "properties": [
+                "status": ["type": "string", "enum": ["reloaded", "degraded"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "config_path": ["type": "string"],
+                "enabled": ["type": "boolean"],
+                "keypad_profile": ["type": "string", "enum": profileEnum],
+                "hop_hotkey": ["type": "string", "minLength": 1, "maxLength": 64],
+                "registered_hotkey_count": ["type": "integer", "minimum": 0],
+                "action_count": ["type": "integer", "minimum": 0],
+                "config_warning": ["type": "string"],
+            ],
+        ]
+
+    case "macros.repair_config":
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "status", "service", "tool", "mode", "config_path",
+                "had_config_warning", "enabled", "keypad_profile", "hop_hotkey",
+            ],
+            "properties": [
+                "status": ["type": "string", "enum": ["repaired"]],
+                "service": ["type": "string"],
+                "tool": ["type": "string"],
+                "mode": ["type": "string", "enum": ["reset", "replace"]],
+                "config_path": ["type": "string"],
+                "backup_path": ["type": "string"],
+                "had_config_warning": ["type": "boolean"],
+                "enabled": ["type": "boolean"],
+                "keypad_profile": ["type": "string", "enum": profileEnum],
+                "hop_hotkey": ["type": "string", "minLength": 1, "maxLength": 64],
+            ],
+        ]
+
     case "macros.version":
         return [
             "type": "object",
+            "additionalProperties": false,
             "required": ["service", "version", "bundle_id", "protocol", "protocol_semver", "min_protocol_semver"],
             "properties": [
                 "service": ["type": "string"],
@@ -1057,29 +1341,45 @@ private func macrosCommandOutputSchema(for commandName: String) -> [String: Any]
                 "negotiated_protocol_semver": ["type": "string"],
             ],
         ]
+
     case "macros.health":
         return [
             "type": "object",
+            "additionalProperties": false,
             "required": ["status", "service_id", "version", "uptime_secs", "subsystems"],
             "properties": [
                 "status": ["type": "string", "enum": ["starting", "healthy", "degraded", "error", "stopping"]],
                 "service_id": ["type": "string"],
                 "version": ["type": "string"],
                 "uptime_secs": ["type": "integer", "minimum": 0],
-                "subsystems": ["type": "array", "items": ["type": "object"]],
+                "subsystems": [
+                    "type": "array",
+                    "items": [
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["name", "status", "detail"],
+                        "properties": [
+                            "name": ["type": "string"],
+                            "status": ["type": "string", "enum": ["healthy", "degraded", "error"]],
+                            "detail": ["type": "string"],
+                        ],
+                    ],
+                ],
             ],
         ]
+
     default:
         return [
             "type": "object",
-            "description": "Structured JSON result payload for \(commandName).",
+            "additionalProperties": false,
+            "properties": [:],
         ]
     }
 }
 
 /// Builds the canonical `owo-ctl/v1` `AbilityManifest` (`abilities.schema.json`) for OwO Macros.
 func buildMacrosAbilityManifest(policy: MacrosMcpPolicy = .defaultOpen) -> [String: Any] {
-    var commands: [[String: Any]] = MacrosTool.allCases.map { tool in
+    let commands: [[String: Any]] = MacrosTool.allCases.map { tool in
         let name = macrosCtlCommandName(for: tool)
         let risk = macrosToolRiskMetadata(tool, policy: policy)
         return [
@@ -1091,24 +1391,6 @@ func buildMacrosAbilityManifest(policy: MacrosMcpPolicy = .defaultOpen) -> [Stri
             "requires_approval": risk.requiresApproval,
         ]
     }
-
-    commands.append([
-        "name": "macros.version",
-        "description": "Return OwO Macros app version, bundle identifier, and control protocol version.",
-        "input_schema": ["type": "object", "additionalProperties": false, "properties": [:]],
-        "output_schema": macrosCommandOutputSchema(for: "macros.version"),
-        "risk_tier": "read_only",
-        "requires_approval": false,
-    ])
-
-    commands.append([
-        "name": "macros.health",
-        "description": "Return OwO Macros daemon health, uptime, and subsystem status.",
-        "input_schema": ["type": "object", "additionalProperties": false, "properties": [:]],
-        "output_schema": macrosCommandOutputSchema(for: "macros.health"),
-        "risk_tier": "read_only",
-        "requires_approval": false,
-    ])
 
     let events: [[String: Any]] = [
         [
@@ -1205,36 +1487,11 @@ func buildOwoCtlRegisterEnvelope(
 
 /// Builds a `health.report` notification envelope from the current runtime snapshot.
 func buildOwoCtlHealthReportEnvelope(snapshot: RpcRuntimeSnapshot, nowMs: UInt64) -> [String: Any] {
-    let degraded = !snapshot.accessibilityGranted || snapshot.configWarning != nil || !snapshot.config.enabled
-    let status = degraded ? "degraded" : "healthy"
-    let subsystems: [[String: Any]] = [
-        [
-            "name": "hotkeys",
-            "status": snapshot.config.enabled ? "healthy" : "degraded",
-            "detail": "\(snapshot.registeredHotkeyCount) registered",
-        ],
-        [
-            "name": "accessibility",
-            "status": snapshot.accessibilityGranted ? "healthy" : "degraded",
-            "detail": snapshot.accessibilityGranted ? "granted" : "not_granted",
-        ],
-        [
-            "name": "config",
-            "status": snapshot.configWarning == nil ? "healthy" : "degraded",
-            "detail": String((snapshot.configWarning ?? "loaded").prefix(256)),
-        ],
-    ]
     return [
         "type": "notify",
         "method": "health.report",
         "ts_ms": nowMs,
-        "params": [
-            "service_id": macrosServiceName,
-            "status": status,
-            "version": snapshot.version,
-            "uptime_secs": snapshot.uptimeSecs,
-            "subsystems": subsystems,
-        ],
+        "params": buildMacrosHealthOutput(snapshot: snapshot),
     ]
 }
 
@@ -1635,7 +1892,8 @@ func dispatchOwoCtlInbound(
     isMacroExecuting: Bool,
     lastConfigBlake3: String?,
     nextApprovalId: () -> String,
-    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult = defaultFailClosedApprovalConsumer
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult = defaultFailClosedApprovalConsumer,
+    hooks: RpcRuntimeHooks = .pureDefault
 ) -> OwoCtlInboundOutcome {
     guard let type = envelope["type"] as? String else {
         return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
@@ -1799,7 +2057,8 @@ func dispatchOwoCtlInbound(
                 params: params,
                 snapshot: snapshot,
                 nextApprovalId: nextApprovalId,
-                consumeApprovalToken: consumeApprovalToken
+                consumeApprovalToken: consumeApprovalToken,
+                hooks: hooks
             )
 
         default:
@@ -1820,7 +2079,8 @@ private func dispatchOwoCtlCommandInvoke(
     params: [String: Any],
     snapshot: RpcRuntimeSnapshot,
     nextApprovalId: () -> String,
-    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult
+    consumeApprovalToken: (ApprovalVerificationRequest) -> ApprovalVerificationResult,
+    hooks: RpcRuntimeHooks
 ) -> OwoCtlInboundOutcome {
     guard let command = params["command"] as? String,
           let arguments = params["arguments"] as? [String: Any] else {
@@ -1844,22 +2104,11 @@ private func dispatchOwoCtlCommandInvoke(
                 sideEffect: .none
             )
         }
-        var output: [String: Any] = [
-            "service": macrosServiceName,
-            "version": snapshot.version,
-            "bundle_id": macrosBundleIdentifier,
-            "protocol": "\(owoCtlProtocolName)/\(owoCtlProtocolSemver)",
-            "protocol_semver": owoCtlProtocolSemver,
-            "min_protocol_semver": owoCtlMinProtocolSemver,
-        ]
-        if let negotiated = snapshot.negotiatedProtocolSemver {
-            output["negotiated_protocol_semver"] = negotiated
-        }
         return OwoCtlInboundOutcome(
             replyEnvelope: ctlOkRes(id: id, result: [
                 "command": command,
                 "service_id": macrosServiceName,
-                "output": output,
+                "output": buildMacrosVersionOutput(snapshot: snapshot),
             ]),
             sideEffect: .none
         )
@@ -1872,8 +2121,7 @@ private func dispatchOwoCtlCommandInvoke(
                 sideEffect: .none
             )
         }
-        let report = buildOwoCtlHealthReportEnvelope(snapshot: snapshot, nowMs: snapshot.nowEpochSecs * 1000)
-        let output = (report["params"] as? [String: Any]) ?? [:]
+        let output = buildMacrosHealthOutput(snapshot: snapshot)
         if containsSecretInJSON(output) {
             return OwoCtlInboundOutcome(
                 replyEnvelope: ctlErrRes(id: id, code: "SECRET_REJECTED", message: "response payload contains a secret pattern (RULE-036)"),
@@ -1923,7 +2171,8 @@ private func dispatchOwoCtlCommandInvoke(
         reqData,
         snapshot: snapshot,
         nextApprovalId: nextApprovalId,
-        consumeApprovalToken: consumeApprovalToken
+        consumeApprovalToken: consumeApprovalToken,
+        hooks: hooks
     )
 
     if case .stageApproval(let card) = rpcOutcome.sideEffect {

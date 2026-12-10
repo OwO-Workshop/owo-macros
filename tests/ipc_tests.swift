@@ -9,6 +9,11 @@ let owoFolder = NSString(string: "~/.config/owo").expandingTildeInPath
 var macrosFile = owoFolder + "/macros.toml"
 var owoCtlClient: OwoCtlClient?
 var testMacrosConfig = MacrosConfig.default
+var testUseDiskConfig = false
+var testConfigWarning: String? = nil
+var testRegisteredHotkeyCount = 0
+var testReloadCallCount = 0
+var testHopHandler: (() -> MacrosHopOutcome)? = nil
 
 enum ConfigFileRead: Equatable {
     case missing
@@ -48,6 +53,10 @@ func ensurePrivateDirectory(_ path: String) throws {
 }
 
 func writePrivateFile(_ content: String, to path: String) throws {
+    var st = stat()
+    if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+        throw LocalFileError.symlinkNotAllowed(path)
+    }
     try content.write(toFile: path, atomically: true, encoding: .utf8)
     guard chmod(path, 0o600) == 0 else {
         throw LocalFileError.permissionFailed(path)
@@ -55,13 +64,63 @@ func writePrivateFile(_ content: String, to path: String) throws {
 }
 
 func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
-    (testMacrosConfig, nil, .missing)
+    if !testUseDiskConfig {
+        return (testMacrosConfig, testConfigWarning, .missing)
+    }
+    var st = stat()
+    if lstat(macrosFile, &st) == 0 {
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+            return (testMacrosConfig, "refusing symlink at \(macrosDisplayPath)", .unusable("symlink"))
+        }
+    } else if errno == ENOENT {
+        return (.default, nil, .missing)
+    }
+    guard let raw = try? String(contentsOfFile: macrosFile, encoding: .utf8) else {
+        return (testMacrosConfig, "couldn't read \(macrosDisplayPath)", .unusable("unreadable"))
+    }
+    switch parseMacrosToml(raw) {
+    case .success(let cfg):
+        return (cfg, nil, .loaded(raw))
+    case .failure(let err):
+        return (testMacrosConfig, err.description, .loaded(raw))
+    }
 }
 
-func currentRegisteredHotkeyCount() -> Int { 0 }
+func currentRegisteredHotkeyCount() -> Int { testRegisteredHotkeyCount }
 func openApprovalUI() {}
-func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {}
+func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
+    testReloadCallCount += 1
+    if testUseDiskConfig {
+        let loaded = loadConfigFromDisk(prefetchedToml: prefetchedToml)
+        testConfigWarning = loaded.warning
+        if loaded.warning == nil {
+            testMacrosConfig = loaded.config
+            testRegisteredHotkeyCount = resolveCarbonHotkeys(loaded.config)?.count ?? 0
+        }
+    }
+}
 func executeApprovedMacroAction(slot: MacroSlot, action: MacroAction) {}
+func performHopFromRpc() -> MacrosHopOutcome {
+    if let handler = testHopHandler {
+        return handler()
+    }
+    let loaded = loadConfigFromDisk()
+    if let warn = loaded.warning {
+        return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: warn)
+    }
+    if !loaded.config.enabled {
+        return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: "macros are disabled in macros.toml")
+    }
+    if let first = loaded.config.fallbackTerminals.first {
+        return MacrosHopOutcome(status: "ok", route: "fallback_terminal", action: "activate", targetApp: first.bundleID, sessionId: nil, reason: nil)
+    }
+    return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: "no fallback terminals")
+}
+func reloadConfigFromRpc() -> MacrosReloadOutcome {
+    reloadConfigIfChanged()
+    let loaded = loadConfigFromDisk()
+    return MacrosReloadOutcome(config: loaded.config, configWarning: loaded.warning, registeredHotkeyCount: currentRegisteredHotkeyCount())
+}
 
 // MARK: - Test Harness
 
@@ -1082,6 +1141,283 @@ enum IpcTests {
                 check(rpcErrCode(symlinkResp) == Int64(rpcErrorPolicyDenied),
                       "live AF_UNIX: symlinked mcp-policy.toml fails closed with -32003")
             }
+        }
+
+        // 6. Tier 2 & 3 (#40): Live AF_UNIX parity & E2E simulation over BOTH control.sock and owod.sock
+        //    (corrupt macros.toml -> detect config_warning -> repair_config 0600 backup -> reload -> set_enabled -> set_hop_settings -> hop)
+        if let dir = makePrivateTempDir(base: baseDir, prefix: "par") {
+            defer {
+                testUseDiskConfig = false
+                testConfigWarning = nil
+                testRegisteredHotkeyCount = 0
+                testHopHandler = nil
+                macrosFile = owoFolder + "/macros.toml"
+                try? FileManager.default.removeItem(atPath: dir)
+            }
+
+            let configDir = dir + "/cfg"
+            let diskMacrosPath = configDir + "/macros.toml"
+            let sockPath = dir + "/control.sock"
+            let missingPolicyPath = dir + "/missing-policy.toml"
+            do {
+                try ensurePrivateDirectory(configDir)
+                try writePrivateFile("schema_version = 1\n[macros\nenabled = true\n", to: diskMacrosPath)
+            } catch {
+                check(false, "parity E2E setup failed: \(error)")
+            }
+            macrosFile = diskMacrosPath
+            testUseDiskConfig = true
+            testMacrosConfig = .default
+            testConfigWarning = nil
+            testRegisteredHotkeyCount = 4
+
+            // Synchronous repair hook (avoiding DispatchQueue.main.sync since ipc_tests has no main runloop).
+            let testHooks = RpcRuntimeHooks(
+                performHop: { _ in performHopFromRpc() },
+                performReloadConfig: { _ in reloadConfigFromRpc() },
+                performRepairConfig: { replacementToml, nowEpochSecs in
+                    repairMacrosConfigAtPath(
+                        macrosFilePath: macrosFile,
+                        replacementToml: replacementToml,
+                        nowEpochSecs: nowEpochSecs,
+                        reload: { reloadConfigIfChanged() }
+                    )
+                }
+            )
+            let server = ControlSocketServer(
+                socketPath: sockPath,
+                policyFilePath: missingPolicyPath,
+                version: "0.1.0",
+                runtimeHooks: testHooks
+            )
+            check(server.start(), "parity E2E: ControlSocketServer started")
+            defer { server.stop() }
+
+            func sendParityRpc(_ jsonLine: String) -> [String: Any]? {
+                let done = DispatchSemaphore(value: 0)
+                var replyObj: [String: Any]? = nil
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { done.signal() }
+                    guard let fd = connectUnixSocket(at: sockPath) else { return }
+                    defer { _ = Darwin.close(fd) }
+                    guard writeAll(fd: fd, data: Data((jsonLine + "\n").utf8)),
+                          let respData = readLine(fd: fd),
+                          let obj = try? JSONSerialization.jsonObject(with: respData, options: []) as? [String: Any] else {
+                        return
+                    }
+                    replyObj = obj
+                }
+                let deadline = Date().addingTimeInterval(3.0)
+                while done.wait(timeout: .now()) != .success && Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                }
+                return replyObj
+            }
+            func parityToolPayload(_ resp: [String: Any]?) -> [String: Any]? {
+                guard let result = resp?["result"] as? [String: Any],
+                      let content = result["content"] as? [[String: Any]],
+                      let text = content.first?["text"] as? String,
+                      let parsed = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: []) as? [String: Any] else {
+                    return nil
+                }
+                return parsed
+            }
+            func parityErrCode(_ resp: [String: Any]?) -> Int64? {
+                guard let err = resp?["error"] as? [String: Any] else { return nil }
+                return jsonStrictInt64(err["code"])
+            }
+
+            // Step 1: service/describe advertises all 18 tools including version and health
+            let descResp = sendParityRpc(#"{"jsonrpc":"2.0","id":1,"method":"service/describe","params":{}}"#)
+            let descTools = ((descResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+            check(descTools.count == 18, "parity E2E: control.sock service/describe exposes 18 tools")
+
+            // Step 2: get_status detects config_warning on corrupt macros.toml; set_enabled fails closed
+            let status1 = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_macros_get_status","arguments":{}}}"#))
+            check(status1?["config_warning"] as? String != nil, "parity E2E: get_status detects config_warning on corrupt macros.toml")
+            let blockedEnable = sendParityRpc(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_macros_set_enabled","arguments":{"enabled":false}}}"#)
+            check(parityErrCode(blockedEnable) == -32000, "parity E2E: set_enabled fails closed while macros.toml is broken")
+
+            // Step 3: repair_config backs up corrupt file at mode 0600, writes valid default, and reloads
+            let repairPayload = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_macros_repair_config","arguments":{}}}"#))
+            check(repairPayload?["status"] as? String == "repaired", "parity E2E: repair_config returns status = repaired")
+            check(repairPayload?["mode"] as? String == "reset", "parity E2E: repair_config defaults to mode = reset")
+            check(repairPayload?["had_config_warning"] as? Bool == true, "parity E2E: repair_config records had_config_warning = true")
+            if let backupPath = repairPayload?["backup_path"] as? String {
+                var bakSt = stat()
+                check(lstat(backupPath, &bakSt) == 0, "parity E2E: backup file exists on disk")
+                check((bakSt.st_mode & 0o777) == 0o600, "parity E2E: backup file has strict 0600 permissions")
+                let bakContents = (try? String(contentsOfFile: backupPath, encoding: .utf8)) ?? ""
+                check(bakContents.contains("[macros\n"), "parity E2E: backup preserves original corrupt TOML bytes")
+            } else {
+                check(false, "parity E2E: repair_config returned backup_path")
+            }
+
+            // Step 4: reload_config confirms healthy config with zero warning
+            let reloadPayload = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_macros_reload_config","arguments":{}}}"#))
+            check(reloadPayload?["status"] as? String == "reloaded", "parity E2E: reload_config confirms healthy status = reloaded")
+            check(reloadPayload?["config_warning"] == nil, "parity E2E: reload_config clears config_warning")
+
+            // Step 5: set_enabled(false) -> hop returns noop; set_enabled(true) -> set_hop_settings -> hop uses fallback terminal order
+            let setDisabled = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_macros_set_enabled","arguments":{"enabled":false}}}"#))
+            check(setDisabled?["enabled"] as? Bool == false, "parity E2E: set_enabled(false) applied")
+            let hopWhileDisabled = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"owo_macros_hop","arguments":{}}}"#))
+            check(hopWhileDisabled?["status"] as? String == "noop", "parity E2E: hop returns noop when macros disabled")
+
+            let setEnabled = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"owo_macros_set_enabled","arguments":{"enabled":true}}}"#))
+            check(setEnabled?["enabled"] as? Bool == true, "parity E2E: set_enabled(true) applied")
+
+            let setHopSettings = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"owo_macros_set_hop_settings","arguments":{"mux_probe_timeout_ms":150,"fallback_terminals":["iterm2","terminal"]}}}"#))
+            check(setHopSettings?["mux_probe_timeout_ms"] as? Int == 150, "parity E2E: set_hop_settings updates mux_probe_timeout_ms = 150")
+            check(setHopSettings?["fallback_terminals"] as? [String] == ["iterm2", "terminal"], "parity E2E: set_hop_settings updates fallback_terminals order")
+
+            let hopEnabled = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"owo_macros_hop","arguments":{}}}"#))
+            check(hopEnabled?["status"] as? String == "ok", "parity E2E: hop succeeds when enabled")
+            check(hopEnabled?["route"] as? String == "fallback_terminal", "parity E2E: hop falls back to fallback_terminal with Mux down")
+            check(hopEnabled?["target_app"] as? String == FallbackTerminal.iterm2.bundleID, "parity E2E: hop picks first configured fallback terminal (iterm2)")
+
+            // Step 6: control.sock tools/call version & health
+            let verPayload = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_macros_version","arguments":{}}}"#))
+            check(verPayload?["protocol_semver"] as? String == "2.0.0", "parity E2E: control.sock owo_macros_version returns 2.0.0")
+            let healthPayload = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"owo_macros_health","arguments":{}}}"#))
+            check(healthPayload?["service_id"] as? String == "macros", "parity E2E: control.sock owo_macros_health returns service_id = macros")
+
+            // Step 7: Tier 2 over owod.sock (command.invoke macros.hop, macros.set_hop_settings, macros.reload_config)
+            let ctlSockPath = dir + "/owod.sock"
+            if let listenFd = bindUnixListener(at: ctlSockPath) {
+                defer {
+                    _ = Darwin.close(listenFd)
+                    _ = unlink(ctlSockPath)
+                }
+                let hubDone = DispatchSemaphore(value: 0)
+                var ctlHopOk = false
+                var ctlHopTarget: String? = nil
+                var ctlReloadOk = false
+                var ctlManifestCount = 0
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { hubDone.signal() }
+                    let clientFd = Darwin.accept(listenFd, nil, nil)
+                    guard clientFd >= 0 else { return }
+                    defer { _ = Darwin.close(clientFd) }
+                    guard let helloReq = readCtlFrame(fd: clientFd),
+                          let helloId = jsonStrictInt64(helloReq["id"]) else { return }
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "res", "id": helloId, "ok": true,
+                        "result": [
+                            "protocol": "owo-ctl",
+                            "negotiated_protocol_version": "2.0.0",
+                            "server_protocol_version": "2.0.0",
+                            "server_min_protocol_version": "2.0.0",
+                            "protocol_compat": "current",
+                            "daemon_version": "0.1.0",
+                            "session_id": "ses_0123456789abcdef",
+                            "max_frame_bytes": 262_144,
+                            "ping_interval_ms": 15_000,
+                            "idle_timeout_ms": 60_000,
+                            "capabilities": ["command-broker"],
+                            "snapshot": ["theme_preset": "owo_brass", "config_rev": 1],
+                        ],
+                    ])
+                    guard let regReq = readCtlFrame(fd: clientFd),
+                          let regId = jsonStrictInt64(regReq["id"]),
+                          let regParams = regReq["params"] as? [String: Any],
+                          let abilities = regParams["abilities"] as? [String: Any],
+                          let cmds = abilities["commands"] as? [[String: Any]] else { return }
+                    ctlManifestCount = cmds.count
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "res", "id": regId, "ok": true,
+                        "result": ["registered": true, "service_id": "macros"],
+                    ])
+
+                    // Invoke macros.hop over owod.sock
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "req", "id": 100, "method": "command.invoke",
+                        "params": ["command": "macros.hop", "arguments": [:]],
+                    ])
+                    while let frame = readCtlFrame(fd: clientFd) {
+                        if (frame["type"] as? String) == "res", jsonStrictInt64(frame["id"]) == 100 {
+                            ctlHopOk = (frame["ok"] as? Bool) == true
+                            let out = ((frame["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
+                            ctlHopTarget = out["target_app"] as? String
+                            break
+                        }
+                    }
+
+                    // Invoke macros.reload_config over owod.sock
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "req", "id": 102, "method": "command.invoke",
+                        "params": ["command": "macros.reload_config", "arguments": [:]],
+                    ])
+                    while let frame = readCtlFrame(fd: clientFd) {
+                        if (frame["type"] as? String) == "res", jsonStrictInt64(frame["id"]) == 102 {
+                            ctlReloadOk = (frame["ok"] as? Bool) == true
+                            break
+                        }
+                    }
+                }
+
+                let ctlClient = OwoCtlClient(
+                    version: "0.1.0",
+                    socketPathOverride: ctlSockPath,
+                    captureSnapshot: { includeConfig, includeAutomation in
+                        server.captureSnapshot(includeConfig: includeConfig, includeAutomation: includeAutomation)
+                    },
+                    executeRpcSideEffect: { effect, nowSecs in
+                        server.executeSideEffect(effect, nowEpochSecs: nowSecs, sourceLabel: "owod-parity-test")
+                    },
+                    isMacroExecuting: { false },
+                    onConfigChanged: {},
+                    onBrokeredConfig: { _ in },
+                    onDrainAndExit: { _ in },
+                    nextApprovalId: { "apr_ctlparity000000000000000000" },
+                    runtimeHooks: testHooks,
+                    logMessage: { _ in }
+                )
+                ctlClient.start()
+                defer { ctlClient.stop() }
+                check(hubDone.wait(timeout: .now() + 3.0) == .success, "parity E2E: owod.sock hub exchange completed")
+                check(ctlManifestCount == 18, "parity E2E: owod.sock register advertises 18 commands")
+                check(ctlHopOk, "parity E2E: owod.sock command.invoke macros.hop succeeds")
+                check(ctlHopTarget == FallbackTerminal.iterm2.bundleID, "parity E2E: owod.sock macros.hop returns configured fallback terminal")
+                check(ctlReloadOk, "parity E2E: owod.sock command.invoke macros.reload_config succeeds")
+            }
+
+            // Step 8: Tier 4 (Agent Fuzzing): symlinked macros.toml and symlinked backup target must fail closed
+            let evilTarget = dir + "/evil-target.toml"
+            try? "sentinel".write(toFile: evilTarget, atomically: true, encoding: .utf8)
+            _ = unlink(diskMacrosPath)
+            check(symlink(evilTarget, diskMacrosPath) == 0, "fuzz symlink setup: symlinked macros.toml")
+            let symSrcRes = repairMacrosConfigAtPath(
+                macrosFilePath: diskMacrosPath,
+                replacementToml: formatMacrosToml(.default),
+                nowEpochSecs: 1_700_000_123,
+                reload: {}
+            )
+            if case .failure(let err) = symSrcRes {
+                check(err.message.contains("symlink"), "fuzz symlink: repair refuses symlinked macros.toml")
+            } else {
+                check(false, "fuzz symlink: repair must refuse symlinked macros.toml")
+            }
+            check((try? String(contentsOfFile: evilTarget, encoding: .utf8)) == "sentinel",
+                  "fuzz symlink: symlink target file untouched")
+
+            _ = unlink(diskMacrosPath)
+            try? writePrivateFile("schema_version = 1\n[macros\n", to: diskMacrosPath)
+            let symBackupPath = configDir + "/macros.toml.broken.1700000999.bak"
+            check(symlink(evilTarget, symBackupPath) == 0, "fuzz symlink setup: symlinked backup target")
+            let symBakRes = repairMacrosConfigAtPath(
+                macrosFilePath: diskMacrosPath,
+                replacementToml: formatMacrosToml(.default),
+                nowEpochSecs: 1_700_000_999,
+                reload: {}
+            )
+            if case .failure(let err) = symBakRes {
+                check(err.message.contains("symlink"), "fuzz symlink: repair refuses symlinked backup target")
+            } else {
+                check(false, "fuzz symlink: repair must refuse symlinked backup target")
+            }
+            check((try? String(contentsOfFile: evilTarget, encoding: .utf8)) == "sentinel",
+                  "fuzz symlink: symlinked backup target file untouched")
         }
 
         print("owo-macros AF_UNIX integration tests: \(passed) passed, \(failed) failed")
