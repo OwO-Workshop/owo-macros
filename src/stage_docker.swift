@@ -154,7 +154,7 @@ private final class StageAXAdapter {
     }
 
     /// Applies one planned `StageCommand` without posting synthetic input events.
-    /// Returns `false` if no target window was available to position so the caller can retry on the next event.
+    /// Returns `false` if no target window was available or a required AX mutation failed so the caller can retry on the next event.
     @discardableResult
     func apply(_ command: StageCommand) -> Bool {
         switch command {
@@ -167,34 +167,60 @@ private final class StageAXAdapter {
             if let app = NSRunningApplication(processIdentifier: pid), !app.isHidden {
                 if app.hide() { return true }
             }
-            if let window = resolveTargetWindow() {
-                _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-                return true
+            guard let window = resolveTargetWindow() else { return false }
+            let minErr = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            if minErr != .success {
+                log("dock-window pid=\(pid): AXMinimized=true failed (AXError \(minErr.rawValue))")
+                return false
             }
-            return false
+            return true
         case .raise:
             unhideIfNeeded()
             guard let window = resolveTargetWindow() else { return false }
-            unminimizeIfNeeded(window)
-            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-            _ = NSRunningApplication(processIdentifier: pid)?.activate()
+            guard unminimizeIfNeeded(window) else { return false }
+            let raiseErr = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            if raiseErr != .success {
+                log("dock-window pid=\(pid): AXRaise failed (AXError \(raiseErr.rawValue))")
+                return false
+            }
+            if let app = NSRunningApplication(processIdentifier: pid), !app.activate() {
+                log("dock-window pid=\(pid): NSRunningApplication.activate() returned false on raise")
+            }
             return true
         case .applyFrame(let rect, let raise):
             unhideIfNeeded()
             guard let window = resolveTargetWindow() else { return false }
-            unminimizeIfNeeded(window)
+            guard unminimizeIfNeeded(window) else { return false }
 
             var origin = CGPoint(x: rect.x, y: rect.y)
             var size = CGSize(width: rect.width, height: rect.height)
-            if let posValue = AXValueCreate(.cgPoint, &origin) {
-                _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
+            guard let posValue = AXValueCreate(.cgPoint, &origin) else {
+                log("dock-window pid=\(pid): AXValueCreate(.cgPoint) failed")
+                return false
             }
-            if let sizeValue = AXValueCreate(.cgSize, &size) {
-                _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+            let posErr = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
+            if posErr != .success {
+                log("dock-window pid=\(pid): AXPosition failed (AXError \(posErr.rawValue))")
+                return false
+            }
+            guard let sizeValue = AXValueCreate(.cgSize, &size) else {
+                log("dock-window pid=\(pid): AXValueCreate(.cgSize) failed")
+                return false
+            }
+            let sizeErr = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+            if sizeErr != .success {
+                log("dock-window pid=\(pid): AXSize failed (AXError \(sizeErr.rawValue))")
+                return false
             }
             if raise {
-                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                _ = NSRunningApplication(processIdentifier: pid)?.activate()
+                let raiseErr = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                if raiseErr != .success {
+                    log("dock-window pid=\(pid): AXRaise failed (AXError \(raiseErr.rawValue))")
+                    return false
+                }
+                if let app = NSRunningApplication(processIdentifier: pid), !app.activate() {
+                    log("dock-window pid=\(pid): NSRunningApplication.activate() returned false on applyFrame")
+                }
             }
             return true
         }
@@ -202,16 +228,23 @@ private final class StageAXAdapter {
 
     private func unhideIfNeeded() {
         if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
-            _ = app.unhide()
+            if !app.unhide() {
+                log("dock-window pid=\(pid): NSRunningApplication.unhide() returned false")
+            }
         }
     }
 
-    private func unminimizeIfNeeded(_ window: AXUIElement) {
+    private func unminimizeIfNeeded(_ window: AXUIElement) -> Bool {
         var ref: CFTypeRef?
-        if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &ref) == .success,
-           let minimized = ref as? Bool, minimized {
-            _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        let copyErr = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &ref)
+        if copyErr == .success, let minimized = ref as? Bool, minimized {
+            let setErr = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            if setErr != .success {
+                log("dock-window pid=\(pid): AXMinimized=false failed (AXError \(setErr.rawValue))")
+                return false
+            }
         }
+        return true
     }
 }
 
