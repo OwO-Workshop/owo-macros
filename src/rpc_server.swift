@@ -254,7 +254,7 @@ private func isApprovalCardExpired(at path: String, nowEpochSecs: UInt64) -> Boo
     do {
         rawObj = try JSONSerialization.jsonObject(with: data)
     } catch {
-        log("ignoring unreadable approval card at \(path): \(error.localizedDescription)")
+        owoLog(.warn, target: "macros::rpc", event: "approval.unreadable", fields: ["path": path, "error": error.localizedDescription])
         return false
     }
     guard let obj = rawObj as? [String: Any],
@@ -274,7 +274,7 @@ func pruneExpiredLegacyApprovalCards(nowEpochSecs: UInt64) {
     do {
         legacyFiles = try FileManager.default.contentsOfDirectory(atPath: legacyMacrosApprovalsFolder)
     } catch {
-        log("failed to list legacy approvals folder: \(error.localizedDescription)")
+        owoLog(.warn, target: "macros::rpc", event: "approval.legacy_list_failed", fields: ["error": error.localizedDescription])
         return
     }
     for name in legacyFiles where name.hasPrefix("apr_") && name.hasSuffix(".json") {
@@ -527,7 +527,7 @@ final class ControlSocketServer {
     /// Binds `0600` `control.sock` inside `0700` non-symlink parent dir and starts the background accept loop.
     func start() -> Bool {
         if let pathErr = validateControlSocketPath(socketPath) {
-            log("control.sock refused invalid path: \(pathErr)")
+            owoLog(.error, target: "macros::rpc", event: "rpc.invalid_socket_path", fields: ["reason": "\(pathErr)"])
             return false
         }
         do {
@@ -541,7 +541,7 @@ final class ControlSocketServer {
                 }
             }
         } catch {
-            log("control.sock failed to prepare runtime directory: \(error.localizedDescription)")
+            owoLog(.error, target: "macros::rpc", event: "rpc.runtime_dir_failed", fields: ["error": error.localizedDescription])
             return false
         }
 
@@ -550,29 +550,29 @@ final class ControlSocketServer {
         if lstat(socketPath, &existingStat) == 0 {
             let fileType = existingStat.st_mode & S_IFMT
             if fileType == S_IFLNK {
-                log("control.sock refusing symlink at \(socketPath)")
+                owoLog(.error, target: "macros::rpc", event: "rpc.symlink_refused", fields: ["path": socketPath])
                 return false
             }
             if fileType != S_IFSOCK {
-                log("control.sock refusing to overwrite non-socket file at \(socketPath)")
+                owoLog(.error, target: "macros::rpc", event: "rpc.non_socket_refused", fields: ["path": socketPath])
                 return false
             }
             if isSocketActivelyListening(socketPath) {
-                log("control.sock already in use by an active listener")
+                owoLog(.warn, target: "macros::rpc", event: "rpc.socket_in_use", fields: ["path": socketPath])
                 return false
             }
             if unlink(socketPath) != 0 {
-                log("control.sock failed to unlink stale socket (errno \(errno))")
+                owoLog(.error, target: "macros::rpc", event: "rpc.unlink_failed", fields: ["errno": Int(errno)])
                 return false
             }
         } else if errno != ENOENT {
-            log("control.sock couldn't inspect existing path (errno \(errno))")
+            owoLog(.error, target: "macros::rpc", event: "rpc.lstat_failed", fields: ["errno": Int(errno)])
             return false
         }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            log("control.sock failed to create AF_UNIX socket (errno \(errno))")
+            owoLog(.error, target: "macros::rpc", event: "rpc.socket_create_failed", fields: ["errno": Int(errno)])
             return false
         }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
@@ -591,19 +591,19 @@ final class ControlSocketServer {
         }
 
         guard bindRc == 0 else {
-            log("control.sock bind() failed (errno \(errno))")
+            owoLog(.error, target: "macros::rpc", event: "rpc.bind_failed", fields: ["errno": Int(errno)])
             _ = Darwin.close(fd)
             return false
         }
         guard chmod(socketPath, 0o600) == 0,
               isSafeLocalSocket(socketPath, requirePrivateParent: true) else {
-            log("control.sock failed 0600 permission verification")
+            owoLog(.error, target: "macros::rpc", event: "rpc.permission_check_failed", fields: ["path": socketPath])
             _ = Darwin.close(fd)
             _ = unlink(socketPath)
             return false
         }
         guard Darwin.listen(fd, 16) == 0 else {
-            log("control.sock listen() failed (errno \(errno))")
+            owoLog(.error, target: "macros::rpc", event: "rpc.listen_failed", fields: ["errno": Int(errno)])
             _ = Darwin.close(fd)
             _ = unlink(socketPath)
             return false
@@ -614,7 +614,7 @@ final class ControlSocketServer {
         stopped = false
         stateLock.unlock()
 
-        log("listening on \(macrosSocketDisplayPath) (0600 AF_UNIX, Service RPC v1)")
+        owoLog(.info, target: "macros::rpc", event: "rpc.listening", fields: ["socket": macrosSocketDisplayPath])
         acceptQueue.async { [weak self] in
             self?.acceptLoop(listenFd: fd)
         }
@@ -662,7 +662,7 @@ final class ControlSocketServer {
             _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
 
             guard clientSemaphore.wait(timeout: .now()) == .success else {
-                log("control.sock concurrency cap reached; rejecting client")
+                owoLog(.warn, target: "macros::rpc", event: "rpc.concurrency_cap", fields: ["cap": maxConcurrentRpcClients])
                 _ = Darwin.close(clientFd)
                 continue
             }
@@ -690,7 +690,7 @@ final class ControlSocketServer {
         case .success(let verified):
             peer = verified
         case .failure(let err):
-            log("control.sock rejecting peer: \(err.message)")
+            owoLog(.warn, target: "macros::rpc", event: "rpc.peer_rejected", fields: ["reason": err.message])
             return
         }
 
@@ -798,13 +798,21 @@ final class ControlSocketServer {
         case .stageApproval(let card):
             do {
                 try persistStagedApprovalCard(card, nowEpochSecs: nowEpochSecs)
-                log("\(sourceLabel) staged prompt-user Micro-Approval Card \(card.id) for \(card.tool)")
+                owoLog(.info, target: "macros::rpc", event: "rpc.approval_staged", fields: [
+                    "source": sourceLabel,
+                    "approval_id": card.id,
+                    "tool": card.tool,
+                ])
                 DispatchQueue.main.async {
                     openApprovalUI()
                 }
                 return nil
             } catch {
-                log("\(sourceLabel) failed to stage Micro-Approval Card for \(card.tool): \(error.localizedDescription)")
+                owoLog(.error, target: "macros::rpc", event: "rpc.approval_stage_failed", fields: [
+                    "source": sourceLabel,
+                    "tool": card.tool,
+                    "error": error.localizedDescription,
+                ])
                 return "failed to stage Micro-Approval Card: \(error.localizedDescription)"
             }
 
@@ -818,15 +826,25 @@ final class ControlSocketServer {
                         reloadConfigIfChanged()
                     }
                 }
-                log("\(sourceLabel) applied approved config mutation (\(summary))")
+                owoLog(.info, target: "macros::rpc", event: "rpc.config_applied", fields: [
+                    "source": sourceLabel,
+                    "summary": summary,
+                ])
                 return nil
             } catch {
-                log("\(sourceLabel) failed to apply approved config mutation (\(summary)): \(error.localizedDescription)")
+                owoLog(.error, target: "macros::rpc", event: "rpc.config_apply_failed", fields: [
+                    "source": sourceLabel,
+                    "summary": summary,
+                    "error": error.localizedDescription,
+                ])
                 return "failed to apply approved config mutation: \(error.localizedDescription)"
             }
 
         case .executeMacroAction(let slot, let action):
-            log("\(sourceLabel) executing approved macro action for \(slot.rawValue)")
+            owoLog(.info, target: "macros::rpc", event: "rpc.macro_execute", fields: [
+                "source": sourceLabel,
+                "slot": slot.rawValue,
+            ])
             DispatchQueue.main.async {
                 executeApprovedMacroAction(slot: slot, action: action)
             }

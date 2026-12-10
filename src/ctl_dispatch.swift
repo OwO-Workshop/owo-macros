@@ -284,6 +284,7 @@ enum OwoCtlSideEffect: Equatable {
     case none
     case rpcSideEffect(RpcSideEffect)
     case reloadConfig(blake3: String)
+    case reloadLoggingConfig
     case drainAndExit(deadlineMs: Int)
     case hubDraining(reconnectAfterMs: Int)
     case evicted
@@ -351,12 +352,17 @@ func dispatchOwoCtlInbound(
         }
         switch method {
         case "config.changed":
-            if let file = params["file"] as? String, file == "macros.toml" {
-                let blake3 = (params["blake3"] as? String) ?? ""
-                if !blake3.isEmpty && blake3 == lastConfigBlake3 {
-                    return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
+            if let file = params["file"] as? String {
+                if file == "macros.toml" {
+                    let blake3 = (params["blake3"] as? String) ?? ""
+                    if !blake3.isEmpty && blake3 == lastConfigBlake3 {
+                        return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
+                    }
+                    return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .reloadConfig(blake3: blake3))
                 }
-                return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .reloadConfig(blake3: blake3))
+                if file == "owo.toml" {
+                    return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .reloadLoggingConfig)
+                }
             }
             return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .none)
 
@@ -378,6 +384,9 @@ func dispatchOwoCtlInbound(
             if let topic = params["topic"] as? String {
                 if topic == "ctl.evicted" {
                     return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .evicted)
+                }
+                if topic == "config.owo.changed" {
+                    return OwoCtlInboundOutcome(replyEnvelope: nil, sideEffect: .reloadLoggingConfig)
                 }
                 if topic == "config.macros.changed" {
                     let payload = params["payload"] as? [String: Any]

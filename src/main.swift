@@ -24,12 +24,13 @@ let maxHotkeysFileBytes = 65_536
 // Prevent broken local Unix sockets from terminating the process with SIGPIPE.
 _ = signal(SIGPIPE, SIG_IGN)
 
+// Load ~/.config/owo/owo.toml [logging] before dock-window or daemon startup (OWO_LOG still takes precedence).
+OwoLogger.shared.loadDiskOwoTomlConfig()
+
 // Dispatch `dock-window` early before single-instance guard, SMAppService, or Carbon hotkey startup.
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "dock-window" {
     exit(runDockWindowCLI(Array(CommandLine.arguments.dropFirst(2))))
 }
-
-func log(_ line: String) { NSLog("owo-macros: %@", line) }
 
 /// Typed result for reading a bounded user config file so missing files and unreadable/rejected files stay distinct.
 enum ConfigFileRead: Equatable {
@@ -53,11 +54,11 @@ func readBoundedFile(
     }
     let parentType = parentStat.st_mode & S_IFMT
     if parentType == S_IFLNK {
-        log("refusing symlink parent folder for \(displayPath)")
+        owoLog(.warn, target: "macros::config", event: "config.symlink_parent_refused", fields: ["path": displayPath])
         return .unusable("refusing symlink folder for \(displayPath)")
     }
     guard parentType == S_IFDIR, parentStat.st_uid == getuid(), (parentStat.st_mode & 0o022) == 0 else {
-        log("refusing unsafe parent folder permissions/ownership for \(displayPath)")
+        owoLog(.warn, target: "macros::config", event: "config.unsafe_parent_refused", fields: ["path": displayPath])
         return .unusable("unsafe parent folder permissions for \(displayPath)")
     }
 
@@ -65,7 +66,9 @@ func readBoundedFile(
     case .missing:
         return .missing
     case .unusable(let reason):
-        if reason.hasPrefix("refusing symlink") { log(reason) }
+        if reason.hasPrefix("refusing symlink") {
+            owoLog(.warn, target: "macros::config", event: "config.symlink_refused", fields: ["path": displayPath])
+        }
         return .unusable(reason)
     case .loaded(let data):
         guard let text = String(data: data, encoding: .utf8) else {
@@ -94,12 +97,12 @@ func migrateLegacyConfigIfNeeded() {
                     try writePrivateFile(existingRaw, to: legacyMacrosBackupFile)
                 }
                 try writePrivateFile(migrated, to: macrosFile)
-                log("migrated legacy [hotkeys]/[[macros]] \(macrosDisplayPath) to schema v1 (backup at macros.toml.legacy.bak)")
+                owoLog(.info, target: "macros::config", event: "config.migrated", fields: ["from": "legacy_macros_toml", "to": macrosDisplayPath])
             } catch {
-                log("couldn't migrate legacy \(macrosDisplayPath): \(error.localizedDescription)")
+                owoLog(.error, target: "macros::config", event: "config.migration_failed", fields: ["from": "legacy_macros_toml", "error": error.localizedDescription])
             }
         case .failure(let reason):
-            log("skipped migrating legacy \(macrosDisplayPath): \(reason)")
+            owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": "legacy_macros_toml", "reason": "\(reason)"])
         }
         return
     }
@@ -111,19 +114,19 @@ func migrateLegacyConfigIfNeeded() {
         case .success(let toml):
             do {
                 try writePrivateFile(toml, to: macrosFile)
-                log("migrated \(legacyHardwareDisplayPath) [macros] to \(macrosDisplayPath) (0600)")
+                owoLog(.info, target: "macros::config", event: "config.migrated", fields: ["from": legacyHardwareDisplayPath, "to": macrosDisplayPath])
                 return
             } catch {
-                log("couldn't write migrated \(macrosDisplayPath): \(error.localizedDescription)")
+                owoLog(.error, target: "macros::config", event: "config.migration_failed", fields: ["from": legacyHardwareDisplayPath, "error": error.localizedDescription])
                 return
             }
         case .failure(.noMacrosSection):
             break
         case .failure(let reason):
-            log("skipped migrating \(legacyHardwareDisplayPath) [macros]: \(reason)")
+            owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": legacyHardwareDisplayPath, "reason": "\(reason)"])
         }
     case .unusable(let reason):
-        log("skipped migrating \(legacyHardwareDisplayPath): \(reason)")
+        owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": legacyHardwareDisplayPath, "reason": reason])
     case .missing:
         break
     }
@@ -141,18 +144,18 @@ func migrateLegacyConfigIfNeeded() {
         case .success(let toml):
             do {
                 try writePrivateFile(toml, to: macrosFile)
-                log("migrated \(actionsDisplayPath) to \(macrosDisplayPath) (0600)")
+                owoLog(.info, target: "macros::config", event: "config.migrated", fields: ["from": actionsDisplayPath, "to": macrosDisplayPath])
                 return
             } catch {
-                log("couldn't write migrated \(macrosDisplayPath): \(error.localizedDescription)")
+                owoLog(.error, target: "macros::config", event: "config.migration_failed", fields: ["from": actionsDisplayPath, "error": error.localizedDescription])
                 return
             }
         case .failure(let reason):
-            log("skipped migrating \(actionsDisplayPath): \(reason)")
+            owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": actionsDisplayPath, "reason": "\(reason)"])
             return
         }
     case .unusable(let reason):
-        log("skipped migrating \(actionsDisplayPath): \(reason)")
+        owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": actionsDisplayPath, "reason": reason])
         return
     case .missing:
         break
@@ -165,17 +168,17 @@ func migrateLegacyConfigIfNeeded() {
     case .missing:
         return
     case .unusable(let reason):
-        log("skipped migrating legacy ~/.config/uwu/actions.json: \(reason)")
+        owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": "~/.config/uwu/actions.json", "reason": reason])
         return
     case .loaded(let raw):
         switch migrateLegacyJsonToToml(actionsText: raw, hotkeysText: nil) {
         case .failure(let reason):
-            log("skipped migrating legacy ~/.config/uwu/actions.json: \(reason)")
+            owoLog(.warn, target: "macros::config", event: "config.migration_skipped", fields: ["from": "~/.config/uwu/actions.json", "reason": "\(reason)"])
             return
         case .success(let toml):
             do {
                 try writePrivateFile(toml, to: macrosFile)
-                log("migrated ~/.config/uwu/actions.json to \(macrosDisplayPath) (0600)")
+                owoLog(.info, target: "macros::config", event: "config.migrated", fields: ["from": "~/.config/uwu/actions.json", "to": macrosDisplayPath])
 
                 let legacyScripts = legacyUwuFolder + "/scripts"
                 let newScripts = owoFolder + "/scripts"
@@ -187,10 +190,10 @@ func migrateLegacyConfigIfNeeded() {
                    isDir.boolValue {
                     try fm.copyItem(atPath: legacyScripts, toPath: newScripts)
                     _ = chmod(newScripts, 0o700)
-                    log("copied legacy custom scripts to ~/.config/owo/scripts")
+                    owoLog(.info, target: "macros::config", event: "config.scripts_migrated", fields: ["to": "~/.config/owo/scripts"])
                 }
             } catch {
-                log("couldn't migrate legacy ~/.config/uwu config: \(error.localizedDescription)")
+                owoLog(.error, target: "macros::config", event: "config.migration_failed", fields: ["from": "~/.config/uwu", "error": error.localizedDescription])
             }
         }
     }
@@ -205,7 +208,7 @@ func retireLegacyHelperInstances() {
     }
     guard !legacyApps.isEmpty else { return }
     for app in legacyApps {
-        log("retiring running legacy \(app.bundleIdentifier ?? "unknown") instance (pid \(app.processIdentifier))")
+        owoLog(.info, target: "macros::lifecycle", event: "legacy.retire", fields: ["bundle_id": app.bundleIdentifier ?? "unknown", "pid": Int(app.processIdentifier)])
         app.terminate()
     }
     let deadline = Date().addingTimeInterval(0.3)
@@ -213,7 +216,7 @@ func retireLegacyHelperInstances() {
         Thread.sleep(forTimeInterval: 0.02)
     }
     for app in legacyApps where !app.isTerminated {
-        log("force-terminating unresponsive legacy \(app.bundleIdentifier ?? "unknown") instance (pid \(app.processIdentifier))")
+        owoLog(.warn, target: "macros::lifecycle", event: "legacy.force_terminate", fields: ["bundle_id": app.bundleIdentifier ?? "unknown", "pid": Int(app.processIdentifier)])
         app.forceTerminate()
     }
 }
@@ -241,7 +244,7 @@ func postMissingOwoNotification(synchronous: Bool = false) {
     center.requestAuthorization(options: [.alert]) { granted, error in
         guard granted, error == nil else {
             if let error {
-                log("notification authorization failed: \(error.localizedDescription); falling back to AppleScript notification")
+                owoLog(.warn, target: "macros::ui", event: "notification.auth_failed", fields: ["error": error.localizedDescription])
             }
             DispatchQueue.main.async { _ = applescript(fallbackScript) }
             return
@@ -256,7 +259,7 @@ func postMissingOwoNotification(synchronous: Bool = false) {
         )
         center.add(request) { addError in
             if let addError {
-                log("failed to deliver notification: \(addError.localizedDescription); falling back to AppleScript notification")
+                owoLog(.warn, target: "macros::ui", event: "notification.deliver_failed", fields: ["error": addError.localizedDescription])
                 DispatchQueue.main.async { _ = applescript(fallbackScript) }
             }
         }
@@ -268,11 +271,11 @@ func postMissingOwoNotification(synchronous: Bool = false) {
 func openMacrosConfigUI(surface: LaunchSurface = .macros, synchronousNotification: Bool = false) {
     guard let args = owoUILaunchArguments(for: surface) else { return }
     guard let owoBin = findOwoCLI() else {
-        log("owo CLI not found; install with `\(missingOwoInstallCommand)` and run `owo \(args.joined(separator: " "))`")
+        owoLog(.warn, target: "macros::ui", event: "cli.not_found", fields: ["args": args])
         postMissingOwoNotification(synchronous: synchronousNotification)
         return
     }
-    log("opening owo \(args.joined(separator: " "))")
+    owoLog(.info, target: "macros::ui", event: "cli.open_ui", fields: ["args": args])
     launch(owoBin, args)
 }
 
@@ -280,24 +283,28 @@ func openMacrosConfigUI(surface: LaunchSurface = .macros, synchronousNotificatio
 func openApprovalUI() {
     let args = ["ui", "approve", "--detach"]
     guard let owoBin = findOwoCLI() else {
-        log("owo CLI not found; install with `\(missingOwoInstallCommand)` and run `owo ui approve`")
+        owoLog(.warn, target: "macros::ui", event: "cli.not_found", fields: ["args": args])
         postMissingOwoNotification(synchronous: false)
         return
     }
-    log("opening owo \(args.joined(separator: " "))")
+    owoLog(.info, target: "macros::ui", event: "cli.open_ui", fields: ["args": args])
     launch(owoBin, args)
 }
 
 // `--uninstall` removes only the login item; install.sh uninstall handles app bundles and defaults.
 if CommandLine.arguments.contains("--uninstall") {
-    do { try SMAppService.mainApp.unregister(); log("removed from login items") }
-    catch { log("couldn't remove from login items: \(error)") }
+    do {
+        try SMAppService.mainApp.unregister()
+        owoLog(.info, target: "macros::lifecycle", event: "login_item.unregistered")
+    } catch {
+        owoLog(.error, target: "macros::lifecycle", event: "login_item.unregister_failed", fields: ["error": "\(error)"])
+    }
     exit(0)
 }
 
 // Refuse to register login items or populate config when run straight out of a mounted DMG or App Translocation.
 if Bundle.main.bundlePath.hasPrefix("/Volumes/") || Bundle.main.bundlePath.contains("/AppTranslocation/") {
-    log("refusing to run from mounted disk image or App Translocation; drag OwO Macros.app to /Applications first")
+    owoLog(.error, target: "macros::lifecycle", event: "daemon.refused_translocated")
     exit(1)
 }
 
@@ -306,14 +313,18 @@ retireLegacyHelperInstances()
 // Single-instance guard so two copies never fight over Carbon hotkeys.
 if let bundleID = Bundle.main.bundleIdentifier,
    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: { $0.processIdentifier != getpid() }) {
-    log("already running; opening owo ui macros and exiting")
+    owoLog(.info, target: "macros::lifecycle", event: "daemon.already_running")
     openMacrosConfigUI(surface: decideLaunchSurface(isFirstRun: false, isLoginItemLaunch: false, isRelaunch: true), synchronousNotification: true)
     exit(0)
 }
 
 if SMAppService.mainApp.status != .enabled {
-    do { try SMAppService.mainApp.register(); log("registered as login item") }
-    catch { log("couldn't register login item: \(error)") }
+    do {
+        try SMAppService.mainApp.register()
+        owoLog(.info, target: "macros::lifecycle", event: "login_item.registered")
+    } catch {
+        owoLog(.warn, target: "macros::lifecycle", event: "login_item.register_failed", fields: ["error": "\(error)"])
+    }
 }
 
 migrateLegacyConfigIfNeeded()
@@ -330,17 +341,17 @@ do {
         let content = try String(contentsOfFile: shippedMacros, encoding: .utf8)
         try writePrivateFile(content, to: macrosFile)
         didSeedDefaultConfig = true
-        log("installed default \(macrosDisplayPath) (0600)")
+        owoLog(.info, target: "macros::config", event: "config.seeded_default", fields: ["path": macrosDisplayPath])
     }
     let examplesDst = owoFolder + "/examples"
     if !fm.fileExists(atPath: examplesDst),
        !isSymlink(examplesDst),
        let shippedExamples = Bundle.main.resourceURL?.appendingPathComponent("examples").path {
         try fm.copyItem(atPath: shippedExamples, toPath: examplesDst)
-        log("installed default examples at ~/.config/owo/examples")
+        owoLog(.info, target: "macros::config", event: "config.seeded_examples", fields: ["path": "~/.config/owo/examples"])
     }
 } catch {
-    log("couldn't initialize ~/.config/owo: \(error.localizedDescription)")
+    owoLog(.error, target: "macros::config", event: "config.init_failed", fields: ["error": error.localizedDescription])
 }
 
 // Active global hotkey registrations and config loaded from `~/.config/owo/macros.toml`.
@@ -380,14 +391,14 @@ func currentRegisteredHotkeyCount() -> Int {
 
 func registerHotkeys(using config: MacrosConfig) {
     guard let bindings = resolveCarbonHotkeys(config) else {
-        log("refusing invalid hotkey config")
+        owoLog(.warn, target: "macros::hotkey", event: "hotkey.invalid_config")
         return
     }
 
     for ref in registeredHotKeyRefs {
         let status = UnregisterEventHotKey(ref)
         if status != noErr {
-            log("couldn't unregister previous hotkey (error \(status))")
+            owoLog(.warn, target: "macros::hotkey", event: "hotkey.unregister_failed", fields: ["status": Int(status)])
         }
     }
     registeredHotKeyRefs.removeAll()
@@ -398,7 +409,7 @@ func registerHotkeys(using config: MacrosConfig) {
         hotkeyCountLock.lock()
         cachedRegisteredHotkeyCount = 0
         hotkeyCountLock.unlock()
-        log("macros disabled in \(macrosDisplayPath); unregistered global hotkeys")
+        owoLog(.info, target: "macros::hotkey", event: "hotkey.disabled")
         owoCtlClient?.publishLiveState()
         return
     }
@@ -415,7 +426,12 @@ func registerHotkeys(using config: MacrosConfig) {
         return status == noErr ? -1 : status
     }
     for failure in outcome.failures {
-        log("couldn't register \(failure.key) on \(failure.name) with modifiers \(failure.modifiers) (error \(failure.status); another app may hold this hotkey)")
+        owoLog(.warn, target: "macros::hotkey", event: "hotkey.register_failed", fields: [
+            "key": "\(failure.key)",
+            "name": failure.name,
+            "modifiers": failure.modifiers,
+            "status": Int(failure.status),
+        ])
     }
     hotkeyCountLock.lock()
     cachedRegisteredHotkeyCount = outcome.registeredBindingCount
@@ -455,7 +471,13 @@ func applyBrokeredConfig(_ brokered: BrokeredMacrosConfig) {
        !bindingsEqual(registeredKeys, nextBindings) {
         registerHotkeys(using: brokered.config)
         let boundNames = nextBindings.map(\.name).joined(separator: ",")
-        log("reloaded brokered config (gen=\(brokered.generation), profile=\(brokered.config.keypadProfile.rawValue), enabled=\(brokered.config.enabled), keys=\(boundNames))")
+        owoLog(.info, target: "macros::config", event: "config.reloaded", fields: [
+            "source": "owod",
+            "generation": Int(brokered.generation),
+            "profile": brokered.config.keypadProfile.rawValue,
+            "enabled": brokered.config.enabled,
+            "keys": boundNames,
+        ])
     } else {
         owoCtlClient?.publishLiveState()
     }
@@ -470,7 +492,7 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     guard loaded.fileState != lastConfigFileState else { return }
     lastConfigFileState = loaded.fileState
     if let warning = loaded.warning {
-        log("ignoring invalid config reload: \(warning)")
+        owoLog(.warn, target: "macros::config", event: "config.reload_invalid", fields: ["warning": warning])
         owoCtlClient?.publishLiveState()
         return
     }
@@ -487,7 +509,12 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     }
     registerHotkeys(using: loaded.config)
     let boundNames = nextBindings.map(\.name).joined(separator: ",")
-    log("reloaded config (profile=\(loaded.config.keypadProfile.rawValue), enabled=\(loaded.config.enabled), keys=\(boundNames))")
+    owoLog(.info, target: "macros::config", event: "config.reloaded", fields: [
+        "source": "disk",
+        "profile": loaded.config.keypadProfile.rawValue,
+        "enabled": loaded.config.enabled,
+        "keys": boundNames,
+    ])
 }
 
 /// Sends one newline-delimited JSON-RPC 2.0 request to OwO Mux's local `control.sock` within a strict total timeout.
@@ -519,7 +546,7 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
     }
 
     if case .failure(let err) = verifyLocalUnixPeer(fd) {
-        log("owoMuxRequest rejecting peer: \(err.message)")
+        owoLog(.warn, target: "macros::mux", event: "mux.peer_rejected", fields: ["reason": err.message])
         return nil
     }
 
@@ -593,14 +620,14 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 
             if fallbackToCycle {
                 return dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
             } else {
-                log("owo-mux next_attention via owod.sock found no attention/error session to focus")
+                owoLog(.debug, target: "macros::mux", event: "mux.no_attention_session", fields: ["route": "owod_mux"])
                 return (false, "owod_mux", "nothing")
             }
         }
     }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"focus_next_attention","arguments":{}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
-        log("owo-mux focus_next_attention request did not complete")
+        owoLog(.warn, target: "macros::mux", event: "mux.request_incomplete", fields: ["method": "focus_next_attention"])
         return (false, "direct_mux", "nothing")
     }
     if parseOwoMuxFocusResult(reply, expectedId: 1) {
@@ -610,7 +637,7 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 
         // Attention cleared between probe and dispatch; cycle to the next OwO Mux session.
         return dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
     } else {
-        log("owo-mux focus_next_attention found no attention/error session to focus")
+        owoLog(.debug, target: "macros::mux", event: "mux.no_attention_session", fields: ["route": "direct_mux"])
         return (false, "direct_mux", "nothing")
     }
 }
@@ -632,11 +659,11 @@ func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) -> (ok: Bool, r
     }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"cycle_session","arguments":{"direction":"next"}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
-        log("owo-mux cycle_session request did not complete")
+        owoLog(.warn, target: "macros::mux", event: "mux.request_incomplete", fields: ["method": "cycle_session"])
         return (false, "direct_mux", "nothing")
     }
     if parseOwoMuxResult(reply, expectedId: 1) == nil {
-        log("owo-mux cycle_session returned an error response")
+        owoLog(.warn, target: "macros::mux", event: "mux.error_response", fields: ["method": "cycle_session"])
         return (false, "direct_mux", "nothing")
     }
     return (true, "direct_mux", "cycle_sessions")
@@ -833,7 +860,7 @@ func performHopWithOutcome(prefetchedToml: ConfigFileRead? = nil) -> MacrosHopOu
 
     switch effect {
     case .owoMuxNextAttention:
-        log("\(Key.cycle): focusing next-attention session in OwO Mux")
+        owoLog(.debug, target: "macros::hop", event: "hop.mux_next_attention", fields: ["key": "\(Key.cycle)"])
         let res = dispatchOwoMuxNextAttention(fallbackToCycle: true, timeoutMs: timeoutMs)
         return MacrosHopOutcome(
             status: res.ok ? "ok" : "noop",
@@ -844,7 +871,7 @@ func performHopWithOutcome(prefetchedToml: ConfigFileRead? = nil) -> MacrosHopOu
             reason: res.ok ? nil : "OwO Mux hop request did not complete"
         )
     case .owoMuxCycleNext:
-        log("\(Key.cycle): cycling to next session in OwO Mux")
+        owoLog(.debug, target: "macros::hop", event: "hop.mux_cycle_next", fields: ["key": "\(Key.cycle)"])
         let res = dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
         return MacrosHopOutcome(
             status: res.ok ? "ok" : "noop",
@@ -1035,51 +1062,54 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
         emitTriggerMetadataIfSlot(key, fallbackKind: .type(""))
         beginMacroExecution()
         defer { endMacroExecution() }
-        log("\(key): typing \(text.count) characters")
+        // ADR-0002: structural metadata only (char_count); never log typed text.
+        owoLog(.debug, target: "macros::action", event: "action.type", fields: ["key": "\(key)", "char_count": text.count])
         typeText(text)
     case .run(let argv):
         if let reason = validateRunArgv(argv) {
-            log("\(key): refusing invalid run argv: \(reason)")
+            owoLog(.warn, target: "macros::action", event: "action.run_refused", fields: ["key": "\(key)", "reason": reason])
             return
         }
         guard let program = argv.first,
               let resolved = resolveRunProgram(program, isExecutable: isExecutableRegularFile) else {
-            log("\(key): refusing unresolved or non-executable run program")
+            owoLog(.warn, target: "macros::action", event: "action.run_unresolved", fields: ["key": "\(key)"])
             return
         }
         emitTriggerMetadataIfSlot(key, fallbackKind: .run([]))
         beginMacroExecution()
         defer { endMacroExecution() }
-        log("\(key): running configured argv")
+        owoLog(.debug, target: "macros::action", event: "action.run", fields: ["key": "\(key)", "argc": argv.count])
         launch(resolved, Array(argv.dropFirst()))
     case .script(let runner, let path):
         emitTriggerMetadataIfSlot(key, fallbackKind: .script(""))
         beginMacroExecution()
         defer { endMacroExecution() }
-        log("\(key): running \(path)" + (runner.map { " with \($0)" } ?? ""))
+        var fields: [String: Any] = ["key": "\(key)", "path": path]
+        if let runner { fields["runner"] = runner }
+        owoLog(.debug, target: "macros::action", event: "action.script", fields: fields)
         if let runner { launch(runner, [path]) } else { launch(path, []) }
     case .owoMuxNextAttention:
-        log("\(key): focusing next-attention session in OwO Mux")
+        owoLog(.debug, target: "macros::action", event: "action.mux_next_attention", fields: ["key": "\(key)"])
         dispatchOwoMuxNextAttention(fallbackToCycle: key == .cycle, timeoutMs: timeoutMs)
     case .owoMuxCycleNext:
-        log("\(key): cycling to next session in OwO Mux")
+        owoLog(.debug, target: "macros::action", event: "action.mux_cycle_next", fields: ["key": "\(key)"])
         dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
     case .focus(let app, let session):
-        log("\(key): focusing Session \(session) in \(app)")
+        owoLog(.debug, target: "macros::action", event: "action.focus", sessionId: session, fields: ["key": "\(key)", "app": app])
         if let spec = scripts[app] {
             applescript(spec.focus(session))
         }
     case .activate(let app):
-        log("\(key): activating \(app)")
+        owoLog(.debug, target: "macros::action", event: "action.activate", fields: ["key": "\(key)", "app": app])
         if let running = NSRunningApplication.runningApplications(withBundleIdentifier: app).first {
             if !running.activate() {
-                log("\(key): NSRunningApplication.activate() returned false for \(app)")
+                owoLog(.warn, target: "macros::action", event: "action.activate_failed", fields: ["key": "\(key)", "app": app])
             }
         } else {
-            log("\(key): no running application for bundle id \(app)")
+            owoLog(.debug, target: "macros::action", event: "action.app_not_running", fields: ["key": "\(key)", "app": app])
         }
     case .nothing(let why):
-        log("\(key): nothing, \(why)")
+        owoLog(.debug, target: "macros::action", event: "action.nothing", fields: ["key": "\(key)", "reason": why])
     }
 }
 
@@ -1089,7 +1119,7 @@ func applescript(_ source: String, timeout: Int = 2) -> String? {
     guard let script = NSAppleScript(source: "with timeout of \(timeout) seconds\n\(source)\nend timeout") else { return nil }
     let result = script.executeAndReturnError(&error)
     if let error {
-        log("AppleScript failed: \(error[NSAppleScript.errorMessage] ?? error)")
+        owoLog(.warn, target: "macros::applescript", event: "applescript.failed", fields: ["error": "\(error[NSAppleScript.errorMessage] ?? error)"])
         return nil
     }
     return result.stringValue
@@ -1101,7 +1131,8 @@ func quoted(_ text: String) -> String {
 
 func typeText(_ text: String) {
     guard AXIsProcessTrusted() else {
-        return log("can't type without Accessibility; enable OwO Macros in System Settings")
+        owoLog(.warn, target: "macros::action", event: "action.accessibility_missing")
+        return
     }
     let source = CGEventSource(stateID: .privateState)
     for character in text {
@@ -1117,7 +1148,7 @@ func typeText(_ text: String) {
 
 func launch(_ program: String, _ arguments: [String]) {
     do { _ = try Process.run(URL(fileURLWithPath: program), arguments: arguments) }
-    catch { log("couldn't run \(program): \(error)") }
+    catch { owoLog(.error, target: "macros::action", event: "action.launch_failed", fields: ["program": program, "error": "\(error)"]) }
 }
 
 /// Event-driven kqueue (`EVFILT_VNODE`) watcher on `~/.config/owo` and `macros.toml` for 0% idle CPU hot-reload.
@@ -1164,7 +1195,7 @@ final class ConfigWatcher {
         dirSource = nil
         let fd = Darwin.open(directoryPath, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
-            log("kqueue watcher couldn't open \(directoryPath) (errno \(errno)); falling back to SIGHUP/lazy reload")
+            owoLog(.warn, target: "macros::config", event: "config.watcher_open_failed", fields: ["path": directoryPath, "errno": Int(errno)])
             return
         }
         let source = DispatchSource.makeFileSystemObjectSource(
@@ -1175,7 +1206,7 @@ final class ConfigWatcher {
         source.setEventHandler { [weak self] in
             guard let self, !self.stopped, let flags = self.dirSource?.data else { return }
             if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
-                log("kqueue watched directory \(self.directoryPath) was removed or replaced; stopping config watcher")
+                owoLog(.warn, target: "macros::config", event: "config.watcher_dir_replaced", fields: ["path": self.directoryPath])
                 self.fileSource?.cancel()
                 self.fileSource = nil
                 self.dirSource?.cancel()
@@ -1300,13 +1331,14 @@ let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, event,
     return noErr
 }, 1, &pressedSpec, nil, nil)
 if handlerStatus != noErr {
-    log("couldn't install Carbon hotkey handler (error \(handlerStatus))")
+    owoLog(.error, target: "macros::hotkey", event: "hotkey.handler_install_failed", fields: ["status": Int(handlerStatus)])
 }
 
-// Reload hotkeys on SIGHUP so `owo ui macros` or MCP can trigger immediate config reload.
+// Reload hotkeys and logging config on SIGHUP so `owo ui macros` or MCP can trigger immediate config reload.
 _ = signal(SIGHUP, SIG_IGN)
 let sighupSource = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
 sighupSource.setEventHandler {
+    OwoLogger.shared.loadDiskOwoTomlConfig()
     reloadConfigIfChanged()
 }
 sighupSource.resume()
@@ -1314,7 +1346,11 @@ sighupSource.resume()
 let initialConfig = loadConfigFromDisk()
 lastConfigFileState = initialConfig.fileState
 if let warning = initialConfig.warning {
-    log("ignoring \(macrosDisplayPath): \(warning); using defaults (\(MacrosConfig.default.hopHotkey) / \(MacrosConfig.default.keypadProfile.rawValue))")
+    owoLog(.warn, target: "macros::config", event: "config.initial_invalid", fields: [
+        "path": macrosDisplayPath,
+        "warning": warning,
+        "fallback_profile": MacrosConfig.default.keypadProfile.rawValue,
+    ])
 }
 registerHotkeys(using: initialConfig.config)
 
@@ -1336,6 +1372,7 @@ sigtermSource.setEventHandler {
 sigtermSource.resume()
 
 let watcher = ConfigWatcher(directoryPath: owoFolder, filePath: macrosFile) {
+    OwoLogger.shared.loadDiskOwoTomlConfig()
     reloadConfigIfChanged()
 }
 watcher.start()
@@ -1348,7 +1385,7 @@ let rpcServer = ControlSocketServer(version: appVersion)
 if rpcServer.start() {
     controlSocketServer = rpcServer
 } else {
-    log("control.sock server failed to start; continuing hotkey daemon without RPC socket")
+    owoLog(.error, target: "macros::rpc", event: "rpc.start_failed")
 }
 
 let ctlClient = OwoCtlClient(
@@ -1367,20 +1404,23 @@ let ctlClient = OwoCtlClient(
         applyBrokeredConfig(brokered)
     },
     onDrainAndExit: { deadlineMs in
-        log("owod.sock update.drain received (deadline_ms=\(deadlineMs)); stopping cleanly")
+        owoLog(.info, target: "macros::ctl", event: "ctl.update_drain", fields: ["deadline_ms": deadlineMs])
         stopAllDaemonSubsystems()
         exit(0)
     },
     nextApprovalId: generateApprovalCardId,
-    logMessage: log
+    logMessage: { _ in }
 )
 ctlClient.start()
 owoCtlClient = ctlClient
 
 if !AXIsProcessTrusted() {
-    log("no Accessibility permission yet; enable OwO Macros in System Settings so Macro keys can type")
+    owoLog(.warn, target: "macros::lifecycle", event: "daemon.accessibility_missing")
 }
-log("up and listening (headless)")
+owoLog(.info, target: "macros::lifecycle", event: "daemon.started", fields: [
+    "version": appVersion,
+    "log_level": OwoLogger.shared.effectiveLevel.rawName,
+])
 let delegate = HeadlessAppDelegate(isFirstRun: didSeedDefaultConfig)
 NSApplication.shared.delegate = delegate
 NSApplication.shared.run()
