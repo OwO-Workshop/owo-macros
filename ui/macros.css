@@ -7,17 +7,11 @@ body {
   overflow-x: hidden;
 }
 
-.owo-shell--no-sidebar {
-  grid-template-columns: minmax(0, 1fr);
-}
-
 .owo-topbar {
-  gap: var(--owo-space-3, 12px);
   min-width: 0;
 }
 
 .owo-topbar-title {
-  min-width: 0;
   flex-shrink: 1;
 }
 
@@ -36,21 +30,15 @@ body {
 
 .owo-main--narrow {
   width: 100%;
-  max-width: 960px;
   margin: 0 auto;
   min-width: 0;
 }
 
 /* Action button hit targets: >= 28px across all compact and icon buttons */
-.owo-btn,
 .owo-btn-sm,
 .owo-btn-icon,
 .owo-segment {
   min-height: var(--owo-control-height-sm, 28px);
-}
-
-.owo-btn-sm {
-  padding: 4px 10px;
 }
 
 .owo-btn-icon {
@@ -120,10 +108,7 @@ body {
   min-width: 0;
 }
 
-.owo-keypad-grid--owo-pad {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
+.owo-keypad-grid--owo-pad,
 .owo-keypad-grid--wooting-uwu {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }

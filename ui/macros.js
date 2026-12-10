@@ -75,23 +75,13 @@
     return { activeSlots, inactiveBindings };
   }
 
-  function detectHopCollision(hopHotkey, profile, actionsMap) {
+  function detectHopCollision(hopHotkey, profile) {
     const normalized = String(hopHotkey || '').trim().toUpperCase();
     if (!normalized) {
       return { collides: false, conflictingSlots: [] };
     }
     const activeSlots = slotsForProfile(profile);
-    const actions = actionsMap && typeof actionsMap === 'object' ? actionsMap : {};
-    const checkSet = new Set(activeSlots);
-    for (const slot of Object.keys(actions)) {
-      if (SLOT_KEY_LABELS[slot]) checkSet.add(slot);
-    }
-    const conflictingSlots = [];
-    for (const slot of activeSlots) {
-      if (SLOT_KEY_LABELS[slot] === normalized) {
-        conflictingSlots.push(slot);
-      }
-    }
+    const conflictingSlots = activeSlots.filter((slot) => SLOT_KEY_LABELS[slot] === normalized);
     return { collides: conflictingSlots.length > 0, conflictingSlots };
   }
 
@@ -111,6 +101,14 @@
     return 'Unassigned';
   }
 
+  function hasAsciiControlChar(str) {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return true;
+    }
+    return false;
+  }
+
   function validateScriptPath(rawPath) {
     if (typeof rawPath !== 'string' || rawPath.length === 0) {
       return 'Script path is required (1..512 characters).';
@@ -118,7 +116,7 @@
     if (rawPath.length > 512) {
       return 'Script path must be 512 characters or fewer.';
     }
-    if (rawPath.includes('\0') || /[\r\n]/.test(rawPath)) {
+    if (hasAsciiControlChar(rawPath)) {
       return 'Script path must not contain control or NUL characters.';
     }
     const segments = rawPath.split('/');
@@ -164,6 +162,9 @@
         const arg = String(rawArgs[i] ?? '');
         if (arg.length < 1 || arg.length > 512 || arg.includes('\0')) {
           return { ok: false, error: `Argument #${i + 1} must be 1..512 characters with no NUL bytes.` };
+        }
+        if (i === 0 && (hasAsciiControlChar(arg) || arg.split('/').includes('..'))) {
+          return { ok: false, error: 'Command executable (argv[0]) must not contain control characters or ".." traversal.' };
         }
         cleaned.push(arg);
       }
@@ -396,6 +397,9 @@
 
       const card = payload.approval && typeof payload.approval === 'object' ? payload.approval : payload;
       const approvalId = card.id || card.approval_id;
+      if (!approvalId) {
+        return { ok: false, error: `Malformed approval response for ${tool}: missing approval_id.` };
+      }
       const diffLines = Array.isArray(card.diff_lines)
         ? card.diff_lines
         : Array.isArray(diffPreview)
@@ -417,12 +421,10 @@
             })
           : false;
 
-      if (approvalId) {
-        await ui.call('/api/approve/confirm', {
-          id: approvalId,
-          decision: approved ? 'approve' : 'deny',
-        });
-      }
+      await ui.call('/api/approve/confirm', {
+        id: approvalId,
+        decision: approved ? 'approve' : 'deny',
+      });
 
       if (!approved) {
         if (typeof ui.toast === 'function') {
@@ -462,12 +464,26 @@
         tabSetup.classList.toggle('is-active', state.activeTab === 'setup');
         tabSetup.setAttribute('aria-selected', state.activeTab === 'setup' ? 'true' : 'false');
       }
+      const refreshBtn = doc.getElementById('macros-refresh-btn');
+      if (refreshBtn) {
+        refreshBtn.disabled = state.loading;
+      }
       doc.title = state.activeTab === 'setup' ? 'OwO Macros — Setup & Permissions' : 'OwO Macros';
+    }
+
+    function isPromptRequiredPayload(payload) {
+      return Boolean(
+        payload &&
+          (payload.approval_required === true ||
+            payload.status === 'prompt_user_required' ||
+            payload.status === 'approval_required')
+      );
     }
 
     async function refresh() {
       state.loading = true;
       state.bannerError = null;
+      updateChrome();
       try {
         const [statusRaw, profileRaw, actionsRaw, permRaw] = await Promise.all([
           ui.call('/api/svc/macros/get_status', {}),
@@ -475,8 +491,24 @@
           ui.call('/api/svc/macros/list_actions', {}),
           ui.call('/api/svc/macros/permission_status', {}),
         ]);
-        state.status = parseToolPayload(statusRaw);
+        const statusPayload = parseToolPayload(statusRaw);
         const prof = parseToolPayload(profileRaw);
+        const act = parseToolPayload(actionsRaw);
+        const perm = parseToolPayload(permRaw);
+
+        if (
+          isPromptRequiredPayload(statusPayload) ||
+          isPromptRequiredPayload(prof) ||
+          isPromptRequiredPayload(act) ||
+          isPromptRequiredPayload(perm)
+        ) {
+          state.online = false;
+          state.bannerError =
+            'OwO Macros policy tier is set to prompt-user in ~/.config/owo/mcp-policy.toml. Approve pending cards in owo ui approve or set services.macros.mode = "allow" for live reads.';
+          return;
+        }
+
+        state.status = statusPayload;
         state.profile = {
           keypad_profile: prof.keypad_profile || 'owo-pad',
           hop_hotkey: prof.hop_hotkey || 'F13',
@@ -484,9 +516,7 @@
           mux_probe_timeout_ms: Number.isInteger(prof.mux_probe_timeout_ms) ? prof.mux_probe_timeout_ms : 500,
           fallback_terminals: Array.isArray(prof.fallback_terminals) ? prof.fallback_terminals : ['ghostty', 'iterm2'],
         };
-        const act = parseToolPayload(actionsRaw);
         state.actions = act.actions && typeof act.actions === 'object' ? act.actions : {};
-        const perm = parseToolPayload(permRaw);
         state.permissions = {
           bundle_id: perm.bundle_id || 'dev.constdecimalserrno.owo-macros',
           accessibility: perm.accessibility || 'not_granted',
@@ -653,7 +683,8 @@
       async requestPermission(permission, targetBundleId) {
         try {
           const args = targetBundleId ? { permission, target_bundle_id: targetBundleId } : { permission };
-          await invokeTool('request_permission', args);
+          const res = await invokeTool('request_permission', args);
+          if (!res.ok) return res;
           if (typeof ui.toast === 'function') ui.toast(`Requested ${permission} permission`, 'ok');
           await refresh();
           return { ok: true };
@@ -666,7 +697,8 @@
 
       async openPermissionSettings(permission) {
         try {
-          await invokeTool('open_permission_settings', { permission });
+          const res = await invokeTool('open_permission_settings', { permission });
+          if (!res.ok) return res;
           if (typeof ui.toast === 'function') ui.toast(`Opened macOS ${permission} settings`, 'ok');
           return { ok: true };
         } catch (err) {
@@ -991,8 +1023,7 @@
 
       const collision = detectHopCollision(
         state.profile.hop_hotkey,
-        state.profile.keypad_profile,
-        state.actions
+        state.profile.keypad_profile
       );
       if (collision.collides) {
         const warn = el(

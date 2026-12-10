@@ -343,6 +343,8 @@ run_tests() {
     "$CLEANUP_TEST_DIR/ipc_tests" "$CLEANUP_IPC_DIR"
     if command -v node >/dev/null 2>&1; then
         node --test ui/tests/macros.test.mjs
+    else
+        say "WARNING: node not found in PATH; skipped ui/tests/macros.test.mjs"
     fi
     cleanup_tests
     trap - EXIT INT TERM

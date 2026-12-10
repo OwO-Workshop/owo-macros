@@ -44,10 +44,12 @@ jobs:
           ./scripts/uninstall.sh --dry-run
           ./scripts/uninstall.sh --purge-data --dry-run
 
-      - name: Run OwO Macros Swift unit tests
+      - name: Run OwO Macros Swift & UI tests
         env:
           TMPDIR: ${{ runner.temp }}
-        run: ./install.sh test
+        run: |
+          ./install.sh test
+          node --test ui/tests/macros.test.mjs
 
       - name: Build OwO Macros.app (arm64-apple-macos15)
         env:

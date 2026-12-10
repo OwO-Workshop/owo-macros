@@ -403,6 +403,14 @@ test('Tier 1: scripts/build-ui-manifest.py generates and verifies SHA-256 bundle
     const actualSha = crypto.createHash('sha256').update(indexBytes).digest('hex');
     assert.equal(manifest.files['index.html'].sha256, actualSha);
     assert.equal(manifest.files['index.html'].bytes, indexBytes.length);
+
+    // Ratchet: --verify must fail closed when an unlisted file is dropped into the bundle.
+    fs.writeFileSync(path.join(stageDir, 'stray.txt'), 'unlisted');
+    assert.throws(() => {
+      execFileSync('python3', [path.join(REPO_ROOT, 'scripts', 'build-ui-manifest.py'), '--verify', stageDir], {
+        stdio: 'pipe',
+      });
+    });
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
@@ -653,6 +661,49 @@ test('Tier 2: Pillar 5 prompt-user triggers OwOUI.confirmApproval with diffLines
   const approved = await app.actions.saveAction('f16', { kind: 'type', type: 'hello' });
   assert.equal(approved.ok, true);
   assert.deepEqual(confirmDecisions[1], { id: 'apr_0123456789abcdef', decision: 'approve' });
+});
+
+test('Tier 2: refresh() handles prompt-user reads cleanly and permission denials emit zero ok toasts', async () => {
+  const ui = await loadMacrosUI();
+  const { win, doc } = createFakeDom({ pathname: '/macros' });
+  const toasts = [];
+  const promptStub = {
+    ok: false,
+    status: 'prompt_user_required',
+    approval_required: true,
+    approval: {
+      id: 'apr_fedcba9876543210',
+      title: 'Approve macros read/permission',
+      diff_lines: ['! prompt-user'],
+    },
+  };
+
+  const mockOwOUI = {
+    getTheme: () => 'owo_brass',
+    applyTheme: (p) => p,
+    setToken: () => {},
+    getToken: () => 'd'.repeat(32),
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    mountProductBadge: () => ({ element: doc.createElement('div'), setState: () => {} }),
+    confirmApproval: async () => false,
+    call: async (endpoint) => {
+      if (endpoint === '/api/approve/confirm') return { ok: true };
+      return promptStub;
+    },
+  };
+
+  const app = ui.createApp({ win, doc, ui: mockOwOUI });
+  await app.init();
+
+  assert.equal(app.getState().online, false, 'prompt-user read must not report online: true');
+  assert.equal(app.getState().activeTab, 'keymap', 'prompt-user read must not spuriously switch to setup tab');
+  assert.match(app.getState().bannerError || '', /prompt-user/i);
+
+  const reqDenied = await app.actions.requestPermission('accessibility');
+  assert.equal(reqDenied.cancelled, true);
+  const openDenied = await app.actions.openPermissionSettings('automation');
+  assert.equal(openDenied.cancelled, true);
+  assert.equal(toasts.filter((t) => t.kind === 'ok').length, 0, 'denied permission actions must not emit ok toasts');
 });
 
 // ============================================================================

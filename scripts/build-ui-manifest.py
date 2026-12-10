@@ -99,25 +99,17 @@ def verify(bundle_dir: Path) -> None:
     if not isinstance(files, dict) or ENTRY not in files:
         raise ValueError("manifest.files must be an object containing index.html")
     for rel, meta in files.items():
-        if not is_valid_rel_path(rel):
-            raise ValueError(f"invalid rel path in manifest: {rel}")
         if not isinstance(meta, dict):
             raise ValueError(f"invalid metadata for {rel}")
         sha = meta.get("sha256")
         size = meta.get("bytes")
         if not isinstance(sha, str) or not SHA256_RE.match(sha):
             raise ValueError(f"invalid sha256 for {rel}")
-        if not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
             raise ValueError(f"invalid byte size for {rel}")
-        target = bundle_dir / rel
-        if target.is_symlink() or not target.is_file():
-            raise ValueError(f"missing or symlinked asset: {rel}")
-        data = target.read_bytes()
-        if len(data) != size:
-            raise ValueError(f"byte length mismatch for {rel}: expected {size}, got {len(data)}")
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != sha:
-            raise ValueError(f"sha256 mismatch for {rel}: expected {sha}, got {actual}")
+    actual_files = collect_bundle_files(bundle_dir)
+    if files != actual_files:
+        raise ValueError("bundle-manifest.json does not match staged bundle files")
 
 
 def main(argv: list[str]) -> int:
