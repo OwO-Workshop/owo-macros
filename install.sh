@@ -107,7 +107,9 @@ build() {
     build_icon
 
     swiftc -O -whole-module-optimization -swift-version 5 -target arm64-apple-macos15.0 \
-        src/core.swift src/rpc_core.swift src/ctl_core.swift src/posix_io.swift src/stage_docker.swift src/rpc_server.swift src/ctl_client.swift src/main.swift \
+        src/core.swift src/rpc_core.swift src/rpc_tools.swift src/rpc_dispatch.swift \
+        src/ctl_core.swift src/ctl_manifest.swift src/ctl_dispatch.swift \
+        src/posix_io.swift src/stage_docker.swift src/rpc_server.swift src/ctl_client.swift src/main.swift \
         -o "$BUILT/Contents/MacOS/$EXE"
 
     xattr -cr -- "$BUILT"
@@ -333,10 +335,14 @@ run_tests() {
     chmod -- 700 "$CLEANUP_IPC_DIR"
     trap cleanup_tests EXIT INT TERM
     swiftc -swift-version 5 -target arm64-apple-macos15.0 \
-        src/core.swift src/rpc_core.swift src/ctl_core.swift tests/tests.swift -o "$CLEANUP_TEST_DIR/tests"
+        src/core.swift src/rpc_core.swift src/rpc_tools.swift src/rpc_dispatch.swift \
+        src/ctl_core.swift src/ctl_manifest.swift src/ctl_dispatch.swift \
+        tests/tests.swift -o "$CLEANUP_TEST_DIR/tests"
     "$CLEANUP_TEST_DIR/tests" macros.toml owo-component.json .owo-spec/schemas/v1/macros.schema.json
     swiftc -swift-version 5 -target arm64-apple-macos15.0 \
-        src/core.swift src/rpc_core.swift src/ctl_core.swift src/posix_io.swift src/rpc_server.swift src/ctl_client.swift tests/ipc_tests.swift -o "$CLEANUP_TEST_DIR/ipc_tests"
+        src/core.swift src/rpc_core.swift src/rpc_tools.swift src/rpc_dispatch.swift \
+        src/ctl_core.swift src/ctl_manifest.swift src/ctl_dispatch.swift \
+        src/posix_io.swift src/rpc_server.swift src/ctl_client.swift tests/ipc_tests.swift -o "$CLEANUP_TEST_DIR/ipc_tests"
     "$CLEANUP_TEST_DIR/ipc_tests" "$CLEANUP_IPC_DIR"
     cleanup_tests
     trap - EXIT INT TERM
