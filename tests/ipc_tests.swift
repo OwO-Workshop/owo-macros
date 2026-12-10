@@ -115,11 +115,13 @@ func bindUnixListener(at path: String, mode: mode_t = 0o600) -> Int32? {
     withUnsafeMutableBytes(of: &addr.sun_path) { dst in
         pathBytes.withUnsafeBytes { src in dst.copyMemory(from: src) }
     }
+    let prevUmask = (mode == 0o600) ? Darwin.umask(0o077) : nil
     let bindRc = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
             Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
         }
     }
+    if let prevUmask { _ = Darwin.umask(prevUmask) }
     guard bindRc == 0, chmod(path, mode) == 0, Darwin.listen(fd, 8) == 0 else {
         _ = Darwin.close(fd)
         _ = unlink(path)
@@ -532,8 +534,18 @@ enum IpcTests {
                             "id": reqId,
                             "ok": true,
                             "result": [
-                                "negotiated_version": owoCtlProtocolVersion,
+                                "protocol": "owo-ctl",
+                                "negotiated_protocol_version": owoCtlProtocolSemver,
+                                "server_protocol_version": owoCtlProtocolSemver,
+                                "server_min_protocol_version": owoCtlMinProtocolSemver,
+                                "protocol_compat": "current",
+                                "daemon_version": "0.2.0",
+                                "session_id": "ses_0123456789abcdef",
                                 "max_frame_bytes": owoCtlMaxFrameBytes,
+                                "ping_interval_ms": 15000,
+                                "idle_timeout_ms": 45000,
+                                "capabilities": ["registry", "state"],
+                                "snapshot": ["theme_preset": "owo_brass", "config_rev": 1],
                             ],
                         ])
                     case "register":
@@ -594,6 +606,7 @@ enum IpcTests {
             client.start()
 
             check(waitUntil { client.isConnected }, "OwoCtlClient connected and completed hello+register handshake")
+            check(client.negotiatedProtocolVersion == owoCtlProtocolSemver, "OwoCtlClient recorded negotiatedProtocolVersion 2.0.0")
 
             let output = client.invokeCommand("mux.ping", arguments: ["k": "v"], timeoutMs: 1_000)
             check((output?["echo_cmd"] as? String) == "mux.ping", "OwoCtlClient invokeCommand round-trip returned echo_cmd")
@@ -612,6 +625,247 @@ enum IpcTests {
                 check(serverVerifiedPeer, "mock owod server verified OwoCtlClient peer credentials")
                 check(serverSawHello, "mock owod server received hello")
                 check(serverSawRegister, "mock owod server received register(service_id=macros)")
+            }
+
+            // 4d. Tier 2 (Integration): minor-behind negotiation (client 2.0.0 vs server 2.1.0)
+            do {
+                let minorDir = "\(dir)/m"
+                do {
+                    try FileManager.default.createDirectory(atPath: minorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    check(false, "failed to create minorDir \(minorDir): \(error)")
+                }
+                let minorSock = "\(minorDir)/o.sock"
+                let listenFd = bindUnixListener(at: minorSock, mode: 0o600) ?? -1
+                check(listenFd >= 0, "mock minor-2.1.0 owod socket bound")
+                defer { if listenFd >= 0 { _ = Darwin.close(listenFd) } }
+
+                let minorDone = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { minorDone.signal() }
+                    let connFd = Darwin.accept(listenFd, nil, nil)
+                    guard connFd >= 0 else { return }
+                    defer { _ = Darwin.close(connFd) }
+                    var noSigPipe: Int32 = 1
+                    _ = setsockopt(connFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    while let frame = readCtlFrame(fd: connFd) {
+                        guard (frame["type"] as? String) == "req", let reqId = jsonStrictInt64(frame["id"]) else { continue }
+                        switch frame["method"] as? String {
+                        case "hello":
+                            _ = sendCtlFrame(fd: connFd, envelope: [
+                                "type": "res", "id": reqId, "ok": true,
+                                "result": [
+                                    "protocol": "owo-ctl",
+                                    "negotiated_protocol_version": "2.0.0",
+                                    "server_protocol_version": "2.1.0",
+                                    "server_min_protocol_version": "2.0.0",
+                                    "protocol_compat": "minor_behind",
+                                    "daemon_version": "0.3.0",
+                                    "session_id": "ses_abcdef0123456789",
+                                    "max_frame_bytes": owoCtlMaxFrameBytes,
+                                    "ping_interval_ms": 15000,
+                                    "idle_timeout_ms": 45000,
+                                    "capabilities": ["registry"],
+                                    "snapshot": ["theme_preset": "owo_brass", "config_rev": 1],
+                                ],
+                            ])
+                        case "register":
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": ["registered": true]])
+                        case "event.subscribe":
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": ["subscribed": true]])
+                        case "config.get":
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": ["config": [:]]])
+                        default:
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": [:]])
+                        }
+                    }
+                }
+                let minorClient = makeClient(socketPath: minorSock)
+                minorClient.start()
+                check(waitUntil { minorClient.isConnected }, "OwoCtlClient negotiated minor-behind 2.0.0 against 2.1.0 hub")
+                check(minorClient.negotiatedProtocolVersion == "2.0.0", "OwoCtlClient recorded negotiatedProtocolVersion 2.0.0 on minor-behind hub")
+                minorClient.stop()
+                _ = Darwin.shutdown(listenFd, SHUT_RDWR)
+                _ = minorDone.wait(timeout: .now() + .seconds(2))
+            }
+
+            // 4e. Tier 2 (Integration): major mismatch in helloResult -> fail closed to .versionMismatch without spinning
+            do {
+                let majDir = "\(dir)/x"
+                do {
+                    try FileManager.default.createDirectory(atPath: majDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    check(false, "failed to create majDir \(majDir): \(error)")
+                }
+                let majSock = "\(majDir)/o.sock"
+                let listenFd = bindUnixListener(at: majSock, mode: 0o600) ?? -1
+                check(listenFd >= 0, "mock major-mismatch owod socket bound")
+                defer { if listenFd >= 0 { _ = Darwin.close(listenFd) } }
+
+                let countLock = NSLock()
+                var acceptCount = 0
+                let majDone = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { majDone.signal() }
+                    while true {
+                        let connFd = Darwin.accept(listenFd, nil, nil)
+                        guard connFd >= 0 else { break }
+                        countLock.lock(); acceptCount += 1; countLock.unlock()
+                        if let frame = readCtlFrame(fd: connFd), let reqId = jsonStrictInt64(frame["id"]) {
+                            _ = sendCtlFrame(fd: connFd, envelope: [
+                                "type": "res", "id": reqId, "ok": true,
+                                "result": [
+                                    "protocol": "owo-ctl",
+                                    "negotiated_protocol_version": "3.0.0",
+                                    "server_protocol_version": "3.0.0",
+                                    "server_min_protocol_version": "3.0.0",
+                                    "daemon_version": "3.0.0",
+                                    "session_id": "ses_fedcba9876543210",
+                                    "max_frame_bytes": owoCtlMaxFrameBytes,
+                                    "ping_interval_ms": 15000,
+                                    "idle_timeout_ms": 45000,
+                                    "capabilities": [],
+                                    "snapshot": ["theme_preset": "owo_brass", "config_rev": 1],
+                                ],
+                            ])
+                        }
+                        _ = Darwin.close(connFd)
+                    }
+                }
+                let majClient = makeClient(socketPath: majSock)
+                majClient.start()
+                let enteredMismatch = waitUntil {
+                    if case .versionMismatch = majClient.clientState { return true }
+                    return false
+                }
+                check(enteredMismatch, "OwoCtlClient entered .versionMismatch on major 3.0.0 mismatch")
+                Thread.sleep(forTimeInterval: 0.35)
+                countLock.lock(); let totalAccepts = acceptCount; countLock.unlock()
+                check(totalAccepts == 1, "OwoCtlClient did not reconnect-spin on major mismatch (accepts=\(totalAccepts))")
+                check(majClient.negotiatedProtocolVersion == nil, "negotiatedProtocolVersion remains nil on major mismatch")
+                majClient.stop()
+                _ = Darwin.shutdown(listenFd, SHUT_RDWR)
+                _ = majDone.wait(timeout: .now() + .seconds(2))
+            }
+
+            // 4f. Tier 3 (Sim): owod UNSUPPORTED_VERSION -> zero spin -> EVFILT_VNODE socket replacement -> v2.0.0 recovery
+            do {
+                let simDir = "\(dir)/s"
+                do {
+                    try FileManager.default.createDirectory(atPath: simDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    check(false, "failed to create simDir \(simDir): \(error)")
+                }
+                let simSock = "\(simDir)/o.sock"
+
+                let v1ListenFd = bindUnixListener(at: simSock, mode: 0o600) ?? -1
+                check(v1ListenFd >= 0, "sim v1 owod socket bound")
+
+                let countLock = NSLock()
+                var v1Accepts = 0
+                let v1Done = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { v1Done.signal() }
+                    while true {
+                        let connFd = Darwin.accept(v1ListenFd, nil, nil)
+                        guard connFd >= 0 else { break }
+                        countLock.lock(); v1Accepts += 1; countLock.unlock()
+                        if let frame = readCtlFrame(fd: connFd), let reqId = jsonStrictInt64(frame["id"]) {
+                            _ = sendCtlFrame(fd: connFd, envelope: [
+                                "type": "res", "id": reqId, "ok": false,
+                                "error": [
+                                    "code": "UNSUPPORTED_VERSION",
+                                    "message": "client 2.0.0 incompatible with v1 hub",
+                                    "retryable": false,
+                                    "data": [
+                                        "server_version": "1.0.0",
+                                        "server_min_version": "1.0.0",
+                                        "client_version": "2.0.0",
+                                        "upgrade_cmd": "owo update",
+                                    ],
+                                ],
+                            ])
+                        }
+                        _ = Darwin.close(connFd)
+                    }
+                }
+
+                let simClient = makeClient(socketPath: simSock)
+                simClient.start()
+                let enteredMismatch = waitUntil {
+                    if case .versionMismatch(let reason) = simClient.clientState {
+                        return reason.contains("1.0.0") && reason.contains("owo update")
+                    }
+                    return false
+                }
+                check(enteredMismatch, "sim: OwoCtlClient entered .versionMismatch with structured UNSUPPORTED_VERSION metadata")
+
+                // Touch an unrelated file in the watched directory to prove spurious directory events do NOT trigger reconnect spin.
+                check(FileManager.default.createFile(atPath: "\(simDir)/unrelated.tmp", contents: Data("x".utf8)),
+                      "sim: created unrelated temp file in watched directory")
+                Thread.sleep(forTimeInterval: 0.4)
+                countLock.lock(); let acceptsBeforeUpgrade = v1Accepts; countLock.unlock()
+                check(acceptsBeforeUpgrade == 1, "sim: zero reconnect spin on UNSUPPORTED_VERSION (accepts=\(acceptsBeforeUpgrade))")
+
+                // Simulate owod upgrade: stop v1 hub, replace socket with v2.0.0 hub.
+                _ = Darwin.shutdown(v1ListenFd, SHUT_RDWR)
+                _ = Darwin.close(v1ListenFd)
+                _ = v1Done.wait(timeout: .now() + .seconds(2))
+                _ = Darwin.unlink(simSock)
+
+                let v2ListenFd = bindUnixListener(at: simSock, mode: 0o600) ?? -1
+                check(v2ListenFd >= 0, "sim v2.0.0 owod socket bound")
+                defer { if v2ListenFd >= 0 { _ = Darwin.close(v2ListenFd) } }
+
+                var v2SawRegister = false
+                let v2Done = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { v2Done.signal() }
+                    let connFd = Darwin.accept(v2ListenFd, nil, nil)
+                    guard connFd >= 0 else { return }
+                    defer { _ = Darwin.close(connFd) }
+                    var noSigPipe: Int32 = 1
+                    _ = setsockopt(connFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    while let frame = readCtlFrame(fd: connFd) {
+                        guard (frame["type"] as? String) == "req", let reqId = jsonStrictInt64(frame["id"]) else { continue }
+                        switch frame["method"] as? String {
+                        case "hello":
+                            _ = sendCtlFrame(fd: connFd, envelope: [
+                                "type": "res", "id": reqId, "ok": true,
+                                "result": [
+                                    "protocol": "owo-ctl",
+                                    "negotiated_protocol_version": "2.0.0",
+                                    "server_protocol_version": "2.0.0",
+                                    "server_min_protocol_version": "2.0.0",
+                                    "protocol_compat": "current",
+                                    "daemon_version": "0.2.0",
+                                    "session_id": "ses_1122334455667788",
+                                    "max_frame_bytes": owoCtlMaxFrameBytes,
+                                    "ping_interval_ms": 15000,
+                                    "idle_timeout_ms": 45000,
+                                    "capabilities": ["registry"],
+                                    "snapshot": ["theme_preset": "owo_brass", "config_rev": 2],
+                                ],
+                            ])
+                        case "register":
+                            v2SawRegister = true
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": ["registered": true]])
+                        case "event.subscribe":
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": ["subscribed": true]])
+                        case "config.get":
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": ["config": [:]]])
+                        default:
+                            _ = sendCtlFrame(fd: connFd, envelope: ["type": "res", "id": reqId, "ok": true, "result": [:]])
+                        }
+                    }
+                }
+
+                check(waitUntil { simClient.isConnected }, "sim: OwoCtlClient recovered automatically via EVFILT_VNODE on v2.0.0 socket replacement")
+                check(simClient.negotiatedProtocolVersion == "2.0.0", "sim: OwoCtlClient negotiated 2.0.0 after upgrade")
+                simClient.stop()
+                _ = Darwin.shutdown(v2ListenFd, SHUT_RDWR)
+                let v2Exited = (v2Done.wait(timeout: .now() + .seconds(2)) == .success)
+                check(v2Exited && v2SawRegister, "sim: upgraded v2.0.0 hub received clean register")
             }
         }
 

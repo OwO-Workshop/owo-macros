@@ -1460,6 +1460,178 @@ enum Tests {
         expect("command.invoke macros.version ok", verOut.replyEnvelope?["ok"] as? Bool, true)
         let verOutput = ((verOut.replyEnvelope?["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
         expect("command.invoke macros.version returns app version", verOutput["version"] as? String, baseSnapshot.version)
+        expect("command.invoke macros.version returns protocol owo-ctl/2.0.0", verOutput["protocol"] as? String, "owo-ctl/2.0.0")
+        expect("command.invoke macros.version returns protocol_semver 2.0.0", verOutput["protocol_semver"] as? String, owoCtlProtocolSemver)
+        expect("command.invoke macros.version returns min_protocol_semver 2.0.0", verOutput["min_protocol_semver"] as? String, owoCtlMinProtocolSemver)
+        expect("command.invoke macros.version omits negotiated_protocol_semver when nil", verOutput["negotiated_protocol_semver"] == nil, true)
+
+        var negotiatedSnap = baseSnapshot
+        negotiatedSnap.negotiatedProtocolSemver = "2.0.0"
+        let verNegOut = dispatchOwoCtlInbound(
+            envelope: ["type": "req", "id": 4, "method": "command.invoke", "params": ["command": "macros.version", "arguments": [:]]],
+            snapshot: negotiatedSnap, isMacroExecuting: false, lastConfigBlake3: nil, nextApprovalId: fixedId
+        )
+        let verNegOutput = ((verNegOut.replyEnvelope?["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
+        expect("command.invoke macros.version returns negotiated_protocol_semver when connected",
+               verNegOutput["negotiated_protocol_semver"] as? String, "2.0.0")
+
+        let described = describeMacrosService(version: baseSnapshot.version)
+        expect("service/describe preserves integer protocol_version 1", jsonStrictInt64(described["protocol_version"]), Int64(serviceRpcVersion))
+        expect("service/describe exposes protocol_semver 1.0.0", described["protocol_semver"] as? String, serviceRpcProtocolSemver)
+
+        // 16b. Tier 1 (Unit): OwoCtlSemVer strict parsing, negotiation, hello validation & Tier 4 fuzzing
+        expect("OwoCtlSemVer parses 0.0.0", OwoCtlSemVer.parse("0.0.0"), OwoCtlSemVer(major: 0, minor: 0, patch: 0))
+        expect("OwoCtlSemVer parses 2.0.0", OwoCtlSemVer.parse("2.0.0"), OwoCtlSemVer(major: 2, minor: 0, patch: 0))
+        expect("OwoCtlSemVer parses 2.10.35", OwoCtlSemVer.parse("2.10.35"), OwoCtlSemVer(major: 2, minor: 10, patch: 35))
+        expect("OwoCtlSemVer parses max u16", OwoCtlSemVer.parse("65535.65535.65535"), OwoCtlSemVer(major: 65535, minor: 65535, patch: 65535))
+        expect("OwoCtlSemVer ordering 2.0.0 < 2.0.1", OwoCtlSemVer(major: 2, minor: 0, patch: 0) < OwoCtlSemVer(major: 2, minor: 0, patch: 1), true)
+        expect("OwoCtlSemVer ordering 2.0.9 < 2.1.0", OwoCtlSemVer(major: 2, minor: 0, patch: 9) < OwoCtlSemVer(major: 2, minor: 1, patch: 0), true)
+        expect("OwoCtlSemVer ordering 2.9.9 < 3.0.0", OwoCtlSemVer(major: 2, minor: 9, patch: 9) < OwoCtlSemVer(major: 3, minor: 0, patch: 0), true)
+
+        let invalidSemvers = [
+            "", "2", "2.0", "2.0.0.1", "..", "02.0.0", "2.01.0", "2.0.00",
+            "2.0.0-alpha.1", "2.0.0+build.1", " 2.0.0", "2.0.0 ", "+2.0.0", "-1.0.0",
+            "65536.0.0", "2.65536.0", "2.0.65536", "٢.0.0", "2.０.0",
+            String(repeating: "1", count: 33),
+        ]
+        for bad in invalidSemvers {
+            expect("OwoCtlSemVer rejects '\(bad.prefix(20))'", OwoCtlSemVer.parse(bad), nil)
+        }
+
+        let helloEnv = buildOwoCtlHelloEnvelope(id: 1, version: "0.1.0", pid: 4242, instanceId: "macros-4242-1")
+        let helloParams = (helloEnv["params"] as? [String: Any]) ?? [:]
+        expect("buildOwoCtlHelloEnvelope protocol_version is 2.0.0", helloParams["protocol_version"] as? String, "2.0.0")
+        expect("buildOwoCtlHelloEnvelope min_protocol_version is 2.0.0", helloParams["min_protocol_version"] as? String, "2.0.0")
+        expect("buildOwoCtlHelloEnvelope spec_version is 2.0.0", helloParams["spec_version"] as? String, "2.0.0")
+        if case .success(let helloFrame) = encodeOwoCtlFrame(helloEnv),
+           case .success = decodeOwoCtlFrame(helloFrame) {
+            expect("buildOwoCtlHelloEnvelope passes full codec & schema validation", true, true)
+        } else {
+            failed += 1
+            print("FAIL  buildOwoCtlHelloEnvelope failed codec/schema validation")
+        }
+
+        let exactHelloRes: [String: Any] = [
+            "protocol": "owo-ctl",
+            "negotiated_protocol_version": "2.0.0",
+            "server_protocol_version": "2.0.0",
+            "server_min_protocol_version": "2.0.0",
+            "protocol_compat": "current",
+        ]
+        if case .success(let neg) = negotiateOwoCtlHelloResult(exactHelloRes) {
+            expect("negotiate exact 2.0.0 semver", neg.negotiatedSemver.description, "2.0.0")
+            expect("negotiate exact 2.0.0 compat is current", neg.compat, .current)
+        } else {
+            failed += 1
+            print("FAIL  negotiateOwoCtlHelloResult should accept exact 2.0.0")
+        }
+
+        let minorBehindRes: [String: Any] = [
+            "protocol": "owo-ctl",
+            "negotiated_protocol_version": "2.0.0",
+            "server_protocol_version": "2.1.0",
+            "server_min_protocol_version": "2.0.0",
+            "protocol_compat": "minor_behind",
+        ]
+        if case .success(let neg) = negotiateOwoCtlHelloResult(minorBehindRes, clientSemver: "2.0.0", minSemver: "2.0.0") {
+            expect("negotiate minor_behind semver is 2.0.0", neg.negotiatedSemver.description, "2.0.0")
+            expect("negotiate minor_behind compat", neg.compat, .minorBehind)
+        } else {
+            failed += 1
+            print("FAIL  negotiateOwoCtlHelloResult should accept minor_behind 2.0.0 vs 2.1.0")
+        }
+
+        let minorAheadRes: [String: Any] = [
+            "protocol": "owo-ctl",
+            "negotiated_protocol_version": "2.1.0",
+            "server_protocol_version": "2.1.0",
+            "server_min_protocol_version": "2.0.0",
+            "protocol_compat": "minor_ahead",
+        ]
+        if case .success(let neg) = negotiateOwoCtlHelloResult(minorAheadRes, clientSemver: "2.2.0", minSemver: "2.0.0") {
+            expect("negotiate minor_ahead semver is 2.1.0", neg.negotiatedSemver.description, "2.1.0")
+            expect("negotiate minor_ahead compat", neg.compat, .minorAhead)
+        } else {
+            failed += 1
+            print("FAIL  negotiateOwoCtlHelloResult should accept minor_ahead 2.2.0 vs 2.1.0")
+        }
+
+        let majorMismatchRes: [String: Any] = [
+            "protocol": "owo-ctl",
+            "negotiated_protocol_version": "3.0.0",
+            "server_protocol_version": "3.0.0",
+            "server_min_protocol_version": "3.0.0",
+        ]
+        if case .failure(.unsupportedVersion) = negotiateOwoCtlHelloResult(majorMismatchRes) {
+            expect("negotiate rejects major mismatch 3.0.0", true, true)
+        } else {
+            failed += 1
+            print("FAIL  negotiateOwoCtlHelloResult should reject major mismatch")
+        }
+
+        let belowMinRes: [String: Any] = [
+            "protocol": "owo-ctl",
+            "negotiated_protocol_version": "2.0.0",
+            "server_protocol_version": "2.0.0",
+            "server_min_protocol_version": "2.0.0",
+        ]
+        if case .failure(.unsupportedVersion) = negotiateOwoCtlHelloResult(belowMinRes, clientSemver: "2.2.0", minSemver: "2.1.0") {
+            expect("negotiate rejects negotiated < client min_protocol_version", true, true)
+        } else {
+            failed += 1
+            print("FAIL  negotiateOwoCtlHelloResult should reject negotiated < client min")
+        }
+
+        // Tier 4 (Fuzzing): adversarial hello result payloads must fail closed without crashing.
+        let fuzzHelloResults: [[String: Any]] = [
+            [:],
+            ["protocol": "wrong"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": 2, "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.0.0"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": String(repeating: "2", count: 65_536), "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.0.0"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": "02.0.0", "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.0.0"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": "2.0.0-rc.1", "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.0.0"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": "2.0.0", "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.1.0"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": "2.0.0", "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.0.0", "protocol_compat": "bogus"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": "2.0.0", "server_protocol_version": "2.0.0", "server_min_protocol_version": "2.0.0", "protocol_compat": "incompatible"],
+            ["protocol": "owo-ctl", "negotiated_protocol_version": true, "server_protocol_version": NSNull(), "server_min_protocol_version": ["2.0.0"]],
+        ]
+        for (idx, fuzzPayload) in fuzzHelloResults.enumerated() {
+            if case .failure = negotiateOwoCtlHelloResult(fuzzPayload) {
+                expect("fuzz helloResult[\(idx)] negotiate fails closed", true, true)
+            } else {
+                failed += 1
+                print("FAIL  fuzz helloResult[\(idx)] unexpectedly succeeded negotiation")
+            }
+            if !fuzzPayload.isEmpty && (fuzzPayload["protocol_compat"] as? String) != "incompatible" {
+                let resEnv: [String: Any] = ["type": "res", "id": 1, "ok": true, "result": fuzzPayload]
+                if case .failure = validateOwoCtlEnvelope(resEnv) {
+                    expect("fuzz helloResult[\(idx)] validateOwoCtlEnvelope fails closed", true, true)
+                } else {
+                    failed += 1
+                    print("FAIL  fuzz helloResult[\(idx)] unexpectedly passed validateOwoCtlEnvelope")
+                }
+            }
+        }
+        // Deep JSON + unexpected error code fuzzing
+        let deepOpen = String(repeating: "{\"a\":", count: 70)
+        let deepClose = String(repeating: "}", count: 70)
+        let deepPayload = Data((deepOpen + "1" + deepClose).utf8)
+        if case .failure(.jsonDepthExceeded) = decodeOwoCtlPayload(deepPayload) {
+            expect("fuzz deep JSON (depth 70) fails closed with JSON_DEPTH_EXCEEDED", true, true)
+        } else {
+            failed += 1
+            print("FAIL  fuzz deep JSON did not fail with JSON_DEPTH_EXCEEDED")
+        }
+        let bogusErrEnv: [String: Any] = [
+            "type": "res", "id": 1, "ok": false,
+            "error": ["code": "UNEXPECTED_FUZZ_CODE", "message": "boom"],
+        ]
+        if case .failure(.schemaViolation) = validateOwoCtlEnvelope(bogusErrEnv) {
+            expect("fuzz unexpected error code fails closed with SCHEMA_VIOLATION", true, true)
+        } else {
+            failed += 1
+            print("FAIL  fuzz unexpected error code did not fail closed")
+        }
 
         let hlthOut = dispatchOwoCtlInbound(
             envelope: ["type": "req", "id": 6, "method": "command.invoke", "params": ["command": "macros.health", "arguments": [:]]],
@@ -2430,7 +2602,8 @@ enum Tests {
         }
 
         let allowedTopKeys: Set<String> = [
-            "schema_version", "service_id", "display_name", "binary_path",
+            "schema_version", "protocol_version", "min_protocol_version", "spec_version",
+            "service_id", "display_name", "binary_path",
             "direct_socket", "config_file", "config_schema_path", "ui_surface",
             "default_policy_tier", "purge_metadata", "cold_start",
         ]
@@ -2438,6 +2611,12 @@ enum Tests {
                Set(manifest.keys).isSubset(of: allowedTopKeys), true)
         expect("owo-component.json schema_version is 1",
                jsonStrictInt64(manifest["schema_version"]), 1)
+        expect("owo-component.json protocol_version is 2.0.0",
+               manifest["protocol_version"] as? String, owoCtlProtocolSemver)
+        expect("owo-component.json min_protocol_version is 2.0.0",
+               manifest["min_protocol_version"] as? String, owoCtlMinProtocolSemver)
+        expect("owo-component.json spec_version is 2.0.0",
+               manifest["spec_version"] as? String, owoCtlSpecVersion)
         expect("owo-component.json service_id matches macrosServiceName",
                manifest["service_id"] as? String, macrosServiceName)
         expect("owo-component.json display_name is OwO Macros",
