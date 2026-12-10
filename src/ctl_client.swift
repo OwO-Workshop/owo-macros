@@ -169,6 +169,7 @@ final class OwoCtlClient {
 
     private let lifecycleQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-lifecycle", qos: .utility)
     private let writeQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-write", qos: .utility)
+    private let inboundQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-inbound", qos: .userInitiated, attributes: .concurrent)
     private let readQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-read", qos: .utility)
     private let stateLock = NSLock()
 
@@ -821,6 +822,32 @@ final class OwoCtlClient {
                 }
                 return (outcome, nil)
             }
+            // Dispatch inbound `command.invoke` concurrently so `runReadLoop` remains free to read `res` frames
+            // for re-entrant outbound requests (e.g., `macros.hop` calling `state.get` / `mux.cycle_sessions`).
+            if method == "command.invoke" {
+                inboundQueue.async { [weak self] in
+                    guard let self else { return }
+                    let (outcome, rpcSideEffectErr) = serializeMutation ? withConfigMutationLock(dispatchAndRun) : dispatchAndRun()
+                    if let errMsg = rpcSideEffectErr {
+                        if let reqId = jsonStrictInt64(envelope["id"]) {
+                            self.sendAsyncEnvelope([
+                                "type": "res",
+                                "id": reqId,
+                                "ok": false,
+                                "error": [
+                                    "code": "INTERNAL_ERROR",
+                                    "message": errMsg,
+                                    "retryable": false,
+                                ],
+                            ])
+                        }
+                    } else if let reply = outcome.replyEnvelope {
+                        self.sendAsyncEnvelope(reply)
+                    }
+                }
+                continue
+            }
+
             let (outcome, rpcSideEffectErr) = serializeMutation ? withConfigMutationLock(dispatchAndRun) : dispatchAndRun()
 
             switch outcome.sideEffect {

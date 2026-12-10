@@ -1282,7 +1282,7 @@ enum IpcTests {
             let healthPayload = parityToolPayload(sendParityRpc(#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"owo_macros_health","arguments":{}}}"#))
             check(healthPayload?["service_id"] as? String == "macros", "parity E2E: control.sock owo_macros_health returns service_id = macros")
 
-            // Step 7: Tier 2 over owod.sock (command.invoke macros.hop, macros.set_hop_settings, macros.reload_config)
+            // Step 7: Tier 2 over owod.sock (re-entrant macros.hop + state.get, set_enabled, set_hop_settings, reload_config, repair_config)
             let ctlSockPath = dir + "/owod.sock"
             if let listenFd = bindUnixListener(at: ctlSockPath) {
                 defer {
@@ -1291,9 +1291,44 @@ enum IpcTests {
                 }
                 let hubDone = DispatchSemaphore(value: 0)
                 var ctlHopOk = false
+                var ctlHopRoute: String? = nil
                 var ctlHopTarget: String? = nil
+                var ctlSetEnabledOk = false
+                var ctlSetHopSettingsOk = false
                 var ctlReloadOk = false
+                var ctlRepairOk = false
                 var ctlManifestCount = 0
+                var ctlSawReentrantStateGet = false
+
+                var ctlClientRef: OwoCtlClient? = nil
+                let ctlHooks = RpcRuntimeHooks(
+                    performHop: { _ in
+                        // Exercise re-entrant outbound state.get on the SAME owod.sock while handling inbound macros.hop!
+                        if let st = ctlClientRef?.getState(serviceId: "mux", timeoutMs: 1000),
+                           let parsed = parseOwoCtlMuxStateGetResult(st),
+                           parsed.live {
+                            return MacrosHopOutcome(
+                                status: "ok",
+                                route: "owod_mux",
+                                action: "cycle_sessions",
+                                targetApp: "dev.constdecimalserrno.owo-mux",
+                                sessionId: nil,
+                                reason: nil
+                            )
+                        }
+                        return performHopFromRpc()
+                    },
+                    performReloadConfig: { _ in reloadConfigFromRpc() },
+                    performRepairConfig: { replacementToml, nowEpochSecs in
+                        repairMacrosConfigAtPath(
+                            macrosFilePath: macrosFile,
+                            replacementToml: replacementToml,
+                            nowEpochSecs: nowEpochSecs,
+                            reload: { reloadConfigIfChanged() }
+                        )
+                    }
+                )
+
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { hubDone.signal() }
                     let clientFd = Darwin.accept(listenFd, nil, nil)
@@ -1329,30 +1364,80 @@ enum IpcTests {
                         "result": ["registered": true, "service_id": "macros"],
                     ])
 
-                    // Invoke macros.hop over owod.sock
+                    func awaitRes(for reqId: Int64) -> [String: Any]? {
+                        while let frame = readCtlFrame(fd: clientFd) {
+                            let fType = frame["type"] as? String
+                            if fType == "res", jsonStrictInt64(frame["id"]) == reqId {
+                                return frame
+                            }
+                            // Concurrently answer inbound state.get from re-entrant macros.hop!
+                            if fType == "req",
+                               let method = frame["method"] as? String,
+                               let cid = jsonStrictInt64(frame["id"]),
+                               method == "state.get" {
+                                ctlSawReentrantStateGet = true
+                                _ = sendCtlFrame(fd: clientFd, envelope: [
+                                    "type": "res", "id": cid, "ok": true,
+                                    "result": [
+                                        "entries": [[
+                                            "service_id": "mux",
+                                            "key": "live",
+                                            "summary_state": "idle",
+                                            "payload": ["live": true, "has_attention": false],
+                                        ]],
+                                    ],
+                                ])
+                            }
+                        }
+                        return nil
+                    }
+
+                    // 7a. Re-entrant macros.hop over owod.sock (must not self-deadlock on runReadLoop)
                     _ = sendCtlFrame(fd: clientFd, envelope: [
                         "type": "req", "id": 100, "method": "command.invoke",
                         "params": ["command": "macros.hop", "arguments": [:]],
                     ])
-                    while let frame = readCtlFrame(fd: clientFd) {
-                        if (frame["type"] as? String) == "res", jsonStrictInt64(frame["id"]) == 100 {
-                            ctlHopOk = (frame["ok"] as? Bool) == true
-                            let out = ((frame["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
-                            ctlHopTarget = out["target_app"] as? String
-                            break
-                        }
+                    if let res = awaitRes(for: 100) {
+                        ctlHopOk = (res["ok"] as? Bool) == true
+                        let out = ((res["result"] as? [String: Any])?["output"] as? [String: Any]) ?? [:]
+                        ctlHopRoute = out["route"] as? String
+                        ctlHopTarget = out["target_app"] as? String
                     }
 
-                    // Invoke macros.reload_config over owod.sock
+                    // 7b. macros.set_enabled over owod.sock
                     _ = sendCtlFrame(fd: clientFd, envelope: [
                         "type": "req", "id": 102, "method": "command.invoke",
+                        "params": ["command": "macros.set_enabled", "arguments": ["enabled": false]],
+                    ])
+                    if let res = awaitRes(for: 102) {
+                        ctlSetEnabledOk = (res["ok"] as? Bool) == true
+                    }
+
+                    // 7c. macros.set_hop_settings over owod.sock
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "req", "id": 104, "method": "command.invoke",
+                        "params": ["command": "macros.set_hop_settings", "arguments": ["mux_probe_timeout_ms": 200, "fallback_terminals": ["ghostty", "terminal"]]],
+                    ])
+                    if let res = awaitRes(for: 104) {
+                        ctlSetHopSettingsOk = (res["ok"] as? Bool) == true
+                    }
+
+                    // 7d. macros.reload_config over owod.sock
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "req", "id": 106, "method": "command.invoke",
                         "params": ["command": "macros.reload_config", "arguments": [:]],
                     ])
-                    while let frame = readCtlFrame(fd: clientFd) {
-                        if (frame["type"] as? String) == "res", jsonStrictInt64(frame["id"]) == 102 {
-                            ctlReloadOk = (frame["ok"] as? Bool) == true
-                            break
-                        }
+                    if let res = awaitRes(for: 106) {
+                        ctlReloadOk = (res["ok"] as? Bool) == true
+                    }
+
+                    // 7e. macros.repair_config over owod.sock
+                    _ = sendCtlFrame(fd: clientFd, envelope: [
+                        "type": "req", "id": 108, "method": "command.invoke",
+                        "params": ["command": "macros.repair_config", "arguments": ["force": true]],
+                    ])
+                    if let res = awaitRes(for: 108) {
+                        ctlRepairOk = (res["ok"] as? Bool) == true
                     }
                 }
 
@@ -1370,16 +1455,33 @@ enum IpcTests {
                     onBrokeredConfig: { _ in },
                     onDrainAndExit: { _ in },
                     nextApprovalId: { "apr_ctlparity000000000000000000" },
-                    runtimeHooks: testHooks,
+                    runtimeHooks: ctlHooks,
                     logMessage: { _ in }
                 )
+                ctlClientRef = ctlClient
                 ctlClient.start()
-                defer { ctlClient.stop() }
-                check(hubDone.wait(timeout: .now() + 3.0) == .success, "parity E2E: owod.sock hub exchange completed")
+                defer {
+                    ctlClient.stop()
+                    ctlClientRef = nil
+                }
+                let ctlDeadline = Date().addingTimeInterval(4.0)
+                var hubCompleted = false
+                while Date() < ctlDeadline {
+                    if hubDone.wait(timeout: .now()) == .success {
+                        hubCompleted = true
+                        break
+                    }
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                }
+                check(hubCompleted, "parity E2E: owod.sock hub exchange completed without deadlock")
                 check(ctlManifestCount == 18, "parity E2E: owod.sock register advertises 18 commands")
-                check(ctlHopOk, "parity E2E: owod.sock command.invoke macros.hop succeeds")
-                check(ctlHopTarget == FallbackTerminal.iterm2.bundleID, "parity E2E: owod.sock macros.hop returns configured fallback terminal")
+                check(ctlSawReentrantStateGet, "parity E2E: owod.sock macros.hop completed re-entrant state.get without deadlock")
+                check(ctlHopOk && ctlHopRoute == "owod_mux" && ctlHopTarget == "dev.constdecimalserrno.owo-mux",
+                      "parity E2E: owod.sock command.invoke macros.hop routes via owod_mux")
+                check(ctlSetEnabledOk, "parity E2E: owod.sock command.invoke macros.set_enabled succeeds")
+                check(ctlSetHopSettingsOk, "parity E2E: owod.sock command.invoke macros.set_hop_settings succeeds")
                 check(ctlReloadOk, "parity E2E: owod.sock command.invoke macros.reload_config succeeds")
+                check(ctlRepairOk, "parity E2E: owod.sock command.invoke macros.repair_config succeeds")
             }
 
             // Step 8: Tier 4 (Agent Fuzzing): symlinked macros.toml and symlinked backup target must fail closed

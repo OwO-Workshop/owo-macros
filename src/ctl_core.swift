@@ -2097,47 +2097,6 @@ private func dispatchOwoCtlCommandInvoke(
         )
     }
 
-    if command == "macros.version" {
-        if !arguments.isEmpty {
-            return OwoCtlInboundOutcome(
-                replyEnvelope: ctlErrRes(id: id, code: "INVALID_PARAMS", message: "macros.version accepts no arguments"),
-                sideEffect: .none
-            )
-        }
-        return OwoCtlInboundOutcome(
-            replyEnvelope: ctlOkRes(id: id, result: [
-                "command": command,
-                "service_id": macrosServiceName,
-                "output": buildMacrosVersionOutput(snapshot: snapshot),
-            ]),
-            sideEffect: .none
-        )
-    }
-
-    if command == "macros.health" {
-        if !arguments.isEmpty {
-            return OwoCtlInboundOutcome(
-                replyEnvelope: ctlErrRes(id: id, code: "INVALID_PARAMS", message: "macros.health accepts no arguments"),
-                sideEffect: .none
-            )
-        }
-        let output = buildMacrosHealthOutput(snapshot: snapshot)
-        if containsSecretInJSON(output) {
-            return OwoCtlInboundOutcome(
-                replyEnvelope: ctlErrRes(id: id, code: "SECRET_REJECTED", message: "response payload contains a secret pattern (RULE-036)"),
-                sideEffect: .none
-            )
-        }
-        return OwoCtlInboundOutcome(
-            replyEnvelope: ctlOkRes(id: id, result: [
-                "command": command,
-                "service_id": macrosServiceName,
-                "output": output,
-            ]),
-            sideEffect: .none
-        )
-    }
-
     guard command.hasPrefix("macros.") else {
         return OwoCtlInboundOutcome(
             replyEnvelope: ctlErrRes(id: id, code: "METHOD_NOT_FOUND", message: "unknown command: \(command)"),

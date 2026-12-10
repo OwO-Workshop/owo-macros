@@ -3281,13 +3281,35 @@ enum Tests {
         expect("repair_config replace reports mode = replace", brokenReplace.payload?["mode"] as? String, "replace")
         expect("repair_config replace reports keypad_profile = wooting-uwu", brokenReplace.payload?["keypad_profile"] as? String, "wooting-uwu")
 
-        // version & health callable over control.sock tools/call
+        // version & health callable over control.sock tools/call and enforce identical policy across control.sock and owod.sock
         let verRpc = callControlSock("owo_macros_version", args: [:], snap: paritySnap)
         expect("control.sock tools/call owo_macros_version succeeds", verRpc.ok, true)
         expect("control.sock tools/call owo_macros_version returns protocol_semver 2.0.0", verRpc.payload?["protocol_semver"] as? String, "2.0.0")
         let hlthRpc = callControlSock("owo_macros_health", args: [:], snap: paritySnap)
         expect("control.sock tools/call owo_macros_health succeeds", hlthRpc.ok, true)
         expect("control.sock tools/call owo_macros_health returns healthy", hlthRpc.payload?["status"] as? String, "healthy")
+        for (tierLabel, tier, expectAllowed) in [
+            ("allow", McpPolicyTier.allow, true),
+            ("read-only", McpPolicyTier.readOnly, true),
+            ("off", McpPolicyTier.off, false),
+            ("deny", McpPolicyTier.deny, false),
+        ] {
+            var tierSnap = paritySnap
+            tierSnap.policy = MacrosMcpPolicy(tier: tier)
+            for action in ["version", "health"] {
+                let rpcAllowed = callControlSock("owo_macros_\(action)", args: [:], snap: tierSnap).ok
+                let ctlOut = dispatchOwoCtlInbound(
+                    envelope: ["type": "req", "id": 77, "method": "command.invoke", "params": ["command": "macros.\(action)", "arguments": [:]]],
+                    snapshot: tierSnap,
+                    isMacroExecuting: false,
+                    lastConfigBlake3: nil,
+                    nextApprovalId: { "apr_pol0000000000000000000000000" }
+                )
+                let ctlAllowed = (ctlOut.replyEnvelope?["ok"] as? Bool) == true
+                expect("policy parity (\(tierLabel)) \(action) control.sock == \(expectAllowed)", rpcAllowed, expectAllowed)
+                expect("policy parity (\(tierLabel)) \(action) owod.sock == \(expectAllowed)", ctlAllowed, expectAllowed)
+            }
+        }
 
         // 4. Tier 4 (Agent Fuzzing): invalid inputs on all new tools must fail with -32602 or SECRET_REJECTED
         let fuzzInvalidCalls: [(String, String, [String: Any], RpcRuntimeSnapshot, Int)] = [

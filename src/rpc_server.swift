@@ -436,7 +436,7 @@ private func writePrivateRawBytes(_ data: Data, to path: String) throws {
         if !renamed, !tempPath.isEmpty { _ = unlink(tempPath) }
     }
 
-    guard fchmod(fd, 0o600) == 0 else { throw LocalFileError.permissionFailed(path) }
+    guard fchmod(fd, 0o600) == 0 else { throw LocalFileError.writeFailed(path) }
     var written = 0
     while written < data.count {
         let rc = data.withUnsafeBytes { raw -> Int in

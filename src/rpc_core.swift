@@ -927,6 +927,7 @@ enum MacrosTool: String, CaseIterable, Equatable {
             return [
                 "type": "object",
                 "additionalProperties": false,
+                "minProperties": 1,
                 "properties": [
                     "mux_probe_timeout_ms": [
                         "type": "integer",
