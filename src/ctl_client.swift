@@ -152,7 +152,6 @@ final class OwoCtlClient {
     private let onDrainAndExit: (_ deadlineMs: Int) -> Void
     private let nextApprovalId: () -> String
     private let runtimeHooks: RpcRuntimeHooks
-    private let logMessage: (String) -> Void
 
     private let lifecycleQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-lifecycle", qos: .utility)
     private let writeQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.ctl-write", qos: .utility)
@@ -190,8 +189,7 @@ final class OwoCtlClient {
         onBrokeredConfig: @escaping (_ config: BrokeredMacrosConfig) -> Void,
         onDrainAndExit: @escaping (_ deadlineMs: Int) -> Void,
         nextApprovalId: @escaping () -> String,
-        runtimeHooks: RpcRuntimeHooks = makeLiveRpcRuntimeHooks(),
-        logMessage: @escaping (String) -> Void
+        runtimeHooks: RpcRuntimeHooks = makeLiveRpcRuntimeHooks()
     ) {
         self.version = version
         self.instanceId = "macros-\(getpid())-\(UInt32(arc4random()))"
@@ -203,7 +201,6 @@ final class OwoCtlClient {
         self.onDrainAndExit = onDrainAndExit
         self.nextApprovalId = nextApprovalId
         self.runtimeHooks = runtimeHooks
-        self.logMessage = logMessage
 
         let env = ProcessInfo.processInfo.environment
         switch resolveOwoCtlSocketPath(
@@ -372,9 +369,22 @@ final class OwoCtlClient {
             stateLock.unlock()
             return brokered
         case .failure(let err):
-            logMessage("ignoring invalid brokered config.get payload: \(err.description)")
+            owoLog(.warn, target: "macros::ctl", event: "config.brokered_invalid", fields: ["reason": err.description])
             return nil
         }
+    }
+
+    /// Fetches `[logging]` from `owo.toml` via `owod` `config.get`; returns `nil` when disconnected or absent.
+    func fetchBrokeredLoggingConfig(timeoutMs: Int = 500) -> OwoLoggingConfig? {
+        guard let result = sendRequest(timeoutMs: timeoutMs, buildEnvelope: { reqId in
+            buildOwoCtlConfigGetEnvelope(id: reqId, file: "owo.toml")
+        }) else {
+            return nil
+        }
+        guard let configObj = result["config"] as? [String: Any], !configObj.isEmpty else {
+            return nil
+        }
+        return parseOwoCtlLoggingConfig(configObj)
     }
 
     /// Invokes a remote command (such as `mux.next_attention` or `mux.cycle_sessions`) over `owod.sock`.
@@ -428,7 +438,7 @@ final class OwoCtlClient {
         reconnectWorkItem = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
-        logMessage("owod.sock SecurityHalted (fail-closed): \(reason)")
+        owoLog(.error, target: "macros::ctl", event: "ctl.security_halted", fields: ["reason": reason])
     }
 
     /// Transitions to a non-spamming `versionMismatch` state that waits via `EVFILT_VNODE` until `owod.sock` is replaced.
@@ -446,7 +456,7 @@ final class OwoCtlClient {
         reconnectWorkItem = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
-        logMessage("owod.sock version mismatch (waiting for socket replacement): \(reason)")
+        owoLog(.warn, target: "macros::ctl", event: "ctl.version_mismatch", fields: ["reason": reason])
         attachDirectoryWatcher(for: socketPath)
     }
 
@@ -661,7 +671,7 @@ final class OwoCtlClient {
             return
         case .failure(.invalidFormat(let reason)):
             _ = Darwin.close(fd)
-            logMessage("owod.sock hello result invalid: \(reason)")
+            owoLog(.warn, target: "macros::ctl", event: "ctl.hello_invalid", fields: ["reason": reason])
             scheduleReconnect()
             return
         }
@@ -706,7 +716,10 @@ final class OwoCtlClient {
         fastReconnectMs = nil
         stateLock.unlock()
 
-        logMessage("connected and registered with owod.sock (service_id=macros, negotiated_semver=\(negotiated.negotiatedSemver), max_frame_bytes=\(negotiatedMax))")
+        owoLog(.info, target: "macros::ctl", event: "ctl.connected", fields: [
+            "negotiated_semver": "\(negotiated.negotiatedSemver)",
+            "max_frame_bytes": negotiatedMax,
+        ])
         sendHealthReport()
         startHeartbeatTimer()
         readQueue.async { [weak self] in
@@ -853,6 +866,20 @@ final class OwoCtlClient {
                     }
                 }
 
+            case .reloadLoggingConfig:
+                lifecycleQueue.async { [weak self] in
+                    guard let self else { return }
+                    if let loggingCfg = self.fetchBrokeredLoggingConfig(timeoutMs: 500) {
+                        OwoLogger.shared.applyConfig(loggingCfg)
+                        owoLog(.info, target: "macros::ctl", event: "logging.reloaded", fields: [
+                            "source": "owod",
+                            "level": OwoLogger.shared.effectiveLevel.rawName,
+                        ])
+                    } else {
+                        OwoLogger.shared.loadDiskOwoTomlConfig()
+                    }
+                }
+
             case .drainAndExit(let deadlineMs):
                 if let reply = outcome.replyEnvelope {
                     sendSyncEnvelope(reply, fd: fd, maxFrameBytes: maxFrameBytes)
@@ -925,9 +952,12 @@ final class OwoCtlClient {
     private func subscribeAndSyncBrokeredConfig() {
         guard isConnected else { return }
         if sendRequest(timeoutMs: 1_000, buildEnvelope: { reqId in
-            buildOwoCtlEventSubscribeEnvelope(id: reqId, topics: ["config.macros.changed"])
+            buildOwoCtlEventSubscribeEnvelope(id: reqId, topics: ["config.macros.changed", "config.owo.changed"])
         }) == nil {
-            logMessage("event.subscribe config.macros.changed did not complete; local ConfigWatcher fallback remains active")
+            owoLog(.warn, target: "macros::ctl", event: "ctl.subscribe_failed", fields: ["topics": ["config.macros.changed", "config.owo.changed"]])
+        }
+        if let loggingCfg = fetchBrokeredLoggingConfig(timeoutMs: 1_000) {
+            OwoLogger.shared.applyConfig(loggingCfg)
         }
         if let brokered = fetchBrokeredConfig(timeoutMs: 1_000) {
             DispatchQueue.main.async { [onBrokeredConfig] in
@@ -968,7 +998,7 @@ final class OwoCtlClient {
             self.stateLock.unlock()
             guard valid else { return }
             if !writeExactBytes(fd: fd, data: frame) {
-                self.logMessage("owod.sock write failed; closing connection for reconnect")
+                owoLog(.warn, target: "macros::ctl", event: "ctl.write_failed", fields: ["mode": "async"])
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
             }
         }
@@ -978,7 +1008,7 @@ final class OwoCtlClient {
         guard case .success(let frame) = encodeOwoCtlFrame(envelope, maxFrameBytes: maxFrameBytes) else { return }
         writeQueue.sync {
             if !writeExactBytes(fd: fd, data: frame) {
-                self.logMessage("owod.sock sync write failed")
+                owoLog(.warn, target: "macros::ctl", event: "ctl.write_failed", fields: ["mode": "sync"])
             }
         }
     }

@@ -21,8 +21,6 @@ enum ConfigFileRead: Equatable {
     case unusable(String)
 }
 
-func log(_ line: String) {}
-
 func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
     if !testUseDiskConfig {
         return (testMacrosConfig, testConfigWarning, .missing)
@@ -268,6 +266,10 @@ enum IpcTests {
             exit(1)
         }
 
+        // Redirect shared JSONL logger into the test temp dir so IPC tests never write to ~/Library/Logs/OwO/macros.jsonl.
+        let ipcLogDir = baseDir + "/logs"
+        OwoLogger.shared = OwoLogger(service: "macros", logDir: ipcLogDir, config: .default, envRaw: nil)
+
         // 1. isSafeLocalSocket
         do {
             guard let dir = makePrivateTempDir(base: baseDir, prefix: "is") else {
@@ -484,8 +486,7 @@ enum IpcTests {
                     onConfigChanged: {},
                     onBrokeredConfig: { _ in },
                     onDrainAndExit: { _ in },
-                    nextApprovalId: generateApprovalCardId,
-                    logMessage: { _ in }
+                    nextApprovalId: generateApprovalCardId
                 )
             }
 
@@ -1455,8 +1456,7 @@ enum IpcTests {
                     onBrokeredConfig: { _ in },
                     onDrainAndExit: { _ in },
                     nextApprovalId: { "apr_ctlparity000000000000000000" },
-                    runtimeHooks: ctlHooks,
-                    logMessage: { _ in }
+                    runtimeHooks: ctlHooks
                 )
                 ctlClientRef = ctlClient
                 ctlClient.start()
@@ -1520,6 +1520,77 @@ enum IpcTests {
             }
             check((try? String(contentsOfFile: evilTarget, encoding: .utf8)) == "sentinel",
                   "fuzz symlink: symlinked backup target file untouched")
+        }
+
+        // Issue #57 ([LOG-03]): verify ControlSocketServer & OwoCtlClient emitted structured JSONL to 0700/0600 sink
+        // and owod config.changed (owo.toml) routes to .reloadLoggingConfig.
+        do {
+            let logFile = ipcLogDir + "/macros.jsonl"
+            var dirSt = stat()
+            check(lstat(ipcLogDir, &dirSt) == 0 && (dirSt.st_mode & 0o777) == 0o700,
+                  "IPC JSONL log dir created with mode 0700")
+            var fileSt = stat()
+            check(lstat(logFile, &fileSt) == 0 && (fileSt.st_mode & 0o777) == 0o600,
+                  "IPC JSONL log file created with mode 0600")
+            let raw = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+            let lines = raw.split(separator: "\n").map(String.init)
+            check(!lines.isEmpty, "IPC JSONL log file contains structured records")
+            var sawRpcListening = false
+            var allValidJson = true
+            for line in lines {
+                guard let data = line.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      obj["service"] as? String == "macros",
+                      obj["ts"] is String,
+                      obj["level"] is String,
+                      obj["target"] is String,
+                      obj["fields"] is [String: Any] else {
+                    allValidJson = false
+                    break
+                }
+                if obj["event"] as? String == "rpc.listening" { sawRpcListening = true }
+            }
+            check(allValidJson, "every IPC JSONL record conforms to canonical schema")
+            check(sawRpcListening, "ControlSocketServer emitted structured rpc.listening JSONL event")
+
+            let snap = RpcRuntimeSnapshot(
+                version: "0.2.0",
+                pid: 1,
+                uptimeSecs: 1,
+                nowEpochSecs: 1_700_000_000,
+                config: .default,
+                configWarning: nil,
+                registeredHotkeyCount: 0,
+                policy: .defaultOpen,
+                accessibilityGranted: false,
+                automationPermissions: [:]
+            )
+            let cfgChanged = dispatchOwoCtlInbound(
+                envelope: [
+                    "type": "notify",
+                    "method": "config.changed",
+                    "params": ["file": "owo.toml", "generation": 2],
+                ],
+                snapshot: snap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_test" }
+            )
+            check(cfgChanged.sideEffect == .reloadLoggingConfig,
+                  "owod config.changed for owo.toml routes to .reloadLoggingConfig")
+            let evtChanged = dispatchOwoCtlInbound(
+                envelope: [
+                    "type": "notify",
+                    "method": "event.emit",
+                    "params": ["topic": "config.owo.changed", "payload": [:]],
+                ],
+                snapshot: snap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_test" }
+            )
+            check(evtChanged.sideEffect == .reloadLoggingConfig,
+                  "owod event.emit config.owo.changed routes to .reloadLoggingConfig")
         }
 
         print("owo-macros AF_UNIX integration tests: \(passed) passed, \(failed) failed")

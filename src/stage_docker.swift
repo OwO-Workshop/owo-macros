@@ -21,9 +21,9 @@ private func printDockWindowUsage() {
     FileHandle.standardOutput.write(Data((usage + "\n").utf8))
 }
 
-/// Writes a single diagnostic line to stderr.
+/// Emits a structured JSONL error event for `dock-window`.
 private func writeStageError(_ message: String) {
-    FileHandle.standardError.write(Data(("owo-macros dock-window: " + message + "\n").utf8))
+    owoLog(.error, target: "macros::stage_docker", event: "dock_window.error", fields: ["reason": message])
 }
 
 /// Checks whether `pid` is currently alive (or owned by another UID with `EPERM`).
@@ -161,7 +161,7 @@ private final class StageAXAdapter {
         case .noop:
             return true
         case .fallbackNativeFullscreen:
-            log("dock-window pid=\(pid): native fullscreen active; suppressing AXPosition/AXSize mutations until exit")
+            owoLog(.debug, target: "macros::stage_docker", event: "dock_window.fullscreen_suppress", fields: ["pid": Int(pid)])
             return true
         case .hide:
             if let app = NSRunningApplication(processIdentifier: pid), !app.isHidden {
@@ -170,7 +170,7 @@ private final class StageAXAdapter {
             guard let window = resolveTargetWindow() else { return false }
             let minErr = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
             if minErr != .success {
-                log("dock-window pid=\(pid): AXMinimized=true failed (AXError \(minErr.rawValue))")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXMinimized=true", "ax_error": Int(minErr.rawValue)])
                 return false
             }
             return true
@@ -180,11 +180,11 @@ private final class StageAXAdapter {
             guard unminimizeIfNeeded(window) else { return false }
             let raiseErr = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
             if raiseErr != .success {
-                log("dock-window pid=\(pid): AXRaise failed (AXError \(raiseErr.rawValue))")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXRaise", "ax_error": Int(raiseErr.rawValue)])
                 return false
             }
             if let app = NSRunningApplication(processIdentifier: pid), !app.activate() {
-                log("dock-window pid=\(pid): NSRunningApplication.activate() returned false on raise")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.activate_failed", fields: ["pid": Int(pid), "op": "raise"])
             }
             return true
         case .applyFrame(let rect, let raise):
@@ -195,31 +195,31 @@ private final class StageAXAdapter {
             var origin = CGPoint(x: rect.x, y: rect.y)
             var size = CGSize(width: rect.width, height: rect.height)
             guard let posValue = AXValueCreate(.cgPoint, &origin) else {
-                log("dock-window pid=\(pid): AXValueCreate(.cgPoint) failed")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXValueCreate(.cgPoint)"])
                 return false
             }
             let posErr = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
             if posErr != .success {
-                log("dock-window pid=\(pid): AXPosition failed (AXError \(posErr.rawValue))")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXPosition", "ax_error": Int(posErr.rawValue)])
                 return false
             }
             guard let sizeValue = AXValueCreate(.cgSize, &size) else {
-                log("dock-window pid=\(pid): AXValueCreate(.cgSize) failed")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXValueCreate(.cgSize)"])
                 return false
             }
             let sizeErr = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
             if sizeErr != .success {
-                log("dock-window pid=\(pid): AXSize failed (AXError \(sizeErr.rawValue))")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXSize", "ax_error": Int(sizeErr.rawValue)])
                 return false
             }
             if raise {
                 let raiseErr = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
                 if raiseErr != .success {
-                    log("dock-window pid=\(pid): AXRaise failed (AXError \(raiseErr.rawValue))")
+                    owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXRaise", "ax_error": Int(raiseErr.rawValue)])
                     return false
                 }
                 if let app = NSRunningApplication(processIdentifier: pid), !app.activate() {
-                    log("dock-window pid=\(pid): NSRunningApplication.activate() returned false on applyFrame")
+                    owoLog(.warn, target: "macros::stage_docker", event: "dock_window.activate_failed", fields: ["pid": Int(pid), "op": "applyFrame"])
                 }
             }
             return true
@@ -229,7 +229,7 @@ private final class StageAXAdapter {
     private func unhideIfNeeded() {
         if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
             if !app.unhide() {
-                log("dock-window pid=\(pid): NSRunningApplication.unhide() returned false")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.unhide_failed", fields: ["pid": Int(pid)])
             }
         }
     }
@@ -240,7 +240,7 @@ private final class StageAXAdapter {
         if copyErr == .success, let minimized = ref as? Bool, minimized {
             let setErr = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             if setErr != .success {
-                log("dock-window pid=\(pid): AXMinimized=false failed (AXError \(setErr.rawValue))")
+                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.ax_failed", fields: ["pid": Int(pid), "op": "AXMinimized=false", "ax_error": Int(setErr.rawValue)])
                 return false
             }
         }
@@ -367,7 +367,7 @@ func runDockWindowCLI(_ rawArgs: [String]) -> Int32 {
                             let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<nl)
                             lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
                             guard let line = String(data: lineData, encoding: .utf8) else {
-                                log("dock-window: skipping non-UTF8 watch-stage frame")
+                                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.non_utf8_frame", sessionId: args.sessionId)
                                 continue
                             }
                             if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -387,7 +387,7 @@ func runDockWindowCLI(_ rawArgs: [String]) -> Int32 {
                                 writeStageError("owo-mux rejected watch-stage: \(message)")
                                 return 1
                             case .failure(let error):
-                                log("dock-window: ignoring invalid watch-stage line (\(error.description))")
+                                owoLog(.warn, target: "macros::stage_docker", event: "dock_window.invalid_frame", sessionId: args.sessionId, fields: ["reason": error.description])
                             }
                         }
                         continue
