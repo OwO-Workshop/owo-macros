@@ -1593,6 +1593,242 @@ enum IpcTests {
                   "owod event.emit config.owo.changed routes to .reloadLoggingConfig")
         }
 
+        // Issue #60 ([LIFE-03]): live AF_UNIX ACK-before-exit test for lifecycle.close_windows & lifecycle.quit
+        do {
+            guard let lifeDir = makePrivateTempDir(base: baseDir, prefix: "lf") else {
+                fputs("FAIL: failed to create temp dir for lifecycle test\n", stderr)
+                exit(1)
+            }
+            defer { try? FileManager.default.removeItem(atPath: lifeDir) }
+            let lifeSock = lifeDir + "/life.sock"
+            guard let listenFd = bindUnixListener(at: lifeSock, mode: 0o600) else {
+                fputs("FAIL: failed to bind mock owod.sock for lifecycle test at \(lifeSock)\n", stderr)
+                exit(1)
+            }
+            defer { _ = Darwin.close(listenFd) }
+
+            let orderLock = NSLock()
+            var eventOrder: [String] = []
+
+            let serverDone = DispatchSemaphore(value: 0)
+            let quitHookDone = DispatchSemaphore(value: 0)
+            var helloHadLifecycle = false
+            var registerHadLifecycle = false
+            var closeWindowsOk = false
+            var closeWindowsCount: Int? = nil
+            var quitAckOk = false
+            var quitAckAccepted = false
+            var quitAckExiting = false
+            var sawCleanEofAfterAck = false
+            var hookReason: String? = nil
+            var hookDeadlineMs: Int? = nil
+            var hookRanOnMainThread = false
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serverDone.signal() }
+                let connFd = Darwin.accept(listenFd, nil, nil)
+                guard connFd >= 0 else { return }
+                defer { _ = Darwin.close(connFd) }
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(connFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                var timeout = timeval(tv_sec: 2, tv_usec: 0)
+                _ = withUnsafePointer(to: &timeout) { ptr in
+                    setsockopt(connFd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+                }
+
+                func readFrame() -> [String: Any]? {
+                    var hdr = [UInt8](repeating: 0, count: 4)
+                    var got = 0
+                    while got < 4 {
+                        let n = Darwin.read(connFd, &hdr[got], 4 - got)
+                        if n <= 0 { return nil }
+                        got += n
+                    }
+                    let len = Int((UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3]))
+                    guard len > 0 && len <= owoCtlMaxFrameBytes else { return nil }
+                    var payload = [UInt8](repeating: 0, count: len)
+                    var pgot = 0
+                    while pgot < len {
+                        let n = Darwin.read(connFd, &payload[pgot], len - pgot)
+                        if n <= 0 { return nil }
+                        pgot += n
+                    }
+                    guard case .success(let env) = decodeOwoCtlPayload(Data(payload)) else { return nil }
+                    return env
+                }
+
+                func writeFrame(_ env: [String: Any]) -> Bool {
+                    guard case .success(let frame) = encodeOwoCtlFrame(env) else { return false }
+                    return frame.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return false }
+                        var sent = 0
+                        while sent < frame.count {
+                            let n = Darwin.write(connFd, base.advanced(by: sent), frame.count - sent)
+                            if n <= 0 { return false }
+                            sent += n
+                        }
+                        return true
+                    }
+                }
+
+                // 1. Handshake: hello + register
+                guard let hello = readFrame(),
+                      let helloId = jsonStrictInt64(hello["id"]),
+                      (hello["method"] as? String) == "hello" else { return }
+                let helloCaps = (hello["params"] as? [String: Any])?["capabilities"] as? [String] ?? []
+                helloHadLifecycle = helloCaps.contains("lifecycle")
+                _ = writeFrame([
+                    "type": "res",
+                    "id": helloId,
+                    "ok": true,
+                    "result": [
+                        "protocol": "owo-ctl",
+                        "negotiated_protocol_version": "2.0.0",
+                        "server_protocol_version": "2.0.0",
+                        "server_min_protocol_version": "2.0.0",
+                        "daemon_version": "0.2.0-test",
+                        "session_id": "ses_0123456789abcdef",
+                        "max_frame_bytes": 262_144,
+                        "ping_interval_ms": 15_000,
+                        "idle_timeout_ms": 45_000,
+                        "capabilities": ["registry", "state", "events", "components"],
+                        "snapshot": ["theme_preset": "owo_brass", "config_rev": 1],
+                    ],
+                ])
+
+                guard let reg = readFrame(),
+                      let regId = jsonStrictInt64(reg["id"]),
+                      (reg["method"] as? String) == "register" else { return }
+                let regCaps = (reg["params"] as? [String: Any])?["capabilities"] as? [String] ?? []
+                registerHadLifecycle = regCaps.contains("lifecycle")
+                _ = writeFrame([
+                    "type": "res",
+                    "id": regId,
+                    "ok": true,
+                    "result": ["registered": true, "service_id": "macros", "registry_rev": 1],
+                ])
+
+                func awaitRes(for reqId: Int64) -> [String: Any]? {
+                    for _ in 0..<24 {
+                        guard let frame = readFrame() else { return nil }
+                        let ftype = frame["type"] as? String
+                        if ftype == "res", jsonStrictInt64(frame["id"]) == reqId {
+                            return frame
+                        }
+                        if ftype == "req", let cid = jsonStrictInt64(frame["id"]) {
+                            let m = frame["method"] as? String ?? ""
+                            if m == "event.subscribe" {
+                                _ = writeFrame(["type": "res", "id": cid, "ok": true, "result": ["subscribed": []]])
+                            } else if m == "config.get" {
+                                _ = writeFrame(["type": "res", "id": cid, "ok": true, "result": ["file": "macros.toml", "generation": 1, "blake3": String(repeating: "0", count: 64), "config": [:]]])
+                            }
+                        }
+                    }
+                    return nil
+                }
+
+                // 2. Send lifecycle.close_windows -> expect { closed_count: 0 }, connection stays open
+                guard writeFrame([
+                    "type": "req",
+                    "id": 200,
+                    "method": "lifecycle.close_windows",
+                    "params": ["all": true],
+                ]) else { return }
+                if let closeRes = awaitRes(for: 200) {
+                    closeWindowsOk = (closeRes["ok"] as? Bool) == true
+                    closeWindowsCount = (closeRes["result"] as? [String: Any])?["closed_count"] as? Int
+                }
+
+                // 3. Send lifecycle.quit -> expect complete ACK frame BEFORE peer closes socket
+                guard writeFrame([
+                    "type": "req",
+                    "id": 202,
+                    "method": "lifecycle.quit",
+                    "params": ["reason": "component_restart", "deadline_ms": 5000],
+                ]) else { return }
+                if let quitRes = awaitRes(for: 202) {
+                    quitAckOk = (quitRes["ok"] as? Bool) == true
+                    let resultObj = quitRes["result"] as? [String: Any]
+                    quitAckAccepted = (resultObj?["accepted"] as? Bool) == true
+                    quitAckExiting = (resultObj?["exiting"] as? Bool) == true
+                    orderLock.lock()
+                    eventOrder.append("ack_received")
+                    orderLock.unlock()
+                }
+
+                // 4. Verify peer closes the socket cleanly after sending ACK (EOF)
+                var eofByte: UInt8 = 0
+                let eofRead = Darwin.read(connFd, &eofByte, 1)
+                sawCleanEofAfterAck = (eofRead == 0)
+                orderLock.lock()
+                eventOrder.append("peer_eof")
+                orderLock.unlock()
+            }
+
+            let lifeSnap = RpcRuntimeSnapshot(
+                version: "0.2.0-test",
+                pid: UInt32(getpid()),
+                uptimeSecs: 1,
+                nowEpochSecs: 1_700_000_000,
+                config: .default,
+                configWarning: nil,
+                registeredHotkeyCount: 4,
+                policy: .defaultOpen,
+                accessibilityGranted: true,
+                automationPermissions: [:]
+            )
+            let lifeClient = OwoCtlClient(
+                version: "0.2.0-test",
+                socketPathOverride: lifeSock,
+                captureSnapshot: { _, _ in lifeSnap },
+                executeRpcSideEffect: { _, _ in nil },
+                isMacroExecuting: { false },
+                onConfigChanged: {},
+                onBrokeredConfig: { _ in },
+                onDrainAndExit: { _ in },
+                onLifecycleQuit: { reason, deadlineMs in
+                    hookRanOnMainThread = Thread.isMainThread
+                    hookReason = reason
+                    hookDeadlineMs = deadlineMs
+                    orderLock.lock()
+                    eventOrder.append("quit_hook")
+                    orderLock.unlock()
+                    quitHookDone.signal()
+                },
+                nextApprovalId: generateApprovalCardId
+            )
+            lifeClient.start()
+            defer { lifeClient.stop() }
+
+            let deadline = Date().addingTimeInterval(4.0)
+            var srvFinished = false
+            var hookFinished = false
+            while Date() < deadline {
+                if !srvFinished && serverDone.wait(timeout: .now()) == .success { srvFinished = true }
+                if !hookFinished && quitHookDone.wait(timeout: .now()) == .success { hookFinished = true }
+                if srvFinished && hookFinished { break }
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+
+            check(srvFinished && hookFinished, "LIFE-03 IPC: mock owod exchange and quit hook both completed")
+            check(helloHadLifecycle, "LIFE-03 IPC: hello advertises 'lifecycle' capability")
+            check(registerHadLifecycle, "LIFE-03 IPC: register advertises 'lifecycle' capability")
+            check(closeWindowsOk && closeWindowsCount == 0, "LIFE-03 IPC: lifecycle.close_windows returns { closed_count: 0 }")
+            check(quitAckOk && quitAckAccepted && quitAckExiting, "LIFE-03 IPC: lifecycle.quit returns { accepted: true, exiting: true }")
+            check(sawCleanEofAfterAck, "LIFE-03 IPC: peer closes socket cleanly AFTER flushing ACK frame")
+            check(hookRanOnMainThread, "LIFE-03 IPC: onLifecycleQuit executes on main queue")
+            check(hookReason == "component_restart" && hookDeadlineMs == 5000,
+                  "LIFE-03 IPC: onLifecycleQuit receives reason and deadline_ms")
+            check(lifeClient.clientState == OwoCtlClientState.stopped, "LIFE-03 IPC: client transitions to .stopped without reconnecting")
+            orderLock.lock()
+            let recordedOrder = eventOrder
+            orderLock.unlock()
+            let ackIdx = recordedOrder.firstIndex(of: "ack_received")
+            let eofIdx = recordedOrder.firstIndex(of: "peer_eof")
+            check(ackIdx != nil && eofIdx != nil && (ackIdx ?? 1) < (eofIdx ?? 0),
+                  "LIFE-03 IPC: caller receives complete ACK frame before peer EOF (order=\(recordedOrder))")
+        }
+
         print("owo-macros AF_UNIX integration tests: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

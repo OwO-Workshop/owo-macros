@@ -11,7 +11,7 @@ let owoCtlMaxFrameBytes = 262_144
 let owoCtlMaxEventPayloadBytes = 4_096
 let owoCtlMaxJsonDepth = 64
 let owoCtlDefaultHeartbeatSecs = 15
-let owoCtlCapabilities = ["global-hotkeys", "mux-hop", "macros", "mcp-rpc"]
+let owoCtlCapabilities = ["global-hotkeys", "mux-hop", "macros", "mcp-rpc", "lifecycle"]
 
 /// Strict SemVer 2.0.0 `MAJOR.MINOR.PATCH` wire protocol version (`u16` components, ASCII digits, no leading zeros).
 struct OwoCtlSemVer: Equatable, Comparable, CustomStringConvertible {
@@ -834,9 +834,76 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         }
         return .success(())
 
+    case "ui.close", "lifecycle.close_windows":
+        return validateLifecycleCloseWindowsParams(params, method: method)
+
+    case "lifecycle.quit":
+        switch validateLifecycleQuitParams(params) {
+        case .success:
+            return .success(())
+        case .failure(let err):
+            return .failure(err)
+        }
+
     default:
         return .success(())
     }
+}
+
+/// Validates `ui.close` and `lifecycle.close_windows` params per `lifecycle.schema.json` & `ui.schema.json`.
+func validateLifecycleCloseWindowsParams(
+    _ params: [String: Any],
+    method: String = "lifecycle.close_windows"
+) -> Result<Void, OwoCtlFrameError> {
+    let allowedKeys: Set<String> = ["surface", "all"]
+    for key in params.keys where !allowedKeys.contains(key) {
+        return .failure(.schemaViolation("\(method) has unknown field '\(key)'"))
+    }
+    let hasSurface = params["surface"] != nil
+    let hasAll = params["all"] != nil
+    if hasSurface {
+        guard let surface = params["surface"] as? String, isValidServiceId(surface) else {
+            return .failure(.schemaViolation("\(method) surface must be a valid surfaceId"))
+        }
+        if hasAll {
+            guard let allVal = jsonStrictBool(params["all"]), !allVal else {
+                return .failure(.schemaViolation("\(method) cannot combine surface with all=true"))
+            }
+        }
+        return .success(())
+    }
+    if hasAll {
+        guard let allVal = jsonStrictBool(params["all"]), allVal else {
+            return .failure(.schemaViolation("\(method) requires surface when all=false"))
+        }
+        return .success(())
+    }
+    return .failure(.schemaViolation("\(method) requires either surface or all=true"))
+}
+
+/// Validates `lifecycle.quit` params per `lifecycle.schema.json`.
+func validateLifecycleQuitParams(
+    _ params: [String: Any]
+) -> Result<(reason: String?, deadlineMs: Int?), OwoCtlFrameError> {
+    let allowedKeys: Set<String> = ["reason", "deadline_ms"]
+    for key in params.keys where !allowedKeys.contains(key) {
+        return .failure(.schemaViolation("lifecycle.quit has unknown field '\(key)'"))
+    }
+    var parsedReason: String? = nil
+    if let rawReason = params["reason"] {
+        guard let reason = rawReason as? String, !reason.isEmpty, reason.count <= 128 else {
+            return .failure(.schemaViolation("lifecycle.quit reason must be 1..128 chars"))
+        }
+        parsedReason = reason
+    }
+    var parsedDeadlineMs: Int? = nil
+    if let rawDeadline = params["deadline_ms"] {
+        guard let ms = jsonStrictInt64(rawDeadline), ms >= 500, ms <= 60_000 else {
+            return .failure(.schemaViolation("lifecycle.quit deadline_ms must be 500..60000"))
+        }
+        parsedDeadlineMs = Int(ms)
+    }
+    return .success((reason: parsedReason, deadlineMs: parsedDeadlineMs))
 }
 
 private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void, OwoCtlFrameError> {
@@ -943,6 +1010,17 @@ private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void
                     }
                 }
             }
+        }
+    }
+    if result["accepted"] != nil && result["exiting"] != nil {
+        guard jsonStrictBool(result["accepted"]) == true,
+              jsonStrictBool(result["exiting"]) == true else {
+            return .failure(.schemaViolation("lifecycle.quit result requires accepted=true and exiting=true"))
+        }
+    }
+    if let rawClosedCount = result["closed_count"] {
+        guard let count = jsonStrictInt64(rawClosedCount), count >= 0 else {
+            return .failure(.schemaViolation("closed_count must be an integer >= 0"))
         }
     }
     return .success(())

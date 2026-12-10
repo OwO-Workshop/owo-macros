@@ -38,6 +38,7 @@
 			<string>mux-hop</string>
 			<string>macros</string>
 			<string>mcp-rpc</string>
+			<string>lifecycle</string>
 		</array>
 	</dict>
 </dict>

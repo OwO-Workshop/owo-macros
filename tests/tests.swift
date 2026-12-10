@@ -3728,5 +3728,133 @@ enum Tests {
             }
             expect("logger refuses symlink log directory", symDirRejected, true)
         }
+
+        // Issue #60 ([LIFE-03]): lifecycle capability, lifecycle.close_windows, and lifecycle.quit unit tests
+        do {
+            expect("owoCtlCapabilities includes lifecycle", owoCtlCapabilities.contains("lifecycle"), true)
+            let helloEnv = buildOwoCtlHelloEnvelope(id: 1, version: "0.2.0", pid: 42, instanceId: "inst-life")
+            let helloCaps = (helloEnv["params"] as? [String: Any])?["capabilities"] as? [String] ?? []
+            expect("hello capabilities includes lifecycle", helloCaps.contains("lifecycle"), true)
+            let regEnv = buildOwoCtlRegisterEnvelope(id: 3, version: "0.2.0", pid: 42)
+            let regCaps = (regEnv["params"] as? [String: Any])?["capabilities"] as? [String] ?? []
+            expect("register capabilities includes lifecycle", regCaps.contains("lifecycle"), true)
+
+            let lifeSnap = RpcRuntimeSnapshot(
+                version: "0.2.0",
+                pid: 42,
+                uptimeSecs: 10,
+                nowEpochSecs: 1_700_000_000,
+                config: .default,
+                configWarning: nil,
+                registeredHotkeyCount: 4,
+                policy: .defaultOpen,
+                accessibilityGranted: true,
+                automationPermissions: [:]
+            )
+
+            // lifecycle.close_windows valid cases (daemon stays active: sideEffect == .none)
+            let closeAll = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 122, "method": "lifecycle.close_windows", "params": ["all": true]],
+                snapshot: lifeSnap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_life" }
+            )
+            expect("lifecycle.close_windows(all:true) ok", closeAll.replyEnvelope?["ok"] as? Bool, true)
+            expect("lifecycle.close_windows(all:true) closed_count == 0",
+                   (closeAll.replyEnvelope?["result"] as? [String: Any])?["closed_count"] as? Int, 0)
+            expect("lifecycle.close_windows(all:true) keeps daemon active", closeAll.sideEffect, .none)
+
+            let closeSurface = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 124, "method": "lifecycle.close_windows", "params": ["surface": "macros"]],
+                snapshot: lifeSnap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_life" }
+            )
+            expect("lifecycle.close_windows(surface) ok", closeSurface.replyEnvelope?["ok"] as? Bool, true)
+            expect("lifecycle.close_windows(surface) closed_count == 0",
+                   (closeSurface.replyEnvelope?["result"] as? [String: Any])?["closed_count"] as? Int, 0)
+            expect("lifecycle.close_windows(surface) keeps daemon active", closeSurface.sideEffect, .none)
+
+            let closeSurfaceAllFalse = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 126, "method": "lifecycle.close_windows", "params": ["surface": "macros", "all": false]],
+                snapshot: lifeSnap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_life" }
+            )
+            expect("lifecycle.close_windows(surface, all:false) ok", closeSurfaceAllFalse.replyEnvelope?["ok"] as? Bool, true)
+            expect("lifecycle.close_windows(surface, all:false) sideEffect .none", closeSurfaceAllFalse.sideEffect, .none)
+
+            // lifecycle.close_windows invalid cases fail closed with INVALID_PARAMS
+            let badCloseCases: [(String, [String: Any])] = [
+                ("empty", [:]),
+                ("all:false only", ["all": false]),
+                ("conflicting surface+all:true", ["surface": "macros", "all": true]),
+                ("invalid surfaceId", ["surface": "BAD SURFACE!"]),
+                ("unknown field", ["all": true, "extra": 1]),
+            ]
+            for (label, badParams) in badCloseCases {
+                let res = dispatchOwoCtlInbound(
+                    envelope: ["type": "req", "id": 128, "method": "lifecycle.close_windows", "params": badParams],
+                    snapshot: lifeSnap,
+                    isMacroExecuting: false,
+                    lastConfigBlake3: nil,
+                    nextApprovalId: { "apr_life" }
+                )
+                expect("lifecycle.close_windows invalid (\(label)) ok=false", res.replyEnvelope?["ok"] as? Bool, false)
+                expect("lifecycle.close_windows invalid (\(label)) INVALID_PARAMS",
+                       (res.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "INVALID_PARAMS")
+                expect("lifecycle.close_windows invalid (\(label)) sideEffect .none", res.sideEffect, .none)
+            }
+
+            // lifecycle.quit valid cases
+            let quitEmpty = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 130, "method": "lifecycle.quit", "params": [:]],
+                snapshot: lifeSnap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_life" }
+            )
+            expect("lifecycle.quit({}) ok", quitEmpty.replyEnvelope?["ok"] as? Bool, true)
+            expect("lifecycle.quit({}) accepted", (quitEmpty.replyEnvelope?["result"] as? [String: Any])?["accepted"] as? Bool, true)
+            expect("lifecycle.quit({}) exiting", (quitEmpty.replyEnvelope?["result"] as? [String: Any])?["exiting"] as? Bool, true)
+            expect("lifecycle.quit({}) sideEffect", quitEmpty.sideEffect, .lifecycleQuit(reason: nil, deadlineMs: nil))
+
+            let quitFull = dispatchOwoCtlInbound(
+                envelope: ["type": "req", "id": 132, "method": "lifecycle.quit", "params": ["reason": "component_restart", "deadline_ms": 5000]],
+                snapshot: lifeSnap,
+                isMacroExecuting: false,
+                lastConfigBlake3: nil,
+                nextApprovalId: { "apr_life" }
+            )
+            expect("lifecycle.quit(full) ok", quitFull.replyEnvelope?["ok"] as? Bool, true)
+            expect("lifecycle.quit(full) accepted", (quitFull.replyEnvelope?["result"] as? [String: Any])?["accepted"] as? Bool, true)
+            expect("lifecycle.quit(full) exiting", (quitFull.replyEnvelope?["result"] as? [String: Any])?["exiting"] as? Bool, true)
+            expect("lifecycle.quit(full) sideEffect", quitFull.sideEffect, .lifecycleQuit(reason: "component_restart", deadlineMs: 5000))
+
+            // lifecycle.quit invalid cases fail closed with INVALID_PARAMS
+            let badQuitCases: [(String, [String: Any])] = [
+                ("deadline below 500", ["deadline_ms": 100]),
+                ("deadline above 60000", ["deadline_ms": 60_001]),
+                ("empty reason", ["reason": ""]),
+                ("reason > 128 chars", ["reason": String(repeating: "a", count: 129)]),
+                ("unknown field", ["force": true]),
+            ]
+            for (label, badParams) in badQuitCases {
+                let res = dispatchOwoCtlInbound(
+                    envelope: ["type": "req", "id": 134, "method": "lifecycle.quit", "params": badParams],
+                    snapshot: lifeSnap,
+                    isMacroExecuting: false,
+                    lastConfigBlake3: nil,
+                    nextApprovalId: { "apr_life" }
+                )
+                expect("lifecycle.quit invalid (\(label)) ok=false", res.replyEnvelope?["ok"] as? Bool, false)
+                expect("lifecycle.quit invalid (\(label)) INVALID_PARAMS",
+                       (res.replyEnvelope?["error"] as? [String: Any])?["code"] as? String, "INVALID_PARAMS")
+                expect("lifecycle.quit invalid (\(label)) sideEffect .none", res.sideEffect, .none)
+            }
+        }
     }
 }

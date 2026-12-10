@@ -150,6 +150,7 @@ final class OwoCtlClient {
     private let onConfigChanged: () -> Void
     private let onBrokeredConfig: (_ config: BrokeredMacrosConfig) -> Void
     private let onDrainAndExit: (_ deadlineMs: Int) -> Void
+    private let onLifecycleQuit: (_ reason: String?, _ deadlineMs: Int?) -> Void
     private let nextApprovalId: () -> String
     private let runtimeHooks: RpcRuntimeHooks
 
@@ -188,6 +189,7 @@ final class OwoCtlClient {
         onConfigChanged: @escaping () -> Void,
         onBrokeredConfig: @escaping (_ config: BrokeredMacrosConfig) -> Void,
         onDrainAndExit: @escaping (_ deadlineMs: Int) -> Void,
+        onLifecycleQuit: @escaping (_ reason: String?, _ deadlineMs: Int?) -> Void = { _, _ in },
         nextApprovalId: @escaping () -> String,
         runtimeHooks: RpcRuntimeHooks = makeLiveRpcRuntimeHooks()
     ) {
@@ -199,6 +201,7 @@ final class OwoCtlClient {
         self.onConfigChanged = onConfigChanged
         self.onBrokeredConfig = onBrokeredConfig
         self.onDrainAndExit = onDrainAndExit
+        self.onLifecycleQuit = onLifecycleQuit
         self.nextApprovalId = nextApprovalId
         self.runtimeHooks = runtimeHooks
 
@@ -745,6 +748,7 @@ final class OwoCtlClient {
     }
 
     private func runReadLoop(fd: Int32, maxFrameBytes: Int) {
+        var pendingLifecycleQuit: (reason: String?, deadlineMs: Int?)? = nil
         readLoop: while let envelope = readSingleFrame(fd: fd, maxFrameBytes: maxFrameBytes) {
             if (envelope["type"] as? String) == "res",
                let rawId = jsonStrictInt64(envelope["id"]), rawId >= 1 {
@@ -889,6 +893,17 @@ final class OwoCtlClient {
                 }
                 break readLoop
 
+            case .lifecycleQuit(let reason, let deadlineMs):
+                // ACK-before-exit: flush the response frame synchronously before closing socket and scheduling teardown.
+                if let reply = outcome.replyEnvelope {
+                    sendSyncEnvelope(reply, fd: fd, maxFrameBytes: maxFrameBytes)
+                }
+                stateLock.lock()
+                state = .stopped
+                stateLock.unlock()
+                pendingLifecycleQuit = (reason, deadlineMs)
+                break readLoop
+
             case .hubDraining(let reconnectAfterMs):
                 stateLock.lock()
                 fastReconnectMs = UInt64(max(Int(ctlDrainingMinBackoffMs), min(Int(ctlDrainingMaxBackoffMs), reconnectAfterMs)))
@@ -905,6 +920,11 @@ final class OwoCtlClient {
         }
 
         handleDisconnect(fd: fd)
+        if let quit = pendingLifecycleQuit {
+            DispatchQueue.main.async { [onLifecycleQuit] in
+                onLifecycleQuit(quit.reason, quit.deadlineMs)
+            }
+        }
     }
 
     private func handleDisconnect(fd: Int32) {
