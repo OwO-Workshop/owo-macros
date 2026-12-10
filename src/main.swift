@@ -38,31 +38,6 @@ enum ConfigFileRead: Equatable {
     case unusable(String)
 }
 
-enum LocalFileError: Error, LocalizedError {
-    case symlinkNotAllowed(String)
-    case permissionFailed(String)
-    case tempFileCreationFailed(String)
-    case writeFailed(String)
-    case renameFailed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .symlinkNotAllowed(let path): return "refusing symlink at \(path)"
-        case .permissionFailed(let path): return "failed to set 0700 permissions on \(path)"
-        case .tempFileCreationFailed(let path): return "failed to create temp file in \(path)"
-        case .writeFailed(let path): return "failed to write \(path)"
-        case .renameFailed(let path): return "failed to atomically replace \(path)"
-        }
-    }
-}
-
-/// Returns true if `path` exists as a symbolic link (without following it).
-func isSymlink(_ path: String) -> Bool {
-    var st = stat()
-    guard lstat(path, &st) == 0 else { return false }
-    return (st.st_mode & S_IFMT) == S_IFLNK
-}
-
 /// Reads a bounded regular non-symlink UTF-8 file directly from an `O_NOFOLLOW` descriptor,
 /// verifying parent directory ownership/permissions to prevent symlink and TOCTOU escapes.
 func readBoundedFile(
@@ -86,108 +61,18 @@ func readBoundedFile(
         return .unusable("unsafe parent folder permissions for \(displayPath)")
     }
 
-    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    if fd < 0 {
-        if errno == ENOENT { return .missing }
-        if errno == ELOOP {
-            log("refusing symlink at \(displayPath)")
-            return .unusable("refusing symlink at \(displayPath)")
+    switch readBoundedNoFollowData(at: path, displayPath: displayPath, maxBytes: maxBytes) {
+    case .missing:
+        return .missing
+    case .unusable(let reason):
+        if reason.hasPrefix("refusing symlink") { log(reason) }
+        return .unusable(reason)
+    case .loaded(let data):
+        guard let text = String(data: data, encoding: .utf8) else {
+            return .unusable("\(displayPath) is not valid UTF-8")
         }
-        return .unusable("couldn't open \(displayPath)")
+        return .loaded(text)
     }
-    defer { _ = Darwin.close(fd) }
-
-    var st = stat()
-    guard fstat(fd, &st) == 0 else {
-        return .unusable("couldn't inspect \(displayPath)")
-    }
-    guard (st.st_mode & S_IFMT) == S_IFREG else {
-        return .unusable("\(displayPath) is not a regular file")
-    }
-    guard st.st_size >= 0, Int(st.st_size) <= maxBytes else {
-        return .unusable("\(displayPath) exceeds the \(maxBytes) byte safety limit")
-    }
-
-    var data = Data()
-    var buf = [UInt8](repeating: 0, count: 4096)
-    while true {
-        let remaining = (maxBytes + 1) - data.count
-        if remaining <= 0 {
-            return .unusable("\(displayPath) exceeds the \(maxBytes) byte safety limit")
-        }
-        let n = Darwin.read(fd, &buf, min(buf.count, remaining))
-        if n > 0 {
-            data.append(contentsOf: buf[0..<n])
-            continue
-        }
-        if n == 0 { break }
-        if errno == EINTR { continue }
-        return .unusable("couldn't read \(displayPath)")
-    }
-    guard data.count <= maxBytes else {
-        return .unusable("\(displayPath) exceeds the \(maxBytes) byte safety limit")
-    }
-    guard let text = String(data: data, encoding: .utf8) else {
-        return .unusable("\(displayPath) is not valid UTF-8")
-    }
-    return .loaded(text)
-}
-
-/// Ensures `path` exists as a real non-symlink directory with strict `0700` permissions.
-func ensurePrivateDirectory(_ path: String) throws {
-    if isSymlink(path) { throw LocalFileError.symlinkNotAllowed(path) }
-    try FileManager.default.createDirectory(
-        atPath: path,
-        withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700]
-    )
-    guard chmod(path, 0o700) == 0 else { throw LocalFileError.permissionFailed(path) }
-}
-
-/// Atomically writes `content` to `path` at mode `0600` inside `owoFolder`, refusing symlinks.
-func writePrivateFile(_ content: String, to path: String) throws {
-    let parent = (path as NSString).deletingLastPathComponent
-    try ensurePrivateDirectory(parent)
-    if isSymlink(path) { throw LocalFileError.symlinkNotAllowed(path) }
-
-    var template = Array((parent + "/.owo-tmp.XXXXXX").utf8CString)
-    let fd = template.withUnsafeMutableBufferPointer { buf -> Int32 in
-        guard let base = buf.baseAddress else { return -1 }
-        return mkstemp(base)
-    }
-    guard fd >= 0 else { throw LocalFileError.tempFileCreationFailed(parent) }
-
-    let tempPath = template.withUnsafeBufferPointer { buf -> String in
-        guard let base = buf.baseAddress else { return "" }
-        return String(cString: base)
-    }
-    var closed = false
-    var renamed = false
-    defer {
-        if !closed { _ = close(fd) }
-        if !renamed, !tempPath.isEmpty { _ = unlink(tempPath) }
-    }
-
-    guard fchmod(fd, 0o600) == 0 else { throw LocalFileError.writeFailed(path) }
-    let bytes = Array(content.utf8)
-    var written = 0
-    while written < bytes.count {
-        let rc = bytes.withUnsafeBytes { raw -> Int in
-            guard let ptr = raw.baseAddress else { return -1 }
-            return Darwin.write(fd, ptr.advanced(by: written), bytes.count - written)
-        }
-        if rc <= 0 {
-            if rc < 0 && errno == EINTR { continue }
-            throw LocalFileError.writeFailed(path)
-        }
-        written += rc
-    }
-    _ = fsync(fd)
-    _ = close(fd)
-    closed = true
-
-    guard rename(tempPath, path) == 0 else { throw LocalFileError.renameFailed(path) }
-    renamed = true
 }
 
 /// Non-destructively migrates legacy `[hotkeys]`/`[[macros]]` `macros.toml`, `~/.config/owo/hardware.toml` `[macros]`,
@@ -600,26 +485,6 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
     log("reloaded config (profile=\(loaded.config.keypadProfile.rawValue), enabled=\(loaded.config.enabled), keys=\(boundNames))")
 }
 
-func remainingMs(until deadline: DispatchTime) -> Int32 {
-    let now = DispatchTime.now().uptimeNanoseconds
-    let end = deadline.uptimeNanoseconds
-    if now >= end { return 0 }
-    let diffMs = (end - now) / 1_000_000
-    return Int32(min(diffMs, UInt64(Int32.max)))
-}
-
-func waitSocket(_ fd: Int32, events: Int16, until deadline: DispatchTime) -> Bool {
-    var pfd = pollfd(fd: fd, events: events, revents: 0)
-    while true {
-        let timeout = remainingMs(until: deadline)
-        guard timeout > 0 else { return false }
-        let rc = Darwin.poll(&pfd, 1, timeout)
-        if rc > 0 { return (pfd.revents & (events | Int16(POLLHUP))) != 0 && (pfd.revents & Int16(POLLERR | POLLNVAL)) == 0 }
-        if rc < 0 && errno == EINTR { continue }
-        return false
-    }
-}
-
 /// Sends one newline-delimited JSON-RPC 2.0 request to OwO Mux's local `control.sock` within a strict total timeout.
 func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Data? {
     let socketPath = owoMuxSocketPath
@@ -634,22 +499,11 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
     let flags = fcntl(fd, F_GETFL, 0)
     guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return nil }
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(socketPath.utf8CString)
-    let sunPathCapacity = MemoryLayout.size(ofValue: addr.sun_path)
-    guard pathBytes.count <= sunPathCapacity else { return nil }
-    withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-        pathBytes.withUnsafeBytes { src in
-            dst.copyMemory(from: src)
-        }
-    }
-
     let deadline = DispatchTime.now() + .milliseconds(Int(timeoutMs))
-    let connectRC = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-            Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
+    guard let connectRC = withUnixSocketAddress(path: socketPath, { sockPtr, addrLen in
+        Darwin.connect(fd, sockPtr, addrLen)
+    }) else {
+        return nil
     }
     if connectRC != 0 {
         guard errno == EINPROGRESS else { return nil }
@@ -664,22 +518,7 @@ func owoMuxRequest(_ jsonLine: String, timeoutMs: Int32 = owoMuxTimeoutMs) -> Da
         return nil
     }
 
-    let payload = Array((jsonLine + "\n").utf8)
-    var sent = 0
-    while sent < payload.count {
-        let n = payload.withUnsafeBytes { raw -> Int in
-            guard let ptr = raw.baseAddress else { return -1 }
-            return Darwin.write(fd, ptr.advanced(by: sent), payload.count - sent)
-        }
-        if n > 0 {
-            sent += n
-            continue
-        }
-        if n < 0 && errno == EINTR { continue }
-        if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-            guard waitSocket(fd, events: Int16(POLLOUT), until: deadline) else { return nil }
-            continue
-        }
+    guard writeAllBytesNonBlocking(fd: fd, data: Data((jsonLine + "\n").utf8), until: deadline) else {
         return nil
     }
 
@@ -1227,7 +1066,13 @@ func act(_ effect: Effect, _ key: Key, timeoutMs: Int32 = Int32(activeConfig.mux
         }
     case .activate(let app):
         log("\(key): activating \(app)")
-        applescript("tell application id \(quoted(app)) to activate")
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: app).first {
+            if !running.activate() {
+                log("\(key): NSRunningApplication.activate() returned false for \(app)")
+            }
+        } else {
+            log("\(key): no running application for bundle id \(app)")
+        }
     case .nothing(let why):
         log("\(key): nothing, \(why)")
     }

@@ -21,47 +21,7 @@ enum ConfigFileRead: Equatable {
     case unusable(String)
 }
 
-enum LocalFileError: Error, LocalizedError {
-    case symlinkNotAllowed(String)
-    case permissionFailed(String)
-    case writeFailed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .symlinkNotAllowed(let path): return "refusing symlink at \(path)"
-        case .permissionFailed(let path): return "failed to set required permissions on \(path)"
-        case .writeFailed(let path): return "failed to write \(path)"
-        }
-    }
-}
-
 func log(_ line: String) {}
-
-func ensurePrivateDirectory(_ path: String) throws {
-    var st = stat()
-    if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-        throw LocalFileError.symlinkNotAllowed(path)
-    }
-    try FileManager.default.createDirectory(
-        atPath: path,
-        withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700]
-    )
-    guard chmod(path, 0o700) == 0 else {
-        throw LocalFileError.permissionFailed(path)
-    }
-}
-
-func writePrivateFile(_ content: String, to path: String) throws {
-    var st = stat()
-    if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-        throw LocalFileError.symlinkNotAllowed(path)
-    }
-    try content.write(toFile: path, atomically: true, encoding: .utf8)
-    guard chmod(path, 0o600) == 0 else {
-        throw LocalFileError.permissionFailed(path)
-    }
-}
 
 func loadConfigFromDisk(prefetchedToml: ConfigFileRead? = nil) -> (config: MacrosConfig, warning: String?, fileState: ConfigFileRead) {
     if !testUseDiskConfig {

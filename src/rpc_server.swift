@@ -82,48 +82,14 @@ private enum StrictPrivateFileRead {
 
 /// Reads a bounded `0600` user-owned non-symlink regular file without following symlinks.
 private func readStrictPrivateRegularFile(at path: String, displayPath: String) -> StrictPrivateFileRead {
-    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    if fd < 0 {
-        if errno == ENOENT { return .missing }
-        if errno == ELOOP { return .unusable("refusing symlink at \(displayPath)") }
-        return .unusable("couldn't open \(displayPath)")
+    switch readBoundedNoFollowData(at: path, displayPath: displayPath, maxBytes: maxPolicyFileBytes, requirePrivateFile: true) {
+    case .missing:
+        return .missing
+    case .loaded(let data):
+        return .loaded(data)
+    case .unusable(let reason):
+        return .unusable(reason)
     }
-    defer { _ = Darwin.close(fd) }
-
-    var st = stat()
-    guard fstat(fd, &st) == 0 else {
-        return .unusable("couldn't inspect \(displayPath)")
-    }
-    guard (st.st_mode & S_IFMT) == S_IFREG else {
-        return .unusable("\(displayPath) is not a regular file")
-    }
-    guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else {
-        return .unusable("\(displayPath) must be owned by current user with mode 0600")
-    }
-    guard st.st_size >= 0, Int(st.st_size) <= maxPolicyFileBytes else {
-        return .unusable("\(displayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
-    }
-
-    var data = Data()
-    var buf = [UInt8](repeating: 0, count: 4096)
-    while true {
-        let remaining = (maxPolicyFileBytes + 1) - data.count
-        if remaining <= 0 {
-            return .unusable("\(displayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
-        }
-        let n = Darwin.read(fd, &buf, min(buf.count, remaining))
-        if n > 0 {
-            data.append(contentsOf: buf[0..<n])
-            continue
-        }
-        if n == 0 { break }
-        if errno == EINTR { continue }
-        return .unusable("couldn't read \(displayPath)")
-    }
-    guard data.count <= maxPolicyFileBytes else {
-        return .unusable("\(displayPath) exceeds \(maxPolicyFileBytes) byte safety limit")
-    }
-    return .loaded(data)
 }
 
 /// Reads `~/.config/owo/mcp-policy.toml` (or an explicit path in tests) with strict `0600` non-symlink verification for fail-closed policy gating.
@@ -185,8 +151,7 @@ private func checkAutomationPermission(bundleID: String, askUser: Bool) -> Strin
 /// Verifies `path` is a non-symlink `0600` Unix domain socket owned by the current effective UID in a safe owned directory.
 /// When `requirePrivateParent` is `true`, the parent directory must also be `0700` (no group/other bits).
 func isSafeLocalSocket(_ path: String, requirePrivateParent: Bool = false) -> Bool {
-    let sunPathCapacity = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
-    guard path.utf8.count < sunPathCapacity else { return false }
+    guard path.utf8.count <= maxUnixSocketPathBytes else { return false }
     let expectedUid = geteuid()
     let parent = (path as NSString).deletingLastPathComponent
     var parentStat = stat()
@@ -260,39 +225,17 @@ private func isSocketActivelyListening(_ path: String) -> Bool {
     let flags = fcntl(fd, F_GETFL, 0)
     if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(path.utf8CString)
-    let cap = MemoryLayout.size(ofValue: addr.sun_path)
-    guard pathBytes.count <= cap else { return false }
-    withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-        pathBytes.withUnsafeBytes { src in dst.copyMemory(from: src) }
-    }
-    let rc = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-            Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
+    guard let rc = withUnixSocketAddress(path: path, { sockPtr, addrLen in
+        Darwin.connect(fd, sockPtr, addrLen)
+    }) else {
+        return false
     }
     return rc == 0 || errno == EINPROGRESS
 }
 
 /// Writes all bytes of `data` to `fd`, retrying on `EINTR`.
 private func writeAllBytes(fd: Int32, data: Data) -> Bool {
-    let bytes = Array(data)
-    var sent = 0
-    while sent < bytes.count {
-        let rc = bytes.withUnsafeBytes { raw -> Int in
-            guard let ptr = raw.baseAddress else { return -1 }
-            return Darwin.write(fd, ptr.advanced(by: sent), bytes.count - sent)
-        }
-        if rc > 0 {
-            sent += rc
-            continue
-        }
-        if rc < 0 && errno == EINTR { continue }
-        return false
-    }
-    return true
+    writeAllBytesBlocking(fd: fd, data: data)
 }
 
 /// Returns whether a regular non-symlink staged approval card file has expired (`expires_at_secs <= nowEpochSecs`).
@@ -411,50 +354,7 @@ func consumeOnDiskApprovalToken(_ request: ApprovalVerificationRequest) -> Appro
 
 /// Atomically writes `data` to `path` at mode `0600`, refusing symlinks at both parent and target.
 private func writePrivateRawBytes(_ data: Data, to path: String) throws {
-    let parent = (path as NSString).deletingLastPathComponent
-    try ensurePrivateDirectory(parent)
-    var st = stat()
-    if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-        throw LocalFileError.symlinkNotAllowed(path)
-    }
-
-    var template = Array((parent + "/.owo-bak.XXXXXX").utf8CString)
-    let fd = template.withUnsafeMutableBufferPointer { buf -> Int32 in
-        guard let base = buf.baseAddress else { return -1 }
-        return mkstemp(base)
-    }
-    guard fd >= 0 else { throw LocalFileError.writeFailed(path) }
-
-    let tempPath = template.withUnsafeBufferPointer { buf -> String in
-        guard let base = buf.baseAddress else { return "" }
-        return String(cString: base)
-    }
-    var closed = false
-    var renamed = false
-    defer {
-        if !closed { _ = Darwin.close(fd) }
-        if !renamed, !tempPath.isEmpty { _ = unlink(tempPath) }
-    }
-
-    guard fchmod(fd, 0o600) == 0 else { throw LocalFileError.writeFailed(path) }
-    var written = 0
-    while written < data.count {
-        let rc = data.withUnsafeBytes { raw -> Int in
-            guard let ptr = raw.baseAddress else { return -1 }
-            return Darwin.write(fd, ptr.advanced(by: written), data.count - written)
-        }
-        if rc <= 0 {
-            if rc < 0 && errno == EINTR { continue }
-            throw LocalFileError.writeFailed(path)
-        }
-        written += rc
-    }
-    _ = fsync(fd)
-    _ = Darwin.close(fd)
-    closed = true
-
-    guard rename(tempPath, path) == 0 else { throw LocalFileError.writeFailed(path) }
-    renamed = true
+    try writePrivateAtomicBytes(data, to: path, tempPrefix: ".owo-bak")
 }
 
 /// Atomically backs up an existing regular `macros.toml` at mode `0600` (refusing symlinks at source, parent, and backup targets),
@@ -499,36 +399,15 @@ func repairMacrosConfigAtPath(
 
     var backupDisplayPath: String? = nil
     if srcExists {
-        let fd = Darwin.open(macrosFilePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            return .failure(MacrosRepairError(message: "couldn't open \(macrosDisplayPath) for backup (errno \(errno))"))
-        }
-        defer { _ = Darwin.close(fd) }
-
-        var fdStat = stat()
-        guard fstat(fd, &fdStat) == 0, (fdStat.st_mode & S_IFMT) == S_IFREG else {
-            return .failure(MacrosRepairError(message: "\(macrosDisplayPath) is not a regular file"))
-        }
         let maxBackupBytes = 1_048_576
-        guard fdStat.st_size >= 0, Int(fdStat.st_size) <= maxBackupBytes else {
-            return .failure(MacrosRepairError(message: "\(macrosDisplayPath) exceeds the \(maxBackupBytes) byte backup safety limit"))
-        }
-
-        var existingData = Data()
-        var buf = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let remaining = (maxBackupBytes + 1) - existingData.count
-            if remaining <= 0 {
-                return .failure(MacrosRepairError(message: "\(macrosDisplayPath) exceeds the \(maxBackupBytes) byte backup safety limit"))
-            }
-            let n = Darwin.read(fd, &buf, min(buf.count, remaining))
-            if n > 0 {
-                existingData.append(contentsOf: buf[0..<n])
-                continue
-            }
-            if n == 0 { break }
-            if errno == EINTR { continue }
-            return .failure(MacrosRepairError(message: "couldn't read \(macrosDisplayPath) for backup (errno \(errno))"))
+        let existingData: Data
+        switch readBoundedNoFollowData(at: macrosFilePath, displayPath: macrosDisplayPath, maxBytes: maxBackupBytes) {
+        case .loaded(let data):
+            existingData = data
+        case .missing:
+            return .failure(MacrosRepairError(message: "couldn't open \(macrosDisplayPath) for backup"))
+        case .unusable(let reason):
+            return .failure(MacrosRepairError(message: reason))
         }
 
         let baseFilename = (macrosFilePath as NSString).lastPathComponent
@@ -681,27 +560,18 @@ final class ControlSocketServer {
         }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8CString)
-        let cap = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count <= cap else {
-            _ = Darwin.close(fd)
-            return false
-        }
-        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-            pathBytes.withUnsafeBytes { src in dst.copyMemory(from: src) }
-        }
-
         umaskBindLock.lock()
         let prevMask = umask(0o077)
-        let bindRc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
+        let bindRc = withUnixSocketAddress(path: socketPath) { sockPtr, addrLen in
+            Darwin.bind(fd, sockPtr, addrLen)
         }
         _ = umask(prevMask)
         umaskBindLock.unlock()
+
+        guard let bindRc else {
+            _ = Darwin.close(fd)
+            return false
+        }
 
         guard bindRc == 0 else {
             log("control.sock bind() failed (errno \(errno))")
@@ -794,13 +664,8 @@ final class ControlSocketServer {
     private func handleClient(fd: Int32) {
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: rpcClientTimeoutSecs, tv_usec: 0)
-        _ = withUnsafePointer(to: &timeout) { ptr in
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
-        }
-        _ = withUnsafePointer(to: &timeout) { ptr in
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
-        }
+        setSocketTimeout(fd, option: SO_RCVTIMEO, seconds: rpcClientTimeoutSecs)
+        setSocketTimeout(fd, option: SO_SNDTIMEO, seconds: rpcClientTimeoutSecs)
 
         // Authenticate peer via getpeereid() + LOCAL_PEERPID + LOCAL_PEERTOKEN BEFORE reading any bytes.
         let peer: VerifiedRpcPeer
