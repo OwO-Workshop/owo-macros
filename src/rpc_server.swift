@@ -1,6 +1,6 @@
 // Local 0600 AF_UNIX Service RPC v1 server for OwO Macros (`~/Library/Application Support/owo/macros/control.sock`).
 // Authenticates every connection via getpeereid() + LOCAL_PEERTOKEN before reading any bytes,
-// executes in-process TCC permission prompts, and stages prompt-user Micro-Approval Cards for mutations/execution.
+// executes in-process TCC permission prompts, and enforces opt-in prompt-user Micro-Approval Cards.
 import AppKit
 import ApplicationServices
 import Carbon
@@ -12,11 +12,11 @@ private let rpcClientTimeoutSecs = 5
 private let maxConcurrentRpcClients = 16
 private let maxPolicyFileBytes = 65_536
 
-let owoAppSupportFolder = NSString(string: "~/Library/Application Support/owo").expandingTildeInPath
-let owoApprovalsFolder = owoAppSupportFolder + "/approvals"
-let macrosRuntimeFolder = owoAppSupportFolder + "/macros"
-let macrosControlSocketPath = macrosRuntimeFolder + "/control.sock"
-private let legacyMacrosApprovalsFolder = macrosRuntimeFolder + "/approvals"
+var owoAppSupportFolder = NSString(string: "~/Library/Application Support/owo").expandingTildeInPath
+var owoApprovalsFolder: String { owoAppSupportFolder + "/approvals" }
+var macrosRuntimeFolder: String { owoAppSupportFolder + "/macros" }
+var macrosControlSocketPath: String { macrosRuntimeFolder + "/control.sock" }
+private var legacyMacrosApprovalsFolder: String { macrosRuntimeFolder + "/approvals" }
 let mcpPolicyFile = owoFolder + "/mcp-policy.toml"
 
 /// Verified peer credentials from a connected macOS `AF_UNIX` stream socket.
@@ -127,7 +127,7 @@ private func readStrictPrivateRegularFile(at path: String, displayPath: String) 
 }
 
 /// Reads `~/.config/owo/mcp-policy.toml` (or an explicit path in tests) with strict `0600` non-symlink verification for fail-closed policy gating.
-func readStrictMcpPolicySource(at path: String = mcpPolicyFile) -> McpPolicySource {
+private func readStrictMcpPolicySource(at path: String) -> McpPolicySource {
     let parent = (path as NSString).deletingLastPathComponent
     var parentStat = stat()
     if lstat(parent, &parentStat) != 0 {

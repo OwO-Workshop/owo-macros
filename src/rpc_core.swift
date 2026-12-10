@@ -1231,7 +1231,7 @@ private func extractApprovalToken(
     return (.present(tokenStr), cleanArgs)
 }
 
-/// Dispatches `tools/call` for the 11 `owo_macros_*` tools under fail-closed `mcp-policy.toml` gating.
+/// Dispatches `tools/call` for the 11 `owo_macros_*` tools under `mcp-policy.toml` gating (default-open `allow` with opt-in restrictions).
 private func dispatchToolCall(
     request: RpcRequest,
     snapshot: RpcRuntimeSnapshot,
