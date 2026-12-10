@@ -1,5 +1,8 @@
 {
   "schema_version": 1,
+  "protocol_version": "2.0.0",
+  "min_protocol_version": "2.0.0",
+  "spec_version": "2.0.0",
   "service_id": "macros",
   "display_name": "OwO Macros",
   "binary_path": "Contents/MacOS/OwOMacros",

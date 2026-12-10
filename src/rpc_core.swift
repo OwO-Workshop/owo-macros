@@ -5,6 +5,7 @@ import Foundation
 
 /// OwO Service RPC protocol version (matches `owo-ipc::SERVICE_RPC_VERSION`).
 let serviceRpcVersion = 1
+let serviceRpcProtocolSemver = "1.0.0"
 
 /// Strict maximum NDJSON frame size in bytes (1 MiB, matching `owo-ipc::MAX_FRAME_BYTES`).
 let maxRpcFrameBytes = 1_048_576
@@ -856,6 +857,7 @@ func describeMacrosService(version: String) -> [String: Any] {
         "service": macrosServiceName,
         "version": version,
         "protocol_version": serviceRpcVersion,
+        "protocol_semver": serviceRpcProtocolSemver,
         "tools": tools,
     ]
 }
@@ -872,6 +874,7 @@ struct RpcRuntimeSnapshot {
     var policy: MacrosMcpPolicy
     var accessibilityGranted: Bool
     var automationPermissions: [String: String]
+    var negotiatedProtocolSemver: String? = nil
 }
 
 /// Concept C Micro-Approval Card staged for human confirmation in `owo ui approve`.

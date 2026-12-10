@@ -2,15 +2,156 @@
 // Foundation-only: zero disk, socket, clock, or AppKit I/O so tests/tests.swift exercises every branch directly.
 import Foundation
 
-/// Canonical `owo-ctl/v1` protocol constants per `.owo-spec/protocols/owo-ctl/v1/SPEC.md`.
+/// Canonical `owo-ctl` SemVer 2.0.0 protocol constants per `.owo-spec/protocols/owo-ctl/v1/SPEC.md`.
 let owoCtlProtocolName = "owo-ctl"
-let owoCtlProtocolVersion = 1
-let owoCtlMinVersion = 1
+let owoCtlProtocolSemver = "2.0.0"
+let owoCtlMinProtocolSemver = "2.0.0"
+let owoCtlSpecVersion = "2.0.0"
+let owoCtlProtocolVersion = owoCtlProtocolSemver
+let owoCtlMinProtocolVersion = owoCtlMinProtocolSemver
 let owoCtlMaxFrameBytes = 262_144
 let owoCtlMaxEventPayloadBytes = 4_096
 let owoCtlMaxJsonDepth = 64
 let owoCtlDefaultHeartbeatSecs = 15
 let owoCtlCapabilities = ["global-hotkeys", "mux-hop", "macros", "mcp-rpc"]
+
+/// Strict SemVer 2.0.0 `MAJOR.MINOR.PATCH` wire protocol version (`u16` components, ASCII digits, no leading zeros).
+struct OwoCtlSemVer: Equatable, Comparable, CustomStringConvertible {
+    let major: UInt16
+    let minor: UInt16
+    let patch: UInt16
+
+    var description: String {
+        "\(major).\(minor).\(patch)"
+    }
+
+    static func < (lhs: OwoCtlSemVer, rhs: OwoCtlSemVer) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        return lhs.patch < rhs.patch
+    }
+
+    /// Parses a strict `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$` string (max 32 UTF-8 bytes).
+    static func parse(_ raw: String) -> OwoCtlSemVer? {
+        guard !raw.isEmpty, raw.utf8.count <= 32 else { return nil }
+        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        guard let major = parseComponent(parts[0]),
+              let minor = parseComponent(parts[1]),
+              let patch = parseComponent(parts[2]) else {
+            return nil
+        }
+        return OwoCtlSemVer(major: major, minor: minor, patch: patch)
+    }
+
+    private static func parseComponent(_ sub: Substring) -> UInt16? {
+        let bytes = sub.utf8
+        guard !bytes.isEmpty else { return nil }
+        for b in bytes where b < UInt8(ascii: "0") || b > UInt8(ascii: "9") {
+            return nil
+        }
+        if bytes.count > 1 && bytes.first == UInt8(ascii: "0") {
+            return nil
+        }
+        return UInt16(sub)
+    }
+}
+
+/// Fleet protocol compatibility verdict (`hello.schema.json#/$defs/protocolCompat`).
+enum OwoCtlProtocolCompat: String, Equatable, CaseIterable {
+    case current
+    case minorBehind = "minor_behind"
+    case minorAhead = "minor_ahead"
+    case legacyV1 = "legacy_v1"
+    case incompatible
+    case unknown
+}
+
+/// Verified outcome of a SemVer 2.0.0 `hello` handshake negotiation.
+struct NegotiatedOwoCtlVersion: Equatable {
+    let negotiatedSemver: OwoCtlSemVer
+    let serverSemver: OwoCtlSemVer
+    let serverMinSemver: OwoCtlSemVer
+    let compat: OwoCtlProtocolCompat
+}
+
+/// Fail-closed error returned by `negotiateOwoCtlHelloResult`.
+enum OwoCtlVersionError: Error, Equatable {
+    case invalidFormat(String)
+    case unsupportedVersion(String)
+
+    var message: String {
+        switch self {
+        case .invalidFormat(let msg), .unsupportedVersion(let msg):
+            return msg
+        }
+    }
+}
+
+/// Pure SemVer 2.0.0 `hello` result negotiator matching `owo-ctl/src/client.rs` and `version.rs`.
+func negotiateOwoCtlHelloResult(
+    _ helloResult: [String: Any],
+    clientSemver: String = owoCtlProtocolSemver,
+    minSemver: String = owoCtlMinProtocolSemver
+) -> Result<NegotiatedOwoCtlVersion, OwoCtlVersionError> {
+    guard let client = OwoCtlSemVer.parse(clientSemver),
+          let clientMin = OwoCtlSemVer.parse(minSemver),
+          clientMin <= client else {
+        return .failure(.invalidFormat("invalid client SemVer range \(minSemver)..\(clientSemver)"))
+    }
+    guard (helloResult["protocol"] as? String) == owoCtlProtocolName else {
+        return .failure(.invalidFormat("hello result protocol must be '\(owoCtlProtocolName)'"))
+    }
+    guard let negotiatedRaw = helloResult["negotiated_protocol_version"] as? String,
+          let negotiated = OwoCtlSemVer.parse(negotiatedRaw) else {
+        return .failure(.invalidFormat("hello result negotiated_protocol_version is missing or malformed"))
+    }
+    guard let serverRaw = helloResult["server_protocol_version"] as? String,
+          let server = OwoCtlSemVer.parse(serverRaw) else {
+        return .failure(.invalidFormat("hello result server_protocol_version is missing or malformed"))
+    }
+    guard let serverMinRaw = helloResult["server_min_protocol_version"] as? String,
+          let serverMin = OwoCtlSemVer.parse(serverMinRaw),
+          serverMin <= server else {
+        return .failure(.invalidFormat("hello result server_min_protocol_version is missing or malformed"))
+    }
+    if let rawCompat = helloResult["protocol_compat"] {
+        guard let compatStr = rawCompat as? String,
+              let parsedCompat = OwoCtlProtocolCompat(rawValue: compatStr) else {
+            return .failure(.invalidFormat("hello result protocol_compat is invalid"))
+        }
+        if parsedCompat == .incompatible {
+            return .failure(.unsupportedVersion("server reported incompatible protocol_compat (server=\(server), client=\(client))"))
+        }
+    }
+    guard negotiated.major == client.major, server.major == client.major else {
+        return .failure(.unsupportedVersion("major version mismatch (client=\(client), server=\(server), negotiated=\(negotiated))"))
+    }
+    let expected = min(client, server)
+    let floor = max(clientMin, serverMin)
+    guard expected >= floor,
+          negotiated >= clientMin,
+          negotiated <= client,
+          negotiated >= serverMin,
+          negotiated <= server,
+          negotiated == expected else {
+        return .failure(.unsupportedVersion("negotiated version \(negotiated) outside supported bounds (client=\(clientMin)..\(client), server=\(serverMin)..\(server))"))
+    }
+    let compat: OwoCtlProtocolCompat
+    if client.minor == server.minor {
+        compat = .current
+    } else if client.minor < server.minor {
+        compat = .minorBehind
+    } else {
+        compat = .minorAhead
+    }
+    return .success(NegotiatedOwoCtlVersion(
+        negotiatedSemver: negotiated,
+        serverSemver: server,
+        serverMinSemver: serverMin,
+        compat: compat
+    ))
+}
 
 private let owoCtlErrorCodes: Set<String> = [
     "INVALID_FRAME",
@@ -156,6 +297,10 @@ private func isValidStateKey(_ value: String) -> Bool {
 
 private func isValidSurfacePath(_ value: String) -> Bool {
     value.count <= 64 && matchesAsciiRegex(value, pattern: "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$")
+}
+
+private func isValidCapability(_ value: String) -> Bool {
+    matchesAsciiRegex(value, pattern: "^[a-z][a-z0-9_.-]{1,63}$")
 }
 
 /// Decodes and validates a 4-byte `u32 BE` frame length header before any payload allocation.
@@ -395,6 +540,58 @@ private func validateOwoCtlErrorObject(_ errObj: [String: Any]) -> Result<Void, 
 
 private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -> Result<Void, OwoCtlFrameError> {
     switch method {
+    case "hello":
+        guard (params["protocol"] as? String) == owoCtlProtocolName else {
+            return .failure(.schemaViolation("hello protocol must be '\(owoCtlProtocolName)'"))
+        }
+        guard let verStr = params["protocol_version"] as? String,
+              let ver = OwoCtlSemVer.parse(verStr) else {
+            return .failure(.schemaViolation("hello protocol_version must be a strict SemVer MAJOR.MINOR.PATCH string"))
+        }
+        guard let minStr = params["min_protocol_version"] as? String,
+              let minVer = OwoCtlSemVer.parse(minStr) else {
+            return .failure(.schemaViolation("hello min_protocol_version must be a strict SemVer MAJOR.MINOR.PATCH string"))
+        }
+        guard minVer <= ver else {
+            return .failure(.schemaViolation("hello min_protocol_version must be <= protocol_version"))
+        }
+        if let rawSpec = params["spec_version"] {
+            guard let spec = rawSpec as? String, !spec.isEmpty, spec.count <= 64 else {
+                return .failure(.schemaViolation("hello spec_version must be 1..64 chars"))
+            }
+        }
+        if let rawMaxFrame = params["max_frame_bytes"] {
+            guard let maxFrame = jsonStrictInt64(rawMaxFrame), maxFrame >= 4096, maxFrame <= Int64(owoCtlMaxFrameBytes) else {
+                return .failure(.schemaViolation("hello max_frame_bytes must be 4096..\(owoCtlMaxFrameBytes)"))
+            }
+        }
+        guard let role = params["role"] as? String, (role == "product" || role == "client") else {
+            return .failure(.schemaViolation("hello role must be 'product' or 'client'"))
+        }
+        guard let client = params["client"] as? [String: Any] else {
+            return .failure(.schemaViolation("hello client must be a JSON object"))
+        }
+        guard let clientVer = client["version"] as? String, !clientVer.isEmpty, clientVer.count <= 64 else {
+            return .failure(.schemaViolation("hello client.version must be 1..64 chars"))
+        }
+        guard let pid = jsonStrictInt64(client["pid"]), pid >= 1 else {
+            return .failure(.schemaViolation("hello client.pid must be >= 1"))
+        }
+        guard let instanceId = client["instance_id"] as? String, !instanceId.isEmpty, instanceId.count <= 128 else {
+            return .failure(.schemaViolation("hello client.instance_id must be 1..128 chars"))
+        }
+        if let rawSid = client["service_id"] {
+            guard let sid = rawSid as? String, isValidServiceId(sid) else {
+                return .failure(.schemaViolation("hello client.service_id is invalid"))
+            }
+        }
+        if let rawCaps = params["capabilities"] {
+            guard let caps = rawCaps as? [String], caps.count <= 64, caps.allSatisfy(isValidCapability) else {
+                return .failure(.schemaViolation("hello capabilities must be an array of <= 64 valid capability strings"))
+            }
+        }
+        return .success(())
+
     case "register":
         guard let sid = params["service_id"] as? String, isValidServiceId(sid) else {
             return .failure(.schemaViolation("register service_id is invalid"))
@@ -549,6 +746,10 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
         return .success(())
 
     case "command.invoke":
+        let allowedInvokeKeys: Set<String> = ["command", "arguments", "timeout_ms", "approval_token"]
+        for key in params.keys where !allowedInvokeKeys.contains(key) {
+            return .failure(.schemaViolation("command.invoke has unknown field '\(key)'"))
+        }
         guard let cmd = params["command"] as? String, isValidCommandName(cmd) else {
             return .failure(.schemaViolation("command.invoke command must be namespaced <service>.<action>"))
         }
@@ -618,6 +819,33 @@ private func validateOwoCtlMethodParams(method: String, params: [String: Any]) -
 }
 
 private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void, OwoCtlFrameError> {
+    let isHelloResult = result["protocol"] != nil
+        || result["negotiated_protocol_version"] != nil
+        || result["server_protocol_version"] != nil
+        || result["server_min_protocol_version"] != nil
+    if isHelloResult {
+        guard (result["protocol"] as? String) == owoCtlProtocolName else {
+            return .failure(.schemaViolation("hello result protocol must be '\(owoCtlProtocolName)'"))
+        }
+        guard let negStr = result["negotiated_protocol_version"] as? String,
+              OwoCtlSemVer.parse(negStr) != nil else {
+            return .failure(.schemaViolation("hello result negotiated_protocol_version must be a strict SemVer string"))
+        }
+        guard let srvStr = result["server_protocol_version"] as? String,
+              let srv = OwoCtlSemVer.parse(srvStr) else {
+            return .failure(.schemaViolation("hello result server_protocol_version must be a strict SemVer string"))
+        }
+        guard let minStr = result["server_min_protocol_version"] as? String,
+              let srvMin = OwoCtlSemVer.parse(minStr),
+              srvMin <= srv else {
+            return .failure(.schemaViolation("hello result server_min_protocol_version must be a valid SemVer <= server_protocol_version"))
+        }
+        if let rawCompat = result["protocol_compat"] {
+            guard let compatStr = rawCompat as? String, OwoCtlProtocolCompat(rawValue: compatStr) != nil else {
+                return .failure(.schemaViolation("hello result protocol_compat is invalid"))
+            }
+        }
+    }
     if let diffs = result["diffs"] as? [[String: Any]] {
         for diff in diffs {
             if let sha = diff["sha256"] as? String, !isValidHex64(sha) {
@@ -636,8 +864,8 @@ private func validateOwoCtlResultPayload(_ result: [String: Any]) -> Result<Void
             guard let abilities = prod["abilities"] as? [String: Any],
                   let commands = abilities["commands"] as? [[String: Any]] else { continue }
             for cmd in commands {
-                if Set(cmd.keys) != allowedCmdKeys {
-                    return .failure(.schemaViolation("CommandSpec has missing or unknown fields"))
+                if !allowedCmdKeys.isSubset(of: Set(cmd.keys)) {
+                    return .failure(.schemaViolation("CommandSpec is missing required fields"))
                 }
                 guard let name = cmd["name"] as? String, isValidCommandName(name) else {
                     return .failure(.schemaViolation("CommandSpec.name is invalid"))
@@ -769,12 +997,15 @@ private func macrosCommandOutputSchema(for commandName: String) -> [String: Any]
     case "macros.version":
         return [
             "type": "object",
-            "required": ["service", "version", "bundle_id", "protocol"],
+            "required": ["service", "version", "bundle_id", "protocol", "protocol_semver", "min_protocol_semver"],
             "properties": [
                 "service": ["type": "string"],
                 "version": ["type": "string"],
                 "bundle_id": ["type": "string"],
                 "protocol": ["type": "string"],
+                "protocol_semver": ["type": "string"],
+                "min_protocol_semver": ["type": "string"],
+                "negotiated_protocol_semver": ["type": "string"],
             ],
         ]
     case "macros.health":
@@ -881,8 +1112,9 @@ func buildOwoCtlHelloEnvelope(
         "method": "hello",
         "params": [
             "protocol": owoCtlProtocolName,
-            "protocol_version": owoCtlProtocolVersion,
-            "min_version": owoCtlMinVersion,
+            "protocol_version": owoCtlProtocolSemver,
+            "min_protocol_version": owoCtlMinProtocolSemver,
+            "spec_version": owoCtlSpecVersion,
             "max_frame_bytes": owoCtlMaxFrameBytes,
             "role": "product",
             "client": [
@@ -1562,16 +1794,22 @@ private func dispatchOwoCtlCommandInvoke(
                 sideEffect: .none
             )
         }
+        var output: [String: Any] = [
+            "service": macrosServiceName,
+            "version": snapshot.version,
+            "bundle_id": macrosBundleIdentifier,
+            "protocol": "\(owoCtlProtocolName)/\(owoCtlProtocolSemver)",
+            "protocol_semver": owoCtlProtocolSemver,
+            "min_protocol_semver": owoCtlMinProtocolSemver,
+        ]
+        if let negotiated = snapshot.negotiatedProtocolSemver {
+            output["negotiated_protocol_semver"] = negotiated
+        }
         return OwoCtlInboundOutcome(
             replyEnvelope: ctlOkRes(id: id, result: [
                 "command": command,
                 "service_id": macrosServiceName,
-                "output": [
-                    "service": macrosServiceName,
-                    "version": snapshot.version,
-                    "bundle_id": macrosBundleIdentifier,
-                    "protocol": "owo-ctl/v1",
-                ],
+                "output": output,
             ]),
             sideEffect: .none
         )
