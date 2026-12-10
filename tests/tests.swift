@@ -2802,8 +2802,8 @@ enum Tests {
         expect("owo-component.json config_file matches <service_id>.toml",
                manifest["config_file"] as? String, "\(macrosServiceName).toml")
 
-        expect("owo-component.json config_schema_path targets schemas/macros.schema.json",
-               manifest["config_schema_path"] as? String, "schemas/macros.schema.json")
+        expect("owo-component.json config_schema_path targets schemas/v1/macros.schema.json",
+               manifest["config_schema_path"] as? String, "schemas/v1/macros.schema.json")
 
         expect("owo-component.json default_policy_tier is default-open allow",
                manifest["default_policy_tier"] as? String, "allow")
@@ -2820,12 +2820,15 @@ enum Tests {
             expect("owo-component.json ui_surface.description is non-empty",
                    !desc.isEmpty && desc.count <= 256, true)
             let bundleDir = uiSurface["bundle_dir"] as? String ?? ""
-            expect("owo-component.json ui_surface.bundle_dir is non-empty without traversal",
-                   !bundleDir.isEmpty && !bundleDir.split(separator: "/").contains(".."), true)
+            expect("owo-component.json ui_surface.bundle_dir is ui",
+                   bundleDir, "ui")
             if let rawIcon = uiSurface["icon"] {
                 let icon = rawIcon as? String ?? ""
-                expect("owo-component.json ui_surface.icon is non-empty string without traversal",
-                       !icon.isEmpty && !icon.split(separator: "/").contains(".."), true)
+                expect("owo-component.json ui_surface.icon is /icons/owo-macros.svg",
+                       icon, "/icons/owo-macros.svg")
+            } else {
+                failed += 1
+                print("FAIL  owo-component.json ui_surface missing icon")
             }
             if let abilitiesSurfaces = buildMacrosAbilityManifest()["surfaces"] as? [[String: Any]],
                let primarySurface = abilitiesSurfaces.first {

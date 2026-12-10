@@ -1,0 +1,361 @@
+/* OwO Macros component surface stylesheet.
+ * Styled exclusively with Wave 0 tokens.css, themes.css, and owo-ui.css custom properties. */
+
+.is-hidden {
+  display: none !important;
+}
+
+.owo-main {
+  max-width: 980px;
+  width: 100%;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+.owo-card {
+  min-width: 0;
+}
+
+.owo-card-header {
+  flex-wrap: wrap;
+  gap: var(--owo-space-3, 12px);
+}
+
+.owo-card-header h2 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.3;
+}
+
+.owo-card-header p {
+  margin: 4px 0 0;
+  font-size: 0.85rem;
+}
+
+.owo-btn-action {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 6px 12px;
+}
+
+.owo-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 2px 7px;
+  border-radius: var(--owo-radius-sm, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  border-bottom: 3px solid var(--owo-keycap-skirt, var(--owo-border-subtle));
+  background: var(--owo-bg-surface-active);
+  color: var(--owo-text-primary);
+  font-family: var(--owo-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+}
+
+.owo-keypad-grid {
+  display: grid;
+  gap: var(--owo-space-3, 12px);
+  width: 100%;
+  min-width: 0;
+}
+
+.owo-keypad-grid--pad {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.owo-keypad-grid--uwu {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.owo-keypad-grid--custom {
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+}
+
+.owo-keycap-tile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2, 8px);
+  padding: var(--owo-space-3, 12px);
+  border-radius: var(--owo-radius-md, 10px);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  min-height: 92px;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.owo-keycap-tile:hover {
+  border-color: var(--owo-accent-primary);
+  background: var(--owo-bg-surface-hover);
+}
+
+.owo-keycap-tile:focus-visible {
+  outline: 2px solid var(--owo-accent-primary);
+  outline-offset: 2px;
+}
+
+.owo-keycap-tile.is-selected {
+  border-color: var(--owo-accent-primary);
+  background: var(--owo-bg-surface-active);
+  box-shadow: inset 0 0 0 1px var(--owo-accent-primary);
+}
+
+.owo-keycap-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  min-width: 0;
+}
+
+.owo-keycap-slot {
+  font-size: 0.78rem;
+  color: var(--owo-text-muted);
+}
+
+.owo-keycap-label {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--owo-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.owo-keycap-preview {
+  font-size: 0.78rem;
+  color: var(--owo-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.owo-keycap-tile-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  margin-top: auto;
+}
+
+.owo-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--owo-radius-sm, 6px);
+  border: 1px solid var(--owo-border-subtle);
+  font-family: var(--owo-font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--owo-accent-text);
+  background: var(--owo-bg-panel);
+}
+
+.owo-kind-tag--empty {
+  color: var(--owo-text-muted);
+}
+
+.owo-inactive-disclosure {
+  border: 1px dashed var(--owo-border-subtle);
+  border-radius: var(--owo-radius-md, 10px);
+  padding: var(--owo-space-2, 8px) var(--owo-space-3, 12px);
+}
+
+.owo-inactive-disclosure summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  color: var(--owo-text-secondary);
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+}
+
+.owo-inactive-list {
+  list-style: none;
+  margin: var(--owo-space-2, 8px) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.owo-inactive-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  font-size: 0.82rem;
+  padding: 4px 0;
+  border-top: 1px solid var(--owo-border-subtle);
+  min-width: 0;
+}
+
+.owo-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  flex-wrap: wrap;
+}
+
+.owo-argv-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2, 8px);
+}
+
+.owo-argv-row {
+  display: flex;
+  align-items: center;
+  gap: var(--owo-space-2, 8px);
+  min-width: 0;
+}
+
+.owo-argv-row .owo-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.owo-note {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+}
+
+.owo-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--owo-space-2, 8px);
+}
+
+.owo-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--owo-space-4, 16px);
+}
+
+.owo-toggle-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--owo-space-2, 8px);
+  font-size: 0.88rem;
+  min-height: 32px;
+  cursor: pointer;
+}
+
+.owo-collision-row {
+  margin-top: 6px;
+}
+
+.owo-terminal-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-2, 8px);
+}
+
+.owo-terminal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--owo-space-2, 8px);
+  padding: var(--owo-space-2, 8px) var(--owo-space-3, 12px);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-sm, 6px);
+  background: var(--owo-bg-surface);
+  flex-wrap: wrap;
+}
+
+.owo-terminal-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--owo-space-2, 8px);
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.owo-terminal-order-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.owo-perm-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--owo-space-3, 12px);
+}
+
+.owo-perm-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--owo-space-3, 12px);
+  padding: var(--owo-space-3, 12px);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-md, 10px);
+  background: var(--owo-bg-surface);
+  flex-wrap: wrap;
+}
+
+.owo-perm-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.owo-perm-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--owo-space-2, 8px);
+}
+
+.owo-auto-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+@media (max-width: 700px) {
+  .owo-shell--no-sidebar {
+    grid-template-rows: auto 1fr;
+  }
+
+  .owo-topbar {
+    height: auto;
+    min-height: 52px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .owo-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .owo-keypad-grid--uwu {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .owo-keypad-grid--pad,
+  .owo-keypad-grid--uwu {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

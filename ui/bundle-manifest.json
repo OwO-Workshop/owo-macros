@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "surface": "macros",
+  "version": "0.1.0",
+  "entry": "index.html",
+  "files": {
+    "app.css": {
+      "sha256": "05fb2d08275ec34ae190fe8b2c7bdb5b943de618bcefb088c8b5287a6b8a64be",
+      "bytes": 7030
+    },
+    "app.js": {
+      "sha256": "3f23e4eefba9e6ed85eb5c1018fff75d8d681de2b65328147cbc6abda0182280",
+      "bytes": 29042
+    },
+    "index.html": {
+      "sha256": "a947eae33a4ff2678c95b1315349fcbfa2ab8afbd75076d6bb266e51a9e8a038",
+      "bytes": 10569
+    },
+    "macros_core.js": {
+      "sha256": "1ae6bf836602cae02b29b4861ce50f4e359a97224de881b488863ff573f4046d",
+      "bytes": 11202
+    }
+  }
+}
