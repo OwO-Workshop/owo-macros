@@ -409,11 +409,204 @@ func consumeOnDiskApprovalToken(_ request: ApprovalVerificationRequest) -> Appro
     return .approved
 }
 
+/// Atomically writes `data` to `path` at mode `0600`, refusing symlinks at both parent and target.
+private func writePrivateRawBytes(_ data: Data, to path: String) throws {
+    let parent = (path as NSString).deletingLastPathComponent
+    try ensurePrivateDirectory(parent)
+    var st = stat()
+    if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+        throw LocalFileError.symlinkNotAllowed(path)
+    }
+
+    var template = Array((parent + "/.owo-bak.XXXXXX").utf8CString)
+    let fd = template.withUnsafeMutableBufferPointer { buf -> Int32 in
+        guard let base = buf.baseAddress else { return -1 }
+        return mkstemp(base)
+    }
+    guard fd >= 0 else { throw LocalFileError.writeFailed(path) }
+
+    let tempPath = template.withUnsafeBufferPointer { buf -> String in
+        guard let base = buf.baseAddress else { return "" }
+        return String(cString: base)
+    }
+    var closed = false
+    var renamed = false
+    defer {
+        if !closed { _ = Darwin.close(fd) }
+        if !renamed, !tempPath.isEmpty { _ = unlink(tempPath) }
+    }
+
+    guard fchmod(fd, 0o600) == 0 else { throw LocalFileError.writeFailed(path) }
+    var written = 0
+    while written < data.count {
+        let rc = data.withUnsafeBytes { raw -> Int in
+            guard let ptr = raw.baseAddress else { return -1 }
+            return Darwin.write(fd, ptr.advanced(by: written), data.count - written)
+        }
+        if rc <= 0 {
+            if rc < 0 && errno == EINTR { continue }
+            throw LocalFileError.writeFailed(path)
+        }
+        written += rc
+    }
+    _ = fsync(fd)
+    _ = Darwin.close(fd)
+    closed = true
+
+    guard rename(tempPath, path) == 0 else { throw LocalFileError.writeFailed(path) }
+    renamed = true
+}
+
+/// Atomically backs up an existing regular `macros.toml` at mode `0600` (refusing symlinks at source, parent, and backup targets),
+/// writes `replacementToml` atomically at mode `0600`, and invokes `reload`.
+func repairMacrosConfigAtPath(
+    macrosFilePath: String = macrosFile,
+    replacementToml: String,
+    nowEpochSecs: UInt64,
+    reload: () -> Void
+) -> Result<MacrosRepairOutcome, MacrosRepairError> {
+    let parent = (macrosFilePath as NSString).deletingLastPathComponent
+    do {
+        try ensurePrivateDirectory(parent)
+    } catch {
+        return .failure(MacrosRepairError(message: error.localizedDescription))
+    }
+
+    var parentStat = stat()
+    guard lstat(parent, &parentStat) == 0,
+          (parentStat.st_mode & S_IFMT) == S_IFDIR,
+          parentStat.st_uid == getuid(),
+          (parentStat.st_mode & 0o022) == 0 else {
+        return .failure(MacrosRepairError(message: "refusing unsafe config directory permissions/ownership"))
+    }
+
+    var srcStat = stat()
+    let srcExists: Bool
+    if lstat(macrosFilePath, &srcStat) == 0 {
+        let fileType = srcStat.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            return .failure(MacrosRepairError(message: "refusing symlink at \(macrosDisplayPath)"))
+        }
+        if fileType != S_IFREG {
+            return .failure(MacrosRepairError(message: "\(macrosDisplayPath) is not a regular file"))
+        }
+        srcExists = true
+    } else if errno == ENOENT {
+        srcExists = false
+    } else {
+        return .failure(MacrosRepairError(message: "couldn't inspect \(macrosDisplayPath) (errno \(errno))"))
+    }
+
+    var backupDisplayPath: String? = nil
+    if srcExists {
+        let fd = Darwin.open(macrosFilePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            return .failure(MacrosRepairError(message: "couldn't open \(macrosDisplayPath) for backup (errno \(errno))"))
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var fdStat = stat()
+        guard fstat(fd, &fdStat) == 0, (fdStat.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(MacrosRepairError(message: "\(macrosDisplayPath) is not a regular file"))
+        }
+        let maxBackupBytes = 1_048_576
+        guard fdStat.st_size >= 0, Int(fdStat.st_size) <= maxBackupBytes else {
+            return .failure(MacrosRepairError(message: "\(macrosDisplayPath) exceeds the \(maxBackupBytes) byte backup safety limit"))
+        }
+
+        var existingData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let remaining = (maxBackupBytes + 1) - existingData.count
+            if remaining <= 0 {
+                return .failure(MacrosRepairError(message: "\(macrosDisplayPath) exceeds the \(maxBackupBytes) byte backup safety limit"))
+            }
+            let n = Darwin.read(fd, &buf, min(buf.count, remaining))
+            if n > 0 {
+                existingData.append(contentsOf: buf[0..<n])
+                continue
+            }
+            if n == 0 { break }
+            if errno == EINTR { continue }
+            return .failure(MacrosRepairError(message: "couldn't read \(macrosDisplayPath) for backup (errno \(errno))"))
+        }
+
+        let baseFilename = (macrosFilePath as NSString).lastPathComponent
+        var chosenBackupPath: String? = nil
+        var chosenBackupName: String? = nil
+        for attempt in 0..<100 {
+            let suffix = attempt == 0 ? "" : ".\(attempt)"
+            let candidateName = "\(baseFilename).broken.\(nowEpochSecs)\(suffix).bak"
+            let candidatePath = parent + "/" + candidateName
+            var bakStat = stat()
+            if lstat(candidatePath, &bakStat) == 0 {
+                if (bakStat.st_mode & S_IFMT) == S_IFLNK {
+                    return .failure(MacrosRepairError(message: "refusing symlink backup target \(candidateName)"))
+                }
+                continue
+            } else if errno == ENOENT {
+                chosenBackupPath = candidatePath
+                chosenBackupName = candidateName
+                break
+            } else {
+                return .failure(MacrosRepairError(message: "couldn't inspect backup path \(candidateName) (errno \(errno))"))
+            }
+        }
+        guard let backupPath = chosenBackupPath, let backupName = chosenBackupName else {
+            return .failure(MacrosRepairError(message: "could not allocate unique backup filename for \(macrosDisplayPath)"))
+        }
+        do {
+            try writePrivateRawBytes(existingData, to: backupPath)
+        } catch {
+            return .failure(MacrosRepairError(message: "failed to write 0600 backup \(backupName): \(error.localizedDescription)"))
+        }
+        backupDisplayPath = (parent == owoFolder) ? "~/.config/owo/\(backupName)" : backupPath
+    }
+
+    do {
+        try writePrivateFile(replacementToml, to: macrosFilePath)
+    } catch {
+        return .failure(MacrosRepairError(message: "failed to write repaired \(macrosDisplayPath): \(error.localizedDescription)"))
+    }
+
+    reload()
+    return .success(MacrosRepairOutcome(backupPath: backupDisplayPath))
+}
+
+/// Builds live Darwin/AppKit runtime hooks backed by `main.swift` (or test hooks in `ipc_tests.swift`).
+func makeLiveRpcRuntimeHooks() -> RpcRuntimeHooks {
+    RpcRuntimeHooks(
+        performHop: { _ in
+            performHopFromRpc()
+        },
+        performReloadConfig: { _ in
+            reloadConfigFromRpc()
+        },
+        performRepairConfig: { replacementToml, nowEpochSecs in
+            repairMacrosConfigAtPath(
+                macrosFilePath: macrosFile,
+                replacementToml: replacementToml,
+                nowEpochSecs: nowEpochSecs,
+                reload: {
+                    if Thread.isMainThread {
+                        reloadConfigIfChanged()
+                    } else {
+                        DispatchQueue.main.sync {
+                            reloadConfigIfChanged()
+                        }
+                    }
+                }
+            )
+        }
+    )
+}
+
 /// Local `0600` `AF_UNIX` Service RPC v1 server owned by `OwO Macros.app`.
 final class ControlSocketServer {
     private let socketPath: String
     private let policyFilePath: String
     private let version: String
+    private let runtimeHooks: RpcRuntimeHooks
     private let startTimeUptimeNs: UInt64
     private let acceptQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.rpc.accept", qos: .utility)
     private let workerQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-macros.rpc.worker", qos: .utility, attributes: .concurrent)
@@ -422,10 +615,16 @@ final class ControlSocketServer {
     private var listenFd: Int32 = -1
     private var stopped = false
 
-    init(socketPath: String = macrosControlSocketPath, policyFilePath: String = mcpPolicyFile, version: String) {
+    init(
+        socketPath: String = macrosControlSocketPath,
+        policyFilePath: String = mcpPolicyFile,
+        version: String,
+        runtimeHooks: RpcRuntimeHooks = makeLiveRpcRuntimeHooks()
+    ) {
         self.socketPath = socketPath
         self.policyFilePath = policyFilePath
         self.version = version
+        self.runtimeHooks = runtimeHooks
         self.startTimeUptimeNs = DispatchTime.now().uptimeNanoseconds
     }
 
@@ -772,7 +971,7 @@ final class ControlSocketServer {
                 includeConfig = true
                 if let name = req.params["name"] as? String, let tool = MacrosTool.resolve(name) {
                     includeAutomation = (tool == .permissionStatus || tool == .requestPermission)
-                    serializeMutation = tool.isDestructive
+                    serializeMutation = tool.isDestructive || tool == .reloadConfig
                 } else {
                     includeAutomation = false
                     serializeMutation = false
@@ -789,7 +988,8 @@ final class ControlSocketServer {
                 lineData,
                 snapshot: snapshot,
                 nextApprovalId: generateApprovalCardId,
-                consumeApprovalToken: consumeOnDiskApprovalToken
+                consumeApprovalToken: consumeOnDiskApprovalToken,
+                hooks: self.runtimeHooks
             )
             let peerLabel = "control.sock (peer pid=\(peer.pid))"
             if let errMsg = self.executeSideEffect(outcome.sideEffect, nowEpochSecs: snapshot.nowEpochSecs, sourceLabel: peerLabel) {

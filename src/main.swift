@@ -585,6 +585,7 @@ func reloadConfigIfChanged(prefetchedToml: ConfigFileRead? = nil) {
         return
     }
     if loaded.config == activeConfig {
+        owoCtlClient?.publishLiveState()
         return
     }
     owoCtlClient?.clearLastConfigBlake3()
@@ -731,7 +732,8 @@ func probeOwoMux(timeoutMs: Int32 = owoMuxTimeoutMs) -> (live: Bool, hasAttentio
     return parseOwoMuxSessionsResponse(reply, expectedId: 1)
 }
 
-func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) {
+@discardableResult
+func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 = owoMuxTimeoutMs) -> (ok: Bool, route: String, action: String) {
     let route = resolveOwoMuxHopRoute(
         owodConnected: owoCtlClient?.isConnected == true,
         stateTableMux: (live: true, hasAttention: true),
@@ -742,33 +744,35 @@ func dispatchOwoMuxNextAttention(fallbackToCycle: Bool = true, timeoutMs: Int32 
         if let output = ctl.invokeCommand(primary, timeoutMs: Int(timeoutMs))
             ?? ctl.invokeCommand(alias, timeoutMs: Int(timeoutMs)) {
             if jsonStrictBool(output["focused"]) == true {
-                return
+                return (true, "owod_mux", "next_attention")
             }
             if fallbackToCycle {
-                dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
+                return dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
             } else {
                 log("owo-mux next_attention via owod.sock found no attention/error session to focus")
+                return (false, "owod_mux", "nothing")
             }
-            return
         }
     }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"focus_next_attention","arguments":{}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
         log("owo-mux focus_next_attention request did not complete")
-        return
+        return (false, "direct_mux", "nothing")
     }
     if parseOwoMuxFocusResult(reply, expectedId: 1) {
-        return
+        return (true, "direct_mux", "next_attention")
     }
     if fallbackToCycle {
         // Attention cleared between probe and dispatch; cycle to the next OwO Mux session.
-        dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
+        return dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
     } else {
         log("owo-mux focus_next_attention found no attention/error session to focus")
+        return (false, "direct_mux", "nothing")
     }
 }
 
-func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
+@discardableResult
+func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) -> (ok: Bool, route: String, action: String) {
     let route = resolveOwoMuxHopRoute(
         owodConnected: owoCtlClient?.isConnected == true,
         stateTableMux: (live: true, hasAttention: false),
@@ -779,17 +783,19 @@ func dispatchOwoMuxCycleNext(timeoutMs: Int32 = owoMuxTimeoutMs) {
         let args: [String: Any] = direction.map { ["direction": $0] } ?? [:]
         if ctl.invokeCommand(primary, arguments: args, timeoutMs: Int(timeoutMs)) != nil
             || ctl.invokeCommand(alias, arguments: args, timeoutMs: Int(timeoutMs)) != nil {
-            return
+            return (true, "owod_mux", "cycle_sessions")
         }
     }
     let req = #"{"jsonrpc":"2.0","id":1,"method":"ctl/call","params":{"name":"cycle_session","arguments":{"direction":"next"}}}"#
     guard let reply = owoMuxRequest(req, timeoutMs: timeoutMs) else {
         log("owo-mux cycle_session request did not complete")
-        return
+        return (false, "direct_mux", "nothing")
     }
     if parseOwoMuxResult(reply, expectedId: 1) == nil {
         log("owo-mux cycle_session returned an error response")
+        return (false, "direct_mux", "nothing")
     }
+    return (true, "direct_mux", "cycle_sessions")
 }
 
 // Fallback AppleScripts for Ghostty, iTerm2, and Apple Terminal when OwO Mux is not running.
@@ -927,20 +933,39 @@ func pressed(_ key: Key) {
         }
     }
 
+    _ = performHopWithOutcome(prefetchedToml: tomlState)
+}
+
+/// Executes the `F13` Hop flow and returns its structured routing outcome (shared by physical `F13` and `owo_macros_hop`).
+func performHopWithOutcome(prefetchedToml: ConfigFileRead? = nil) -> MacrosHopOutcome {
+    let tomlState = prefetchedToml ?? readBoundedFile(at: macrosFile, displayPath: macrosDisplayPath)
+    if prefetchedToml == nil {
+        reloadConfigIfChanged(prefetchedToml: tomlState)
+    }
+
     var world = World()
     var effectiveConfig = activeConfig
     if case .loaded(let toml) = tomlState {
         switch parseMacrosToml(toml) {
         case .failure(let error):
-            return act(.nothing(error.description), key)
+            let reason = error.description
+            act(.nothing(reason), .cycle)
+            return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
         case .success(let parsed):
             effectiveConfig = parsed
             if !parsed.enabled {
-                return act(.nothing("macros are disabled in macros.toml"), key)
+                let reason = "macros are disabled in macros.toml"
+                act(.nothing(reason), .cycle)
+                return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
             }
         }
     } else if case .unusable(let reason) = tomlState {
-        return act(.nothing(reason), key)
+        act(.nothing(reason), .cycle)
+        return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
+    } else if !effectiveConfig.enabled {
+        let reason = "macros are disabled in macros.toml"
+        act(.nothing(reason), .cycle)
+        return MacrosHopOutcome(status: "noop", route: "none", action: "nothing", targetApp: nil, sessionId: nil, reason: reason)
     }
 
     let timeoutMs = Int32(effectiveConfig.muxProbeTimeoutMs)
@@ -959,7 +984,99 @@ func pressed(_ key: Key) {
             }
         }
     }
-    act(decide(key, world), key, timeoutMs: timeoutMs)
+
+    let effect = decide(.cycle, world)
+
+    switch effect {
+    case .owoMuxNextAttention:
+        log("\(Key.cycle): focusing next-attention session in OwO Mux")
+        let res = dispatchOwoMuxNextAttention(fallbackToCycle: true, timeoutMs: timeoutMs)
+        return MacrosHopOutcome(
+            status: res.ok ? "ok" : "noop",
+            route: res.ok ? res.route : "none",
+            action: res.action,
+            targetApp: res.ok ? "dev.constdecimalserrno.owo-mux" : nil,
+            sessionId: nil,
+            reason: res.ok ? nil : "OwO Mux hop request did not complete"
+        )
+    case .owoMuxCycleNext:
+        log("\(Key.cycle): cycling to next session in OwO Mux")
+        let res = dispatchOwoMuxCycleNext(timeoutMs: timeoutMs)
+        return MacrosHopOutcome(
+            status: res.ok ? "ok" : "noop",
+            route: res.ok ? res.route : "none",
+            action: res.action,
+            targetApp: res.ok ? "dev.constdecimalserrno.owo-mux" : nil,
+            sessionId: nil,
+            reason: res.ok ? nil : "OwO Mux hop request did not complete"
+        )
+    case .focus(let app, let session):
+        act(effect, .cycle, timeoutMs: timeoutMs)
+        return MacrosHopOutcome(
+            status: "ok",
+            route: "fallback_terminal",
+            action: "focus",
+            targetApp: app,
+            sessionId: session,
+            reason: nil
+        )
+    case .activate(let app):
+        act(effect, .cycle, timeoutMs: timeoutMs)
+        return MacrosHopOutcome(
+            status: "ok",
+            route: "fallback_terminal",
+            action: "activate",
+            targetApp: app,
+            sessionId: nil,
+            reason: nil
+        )
+    case .nothing(let why):
+        act(effect, .cycle, timeoutMs: timeoutMs)
+        return MacrosHopOutcome(
+            status: "noop",
+            route: "none",
+            action: "nothing",
+            targetApp: nil,
+            sessionId: nil,
+            reason: why
+        )
+    case .type, .run, .script:
+        return MacrosHopOutcome(
+            status: "noop",
+            route: "none",
+            action: "nothing",
+            targetApp: nil,
+            sessionId: nil,
+            reason: "unexpected non-hop effect"
+        )
+    }
+}
+
+/// Runs `performHopWithOutcome()` on the main thread for `owo_macros_hop` RPC/IPC calls.
+func performHopFromRpc() -> MacrosHopOutcome {
+    if Thread.isMainThread {
+        return performHopWithOutcome()
+    }
+    return DispatchQueue.main.sync {
+        performHopWithOutcome()
+    }
+}
+
+/// Forces `reloadConfigIfChanged()` on the main thread and returns the refreshed config/warning/hotkey state.
+func reloadConfigFromRpc() -> MacrosReloadOutcome {
+    let perform: () -> MacrosReloadOutcome = {
+        reloadConfigIfChanged()
+        let loaded = loadConfigFromDisk()
+        return MacrosReloadOutcome(
+            config: loaded.config,
+            configWarning: loaded.warning,
+            registeredHotkeyCount: currentRegisteredHotkeyCount()
+        )
+    }
+    if Thread.isMainThread {
+        return perform()
+    }
+    return DispatchQueue.main.sync(execute: perform)
 }
 
 private func scriptNodeMeta(from st: stat) -> ScriptNodeMeta {
