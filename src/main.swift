@@ -1302,8 +1302,22 @@ final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
 private var controlSocketServer: ControlSocketServer?
 private var configWatcher: ConfigWatcher?
 var owoCtlClient: OwoCtlClient?
+private var didStopDaemonSubsystems = false
 
 private func stopAllDaemonSubsystems() {
+    guard !didStopDaemonSubsystems else { return }
+    didStopDaemonSubsystems = true
+    for ref in registeredHotKeyRefs {
+        let status = UnregisterEventHotKey(ref)
+        if status != noErr {
+            owoLog(.warn, target: "macros::hotkey", event: "hotkey.unregister_failed", fields: ["status": Int(status)])
+        }
+    }
+    registeredHotKeyRefs.removeAll()
+    registeredKeys.removeAll()
+    hotkeyCountLock.lock()
+    cachedRegisteredHotkeyCount = 0
+    hotkeyCountLock.unlock()
     owoCtlClient?.stop()
     owoCtlClient = nil
     configWatcher?.stop()
@@ -1407,6 +1421,14 @@ let ctlClient = OwoCtlClient(
         owoLog(.info, target: "macros::ctl", event: "ctl.update_drain", fields: ["deadline_ms": deadlineMs])
         stopAllDaemonSubsystems()
         exit(0)
+    },
+    onLifecycleQuit: { reason, deadlineMs in
+        var fields: [String: Any] = [:]
+        if let reason { fields["reason"] = reason }
+        if let deadlineMs { fields["deadline_ms"] = deadlineMs }
+        owoLog(.info, target: "macros::lifecycle", event: "lifecycle.quit", fields: fields)
+        stopAllDaemonSubsystems()
+        NSApplication.shared.terminate(nil)
     },
     nextApprovalId: generateApprovalCardId
 )

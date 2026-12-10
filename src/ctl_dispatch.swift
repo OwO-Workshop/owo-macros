@@ -286,6 +286,7 @@ enum OwoCtlSideEffect: Equatable {
     case reloadConfig(blake3: String)
     case reloadLoggingConfig
     case drainAndExit(deadlineMs: Int)
+    case lifecycleQuit(reason: String?, deadlineMs: Int?)
     case hubDraining(reconnectAfterMs: Int)
     case evicted
 }
@@ -491,6 +492,36 @@ func dispatchOwoCtlInbound(
                 ]),
                 sideEffect: .drainAndExit(deadlineMs: Int(ms))
             )
+
+        case "lifecycle.close_windows":
+            if case .failure(let err) = validateLifecycleCloseWindowsParams(params, method: "lifecycle.close_windows") {
+                return OwoCtlInboundOutcome(
+                    replyEnvelope: ctlErrRes(id: id, code: "INVALID_PARAMS", message: err.message),
+                    sideEffect: .none
+                )
+            }
+            // Strictly headless daemon: zero native windows/WebViews/HUDs; keep daemon active.
+            return OwoCtlInboundOutcome(
+                replyEnvelope: ctlOkRes(id: id, result: ["closed_count": 0]),
+                sideEffect: .none
+            )
+
+        case "lifecycle.quit":
+            switch validateLifecycleQuitParams(params) {
+            case .failure(let err):
+                return OwoCtlInboundOutcome(
+                    replyEnvelope: ctlErrRes(id: id, code: "INVALID_PARAMS", message: err.message),
+                    sideEffect: .none
+                )
+            case .success(let validated):
+                return OwoCtlInboundOutcome(
+                    replyEnvelope: ctlOkRes(id: id, result: [
+                        "accepted": true,
+                        "exiting": true,
+                    ]),
+                    sideEffect: .lifecycleQuit(reason: validated.reason, deadlineMs: validated.deadlineMs)
+                )
+            }
 
         case "command.invoke":
             return dispatchOwoCtlCommandInvoke(
