@@ -1021,6 +1021,88 @@ enum Tests {
                mode = "allow"
                """)).tier, .off)
 
+        // 2b. Generic [services.<slug>] sections (issue #55 / mcp-policy.schema.json)
+        let withRoomSibling = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "off"
+        [services.room]
+        mode = "read-only"
+        allow_guests = false
+        [services.macros]
+        mode = "allow"
+        """))
+        expect("mcp-policy.toml with [services.room] alongside [services.macros] parses as allow",
+               withRoomSibling.tier, .allow)
+        expect("mcp-policy.toml with [services.room] has nil error reason",
+               withRoomSibling.reason, nil)
+
+        let withFutureSlugs = evaluateMacrosMcpPolicy(.loaded("""
+        schema_version = 1
+        default_action = "off"
+        [services.a]
+        mode = "off"
+        [services.pixel]
+        mode = "prompt-user"
+        [services.new-svc]
+        mode = "allow"
+        tags = [
+          "alpha",
+          "beta",
+        ]
+        [services.svc_2]
+        mode = "off"
+        [services.a1234567890123456789012345678901]
+        mode = "read-only"
+        [services.macros]
+        mode = "read-only"
+        """))
+        expect("mcp-policy.toml with future generic service slugs (1..32 chars) parses as configured",
+               withFutureSlugs.tier, .readOnly)
+
+        let invalidServiceSlugs: [(String, String)] = [
+            ("empty", ""),
+            ("uppercase+punct", "Bad_Slug!"),
+            ("leading hyphen", "-room"),
+            ("leading underscore", "_room"),
+            ("whitespace", "room evil"),
+            ("path traversal", "../etc"),
+            ("nested table", "room.sub"),
+            ("33-char overflow", "a12345678901234567890123456789012"),
+            ("combining unicode", "a\u{0301}"),
+        ]
+        for (label, slug) in invalidServiceSlugs {
+            let evaluated = evaluateMacrosMcpPolicy(.loaded("""
+            schema_version = 1
+            default_action = "allow"
+            [services.\(slug)]
+            mode = "allow"
+            [services.macros]
+            mode = "allow"
+            """))
+            expect("invalid service slug '\(label)' fails closed to off", evaluated.tier, .off)
+            expect("invalid service slug '\(label)' has non-empty reason", (evaluated.reason ?? "").isEmpty, false)
+        }
+        expect("duplicate [services.room] section fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.room]
+               mode = "off"
+               [services.room]
+               mode = "allow"
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+        expect("malformed TOML line inside [services.room] fails closed to off",
+               evaluateMacrosMcpPolicy(.loaded("""
+               schema_version = 1
+               default_action = "allow"
+               [services.room]
+               not_a_key_value_pair
+               [services.macros]
+               mode = "allow"
+               """)).tier, .off)
+
         // 3. Framing & malformed payload handling
         func expectFrameErr(_ label: String, _ data: Data, _ want: RpcFrameError) {
             if case .failure(let got) = parseRpcRequestFrame(data) {

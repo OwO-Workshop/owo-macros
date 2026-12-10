@@ -387,8 +387,7 @@ private func parsePolicyTomlString(_ raw: String) -> String? {
 private func isAllowedPolicySection(_ section: String) -> Bool {
     if section == "services" || section == "profiles" || section == "audit" { return true }
     if section.hasPrefix("services.") {
-        let name = String(section.dropFirst("services.".count))
-        return ["control", "mux", "speak", "hardware", "macros", "print", "maker", "config", "harness"].contains(name)
+        return isValidServiceId(String(section.dropFirst("services.".count)))
     }
     if section.hasPrefix("profiles.") {
         let rest = String(section.dropFirst("profiles.".count))
