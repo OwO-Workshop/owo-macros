@@ -58,25 +58,12 @@ private func openWatchStageSocket(socketPath: String, sessionId: String) -> Int3
         return nil
     }
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(socketPath.utf8CString)
-    let sunPathCapacity = MemoryLayout.size(ofValue: addr.sun_path)
-    guard pathBytes.count <= sunPathCapacity else {
+    let deadline = DispatchTime.now() + .milliseconds(Int(stageConnectTimeoutMs))
+    guard let connectRC = withUnixSocketAddress(path: socketPath, { sockPtr, addrLen in
+        Darwin.connect(fd, sockPtr, addrLen)
+    }) else {
         writeStageError("socket path exceeds macOS sun_path limit")
         return nil
-    }
-    withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-        pathBytes.withUnsafeBytes { src in
-            dst.copyMemory(from: src)
-        }
-    }
-
-    let deadline = DispatchTime.now() + .milliseconds(Int(stageConnectTimeoutMs))
-    let connectRC = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-            Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
     }
     if connectRC != 0 {
         guard errno == EINPROGRESS else {
@@ -101,26 +88,8 @@ private func openWatchStageSocket(socketPath: String, sessionId: String) -> Int3
     }
 
     let requestLine = encodeWatchStageRequest(sessionId: sessionId) + "\n"
-    let payload = Array(requestLine.utf8)
-    var sent = 0
-    while sent < payload.count {
-        let written = payload.withUnsafeBytes { raw -> Int in
-            guard let ptr = raw.baseAddress else { return -1 }
-            return Darwin.write(fd, ptr.advanced(by: sent), payload.count - sent)
-        }
-        if written > 0 {
-            sent += written
-            continue
-        }
-        if written < 0 && errno == EINTR { continue }
-        if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-            guard waitSocket(fd, events: Int16(POLLOUT), until: deadline) else {
-                writeStageError("timed out writing ctl/watch_stage request")
-                return nil
-            }
-            continue
-        }
-        writeStageError("failed writing ctl/watch_stage request (errno \(errno))")
+    guard writeAllBytesNonBlocking(fd: fd, data: Data(requestLine.utf8), until: deadline) else {
+        writeStageError("failed writing ctl/watch_stage request")
         return nil
     }
 

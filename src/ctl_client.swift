@@ -131,20 +131,7 @@ private func readExactBytes(fd: Int32, count: Int) -> Data? {
 }
 
 private func writeExactBytes(fd: Int32, data: Data) -> Bool {
-    data.withUnsafeBytes { raw in
-        guard let base = raw.baseAddress else { return true }
-        var offset = 0
-        while offset < data.count {
-            let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
-            if n > 0 {
-                offset += n
-                continue
-            }
-            if n < 0 && errno == EINTR { continue }
-            return false
-        }
-        return true
-    }
+    writeAllBytesBlocking(fd: fd, data: data)
 }
 
 private func nowUnixMs() -> UInt64 {
@@ -577,44 +564,25 @@ final class OwoCtlClient {
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var hsTimeout = timeval(tv_sec: ctlHandshakeTimeoutSecs, tv_usec: 0)
-        guard withUnsafePointer(to: &hsTimeout, { ptr in
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
-        }) == 0 else {
+        guard setSocketTimeout(fd, option: SO_RCVTIMEO, seconds: ctlHandshakeTimeoutSecs) else {
             _ = Darwin.close(fd)
             scheduleReconnect()
             return
         }
-        var wrTimeout = timeval(tv_sec: ctlWriteTimeoutSecs, tv_usec: 0)
-        guard withUnsafePointer(to: &wrTimeout, { ptr in
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
-        }) == 0 else {
+        guard setSocketTimeout(fd, option: SO_SNDTIMEO, seconds: ctlWriteTimeoutSecs) else {
             _ = Darwin.close(fd)
             scheduleReconnect()
             return
         }
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(path.utf8CString)
-        let cap = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count <= cap else {
+        // Capture socket node identity before connect() so a concurrent socket replacement isn't mistaken for the old incompatible socket.
+        let connectedNodeId = socketNodeIdentity(at: path)
+        guard let rc = withUnixSocketAddress(path: path, { sa, addrLen in
+            Darwin.connect(fd, sa, addrLen)
+        }) else {
             _ = Darwin.close(fd)
             enterSecurityHalted("owod.sock path exceeds sun_path capacity")
             return
-        }
-        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-            for (idx, b) in pathBytes.enumerated() {
-                dst[idx] = UInt8(bitPattern: b)
-            }
-        }
-        // Capture socket node identity before connect() so a concurrent socket replacement isn't mistaken for the old incompatible socket.
-        let connectedNodeId = socketNodeIdentity(at: path)
-        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.connect(fd, sa, addrLen)
-            }
         }
         guard rc == 0 else {
             let err = errno
@@ -721,10 +689,7 @@ final class OwoCtlClient {
         }
 
         // Clear SO_RCVTIMEO for long-lived bidirectional read loop.
-        var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
-        _ = withUnsafePointer(to: &noTimeout) { ptr in
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
-        }
+        setSocketTimeout(fd, option: SO_RCVTIMEO, seconds: 0)
 
         stateLock.lock()
         if state == .stopped {
