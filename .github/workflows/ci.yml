@@ -99,6 +99,7 @@ jobs:
 
       - name: Verify headless, zero-network, legacy-reference, and privacy gates
         run: |
+          python3 scripts/check-override-ratchet.py
           ! grep -rnE "NSStatusBar|NSStatusItem|NSWindow|NSPanel|NSAlert" src/
           ! grep -rnE "URLSession|NSURLConnection|CFNetwork|import Network|AF_INET|AF_INET6|curl |wget " src/ install.sh scripts/ examples/
           ! grep -rnE "3-key Claude|3KeyClaude|OwO Helper|OwOHelper|dev\.constdecimalserrno\.owo-helper|dev\.constdecimalserrno\.uwu|new-claude-session" src/ Info.plist macros.toml owo-component.json scripts/ examples/ | grep -v -E "migrate|legacy|retire"
