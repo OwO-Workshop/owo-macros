@@ -65,8 +65,27 @@ func darwinUserTempDirectory() -> String? {
 }
 
 /// Fail-closed peer authentication on a connected `owod.sock` descriptor before reading byte 0.
-private func verifyOwodPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAuthError> {
-    verifyLocalUnixPeer(fd)
+/// Accepts same-euid peers as well as verified cold (`pid == 1`) and warm (`pid > 1`, same-euid
+/// `LOCAL_PEERTOKEN`) macOS `launchd` socket-activation handoffs on a pre-verified `0600` user socket.
+func verifyOwodPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAuthError> {
+    let raw: RawLocalUnixPeerCredentials
+    switch queryLocalUnixPeerCredentials(fd) {
+    case .success(let creds):
+        raw = creds
+    case .failure(let err):
+        return .failure(err)
+    }
+    switch validateOwodPeerCredentials(
+        peerUid: raw.peerUid,
+        expectedUid: geteuid(),
+        peerPid: raw.peerPid,
+        auditTokenWords: raw.auditTokenWords
+    ) {
+    case .success(let identity):
+        return .success(VerifiedRpcPeer(pid: identity.pid, pidVersion: identity.pidVersion, auditToken: raw.auditToken))
+    case .failure(let err):
+        return .failure(err)
+    }
 }
 
 /// Checks socket parent directory and socket node permissions without following symlinks.

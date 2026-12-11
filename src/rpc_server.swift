@@ -172,21 +172,20 @@ func isSafeLocalSocket(_ path: String, requirePrivateParent: Bool = false) -> Bo
     return true
 }
 
-/// Typed error for fail-closed `AF_UNIX` kernel peer verification.
-struct LocalUnixPeerAuthError: Error {
-    let message: String
+/// Raw macOS `AF_UNIX` kernel peer credentials queried from a connected fd.
+struct RawLocalUnixPeerCredentials {
+    let peerUid: uid_t
+    let peerPid: pid_t
+    let auditToken: audit_token_t
+    let auditTokenWords: [UInt32]
 }
 
-/// Fail-closed kernel peer verification (`getpeereid()` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`) on a connected `AF_UNIX` fd.
-func verifyLocalUnixPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAuthError> {
+/// Queries `getpeereid()`, `LOCAL_PEERPID`, and `LOCAL_PEERTOKEN` on a connected `AF_UNIX` fd.
+func queryLocalUnixPeerCredentials(_ fd: Int32) -> Result<RawLocalUnixPeerCredentials, LocalUnixPeerAuthError> {
     var peerUid: uid_t = 0
     var peerGid: gid_t = 0
     guard getpeereid(fd, &peerUid, &peerGid) == 0 else {
         return .failure(LocalUnixPeerAuthError(message: "getpeereid() failed (errno \(errno))"))
-    }
-    let expectedUid = geteuid()
-    guard peerUid == expectedUid else {
-        return .failure(LocalUnixPeerAuthError(message: "peer uid \(peerUid) != expected \(expectedUid)"))
     }
 
     var peerPid: pid_t = 0
@@ -211,10 +210,31 @@ func verifyLocalUnixPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAu
         token.val.0, token.val.1, token.val.2, token.val.3,
         token.val.4, token.val.5, token.val.6, token.val.7,
     ]
-    guard let identity = validateAuditTokenWords(words, expectedUid: expectedUid, expectedPid: peerPid) else {
+    return .success(RawLocalUnixPeerCredentials(
+        peerUid: peerUid,
+        peerPid: peerPid,
+        auditToken: token,
+        auditTokenWords: words
+    ))
+}
+
+/// Fail-closed kernel peer verification (`getpeereid()` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`) on a connected `AF_UNIX` fd.
+func verifyLocalUnixPeer(_ fd: Int32) -> Result<VerifiedRpcPeer, LocalUnixPeerAuthError> {
+    let raw: RawLocalUnixPeerCredentials
+    switch queryLocalUnixPeerCredentials(fd) {
+    case .success(let creds):
+        raw = creds
+    case .failure(let err):
+        return .failure(err)
+    }
+    let expectedUid = geteuid()
+    guard raw.peerUid == expectedUid else {
+        return .failure(LocalUnixPeerAuthError(message: "peer uid \(raw.peerUid) != expected \(expectedUid)"))
+    }
+    guard let identity = validateAuditTokenWords(raw.auditTokenWords, expectedUid: expectedUid, expectedPid: raw.peerPid) else {
         return .failure(LocalUnixPeerAuthError(message: "LOCAL_PEERTOKEN audit_token validation failed (all-zero, invalid, or uid/pid mismatch)"))
     }
-    return .success(VerifiedRpcPeer(pid: identity.pid, pidVersion: identity.pidVersion, auditToken: token))
+    return .success(VerifiedRpcPeer(pid: identity.pid, pidVersion: identity.pidVersion, auditToken: raw.auditToken))
 }
 
 /// Checks if an existing socket path is actively listened on (non-blocking so a wedged listener never stalls startup).
