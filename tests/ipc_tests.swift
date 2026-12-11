@@ -337,6 +337,25 @@ enum IpcTests {
             } else {
                 check(false, "verifyLocalUnixPeer should reject invalid fd -1")
             }
+
+            switch verifyOwodPeer(fds[0]) {
+            case .success(let peer):
+                check(peer.pid == getpid(), "verifyOwodPeer returned current pid on same-euid socketpair")
+            case .failure(let err):
+                check(false, "verifyOwodPeer unexpectedly failed on socketpair: \(err.message)")
+            }
+
+            if case .failure = verifyOwodPeer(unconnected) {
+                check(true, "verifyOwodPeer rejected unconnected socket")
+            } else {
+                check(false, "verifyOwodPeer should reject unconnected socket")
+            }
+
+            if case .failure = verifyOwodPeer(-1) {
+                check(true, "verifyOwodPeer rejected invalid fd -1")
+            } else {
+                check(false, "verifyOwodPeer should reject invalid fd -1")
+            }
         }
 
         // 3. ControlSocketServer loopback AF_UNIX integration

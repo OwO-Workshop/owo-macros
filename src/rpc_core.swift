@@ -65,6 +65,57 @@ func validateAuditTokenWords(
     )
 }
 
+/// Expected macOS `launchd` PID for socket-activated user daemons (`owod.sock`).
+let launchdPid: Int32 = 1
+
+/// Typed error for fail-closed `AF_UNIX` kernel peer verification.
+struct LocalUnixPeerAuthError: Error, Equatable {
+    let message: String
+}
+
+/// Purely validates client-side `owod.sock` peer credentials after the socket path has been verified
+/// as a user-owned `0600` socket.
+/// Accepts:
+/// 1. Normal same-euid peer (`peerUid == expectedUid`) with matching `audit_token_t` euid and pid.
+/// 2. Cold macOS `launchd` socket activation (`peerUid == 0`, `peerPid == 1`) with matching
+///    `audit_token_t` (`euid == 0`, `pid == 1`).
+/// 3. Warm `launchd` handoff (`peerUid == 0`, `peerPid > 1`) where `audit_token_t` proves
+///    `euid == expectedUid` and `pid == peerPid`.
+/// Rejects real root peers (`peerUid == 0`, `peerPid > 1`, `audit_token.euid != expectedUid`),
+/// other UID mismatches, non-positive PIDs, and invalid/zero audit tokens.
+func validateOwodPeerCredentials(
+    peerUid: UInt32,
+    expectedUid: UInt32,
+    peerPid: Int32,
+    auditTokenWords: [UInt32]
+) -> Result<VerifiedPeerAuditIdentity, LocalUnixPeerAuthError> {
+    guard peerPid > 0 else {
+        return .failure(LocalUnixPeerAuthError(message: "invalid peer pid \(peerPid)"))
+    }
+    let expectedTokenUid: UInt32
+    if peerUid == expectedUid {
+        expectedTokenUid = expectedUid
+    } else if peerUid == 0 && peerPid == launchdPid {
+        expectedTokenUid = 0
+    } else if peerUid == 0 {
+        expectedTokenUid = expectedUid
+    } else {
+        return .failure(LocalUnixPeerAuthError(message: "peer uid \(peerUid) != expected \(expectedUid)"))
+    }
+
+    guard let identity = validateAuditTokenWords(
+        auditTokenWords,
+        expectedUid: expectedTokenUid,
+        expectedPid: peerPid
+    ) else {
+        if peerUid == 0 && peerPid != launchdPid {
+            return .failure(LocalUnixPeerAuthError(message: "rejected peer uid 0 with pid \(peerPid) (expected token euid \(expectedUid) or launchd pid \(launchdPid))"))
+        }
+        return .failure(LocalUnixPeerAuthError(message: "LOCAL_PEERTOKEN audit_token validation failed (all-zero, invalid, or uid/pid mismatch)"))
+    }
+    return .success(identity)
+}
+
 /// Precompiled `RULE-036` secret detection patterns (pure Foundation regexes; never echo matched text).
 private let rule036SecretRegexes: [NSRegularExpression] = {
     let patterns = [

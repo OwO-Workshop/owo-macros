@@ -2475,6 +2475,112 @@ enum Tests {
         expect("audit token validator accepts valid token pid", parsedPeer?.pid, 1234)
         expect("audit token validator extracts pidVersion", parsedPeer?.pidVersion, 42)
 
+        // 18k. Client-side owod.sock peer verification (same-euid + macOS launchd cold/warm handoff)
+        if case .success(let sameUidPeer) = validateOwodPeerCredentials(
+            peerUid: 501,
+            expectedUid: 501,
+            peerPid: 1234,
+            auditTokenWords: validAuditWords
+        ) {
+            expect("owod peer accepts normal same-euid peer", sameUidPeer.euid, 501)
+            expect("owod peer preserves same-euid pid", sameUidPeer.pid, 1234)
+        } else {
+            expect("owod peer accepts normal same-euid peer", true, false)
+        }
+
+        let coldLaunchdWords: [UInt32] = [UInt32.max, 0, 0, 0, 0, 1, 100_000, 1]
+        if case .success(let coldPeer) = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 1,
+            auditTokenWords: coldLaunchdWords
+        ) {
+            expect("owod peer accepts cold launchd activation (uid=0, pid=1)", coldPeer.euid, 0)
+            expect("owod peer preserves cold launchd pid=1", coldPeer.pid, 1)
+        } else {
+            expect("owod peer accepts cold launchd activation (uid=0, pid=1)", true, false)
+        }
+
+        let warmLaunchdWords: [UInt32] = [501, 501, 20, 501, 20, 4242, 100, 9]
+        if case .success(let warmPeer) = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 4242,
+            auditTokenWords: warmLaunchdWords
+        ) {
+            expect("owod peer accepts warm launchd handoff (getpeereid=0, token euid=501)", warmPeer.euid, 501)
+            expect("owod peer preserves warm launchd pid", warmPeer.pid, 4242)
+        } else {
+            expect("owod peer accepts warm launchd handoff (getpeereid=0, token euid=501)", true, false)
+        }
+
+        let realRootWords: [UInt32] = [0, 0, 0, 0, 0, 4242, 100, 9]
+        if case .failure = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 4242,
+            auditTokenWords: realRootWords
+        ) {
+            expect("owod peer rejects real root peer (uid=0, pid>1, token euid=0)", true, true)
+        } else {
+            expect("owod peer rejects real root peer (uid=0, pid>1, token euid=0)", true, false)
+        }
+
+        if case .failure = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 1,
+            auditTokenWords: [501, 501, 20, 501, 20, 1, 100, 1]
+        ) {
+            expect("owod peer rejects cold launchd pid=1 with non-root token euid", true, true)
+        } else {
+            expect("owod peer rejects cold launchd pid=1 with non-root token euid", true, false)
+        }
+
+        if case .failure = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 4242,
+            auditTokenWords: [501, 501, 20, 501, 20, 9999, 100, 9]
+        ) {
+            expect("owod peer rejects warm launchd handoff with mismatched token pid", true, true)
+        } else {
+            expect("owod peer rejects warm launchd handoff with mismatched token pid", true, false)
+        }
+
+        if case .failure = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 4242,
+            auditTokenWords: [502, 502, 20, 502, 20, 4242, 100, 9]
+        ) {
+            expect("owod peer rejects warm launchd handoff with wrong non-root token euid", true, true)
+        } else {
+            expect("owod peer rejects warm launchd handoff with wrong non-root token euid", true, false)
+        }
+
+        if case .failure = validateOwodPeerCredentials(
+            peerUid: 502,
+            expectedUid: 501,
+            peerPid: 1234,
+            auditTokenWords: validAuditWords
+        ) {
+            expect("owod peer rejects non-root mismatched peerUid even with matching token", true, true)
+        } else {
+            expect("owod peer rejects non-root mismatched peerUid even with matching token", true, false)
+        }
+
+        if case .failure = validateOwodPeerCredentials(
+            peerUid: 0,
+            expectedUid: 501,
+            peerPid: 0,
+            auditTokenWords: [0, 0, 0, 0, 0, 0, 0, 0]
+        ) {
+            expect("owod peer rejects non-positive peerPid and all-zero token", true, true)
+        } else {
+            expect("owod peer rejects non-positive peerPid and all-zero token", true, false)
+        }
+
         // 19. Brokered Logical Store over owod (#25): StateTable, state.get Hop, config.get/config.macros.changed, unified approvals
         // 19a. 6-state summary_state derivation across all states + StateTable payload safety
         let healthySummary = deriveMacrosStateSummary(
