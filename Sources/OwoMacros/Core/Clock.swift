@@ -28,7 +28,8 @@ public final class ManualClock: MacroClock, @unchecked Sendable {
     private var currentNs: UInt64
 
     public init(initialMs: UInt64 = 0) {
-        self.currentNs = initialMs &* 1_000_000
+        let (ns, overflow) = initialMs.multipliedReportingOverflow(by: 1_000_000)
+        self.currentNs = overflow ? UInt64.max : ns
     }
 
     public func nowNs() -> UInt64 {
@@ -51,12 +52,5 @@ public final class ManualClock: MacroClock, @unchecked Sendable {
             let (sum, sumOverflow) = currentNs.addingReportingOverflow(deltaNs)
             currentNs = sumOverflow ? UInt64.max : sum
         }
-    }
-
-    public func set(ms: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        let (ns, overflow) = ms.multipliedReportingOverflow(by: 1_000_000)
-        currentNs = overflow ? UInt64.max : ns
     }
 }

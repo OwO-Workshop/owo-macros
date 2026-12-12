@@ -36,7 +36,7 @@ public struct GestureTimingConfig: Sendable, Equatable {
 
 /// Deterministic, clock-driven gesture state machine enforcing per-key capability masks:
 /// - `<= 60 ms` 3-key chord detection
-/// - `<= 280 ms` double-tap detection
+/// - `<= 280 ms` double-tap detection (requiring matching modifiers)
 /// - `>= 600 ms` hold detection
 /// - `0 ms` key-down dispatch when `zeroDownLag` is active (e.g. `StateTable` `macro_layers[]`).
 public final class GestureEngine {
@@ -62,8 +62,8 @@ public final class GestureEngine {
     }
 
     public let config: GestureTimingConfig
-    private var defaultCapabilityMask: KeyCapabilityMask
-    private var keyCapabilities: [String: KeyCapabilityMask]
+    private let defaultCapabilityMask: KeyCapabilityMask
+    private let keyCapabilities: [String: KeyCapabilityMask]
     private var activePresses: [String: ActivePress] = [:]
     private var pendingSingleTaps: [String: PendingSingleTap] = [:]
     private var chordOrder: [String] = []
@@ -78,21 +78,9 @@ public final class GestureEngine {
         self.keyCapabilities = keyCapabilities
     }
 
-    /// Configures the capability mask for a specific key.
-    public func setCapabilityMask(_ mask: KeyCapabilityMask, forKey key: String) {
-        keyCapabilities[key] = mask
-    }
-
     /// Returns the effective capability mask for `key`.
     public func capabilityMask(forKey key: String) -> KeyCapabilityMask {
         keyCapabilities[key] ?? defaultCapabilityMask
-    }
-
-    /// Resets transient key/chord/tap state (e.g. on layer swap or test reset).
-    public func reset() {
-        activePresses.removeAll()
-        pendingSingleTaps.removeAll()
-        chordOrder.removeAll()
     }
 
     /// Processes a single normalized input event at `event.timestampMs`.
@@ -132,7 +120,9 @@ public final class GestureEngine {
         for key in expiredTapKeys {
             guard let pending = pendingSingleTaps.removeValue(forKey: key) else { continue }
             if pending.mask.contains(.singleTap) {
-                let resolvedAt = pending.upMs + config.doubleTapWindowMs + 1
+                let (wSum, wOv) = pending.upMs.addingReportingOverflow(config.doubleTapWindowMs)
+                let (rSum, rOv) = wSum.addingReportingOverflow(1)
+                let resolvedAt = (wOv || rOv) ? nowMs : min(nowMs, rSum)
                 emitted.append(
                     ResolvedGesture(
                         key: pending.key,
@@ -140,9 +130,8 @@ public final class GestureEngine {
                         modifiers: pending.modifiers,
                         kind: .singleTap,
                         source: pending.source,
-                        resolvedAtMs: min(nowMs, resolvedAt),
-                        latencyMs: (min(nowMs, resolvedAt) >= pending.downMs)
-                            ? (min(nowMs, resolvedAt) - pending.downMs) : 0
+                        resolvedAtMs: resolvedAt,
+                        latencyMs: (resolvedAt >= pending.downMs) ? (resolvedAt - pending.downMs) : 0
                     )
                 )
             }
@@ -217,10 +206,13 @@ public final class GestureEngine {
             ]
         }
 
-        // Check pending double-tap (`<= 280 ms` since first tap release).
+        var emitted: [ResolvedGesture] = []
+
+        // Check pending double-tap (`<= 280 ms` since first tap release AND identical modifiers).
         if mask.contains(.doubleTap), let pending = pendingSingleTaps[event.key] {
-            if event.timestampMs >= pending.upMs
-                && (event.timestampMs - pending.upMs) <= config.doubleTapWindowMs
+            if pending.modifiers == event.modifiers,
+                event.timestampMs >= pending.upMs,
+                (event.timestampMs - pending.upMs) <= config.doubleTapWindowMs
             {
                 pendingSingleTaps.removeValue(forKey: event.key)
                 var press = ActivePress(
@@ -232,6 +224,8 @@ public final class GestureEngine {
                 )
                 press.consumedByDoubleTap = true
                 activePresses[event.key] = press
+                let latency = (event.timestampMs >= pending.downMs)
+                    ? (event.timestampMs - pending.downMs) : 0
                 return [
                     ResolvedGesture(
                         key: event.key,
@@ -240,9 +234,26 @@ public final class GestureEngine {
                         kind: .doubleTap,
                         source: event.source,
                         resolvedAtMs: event.timestampMs,
-                        latencyMs: event.timestampMs - pending.downMs
+                        latencyMs: latency
                     )
                 ]
+            } else if pending.modifiers != event.modifiers {
+                // Modifier mismatch: flush prior pending tap as singleTap (if permitted) and start fresh.
+                pendingSingleTaps.removeValue(forKey: event.key)
+                if pending.mask.contains(.singleTap) {
+                    let latency = (pending.upMs >= pending.downMs) ? (pending.upMs - pending.downMs) : 0
+                    emitted.append(
+                        ResolvedGesture(
+                            key: pending.key,
+                            keys: [pending.key],
+                            modifiers: pending.modifiers,
+                            kind: .singleTap,
+                            source: pending.source,
+                            resolvedAtMs: event.timestampMs,
+                            latencyMs: latency
+                        )
+                    )
+                }
             }
         }
 
@@ -257,7 +268,6 @@ public final class GestureEngine {
 
         // Check 3-key chord (`<= 60 ms` across participating `.chord`-capable pressed keys).
         if mask.contains(.chord) {
-            // Drop any chord candidates older than the chord window relative to this press.
             chordOrder.removeAll { existingKey in
                 guard let existing = activePresses[existingKey],
                     !existing.consumedByChord,
@@ -292,7 +302,7 @@ public final class GestureEngine {
                         pendingSingleTaps.removeValue(forKey: key)
                     }
                     chordOrder.removeFirst(config.chordSize)
-                    return [
+                    emitted.append(
                         ResolvedGesture(
                             key: sortedKeys.joined(separator: "+"),
                             keys: sortedKeys,
@@ -302,12 +312,12 @@ public final class GestureEngine {
                             resolvedAtMs: event.timestampMs,
                             latencyMs: event.timestampMs - earliestDown
                         )
-                    ]
+                    )
                 }
             }
         }
 
-        return []
+        return emitted
     }
 
     private func handleKeyUp(
@@ -323,24 +333,6 @@ public final class GestureEngine {
             || press.consumedByImmediateDown
         {
             return []
-        }
-
-        // If held `>= 600 ms` right as release arrives (without an intervening `tick`), emit `.hold`.
-        if mask.contains(.hold),
-            event.timestampMs >= press.downMs,
-            (event.timestampMs - press.downMs) >= config.holdThresholdMs
-        {
-            return [
-                ResolvedGesture(
-                    key: press.key,
-                    keys: [press.key],
-                    modifiers: press.modifiers,
-                    kind: .hold,
-                    source: press.source,
-                    resolvedAtMs: event.timestampMs,
-                    latencyMs: event.timestampMs - press.downMs
-                )
-            ]
         }
 
         // If `.doubleTap` is enabled, wait up to `280 ms` before resolving `.singleTap`.

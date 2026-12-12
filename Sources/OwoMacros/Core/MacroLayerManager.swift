@@ -13,7 +13,6 @@ public enum MacroAction: Sendable, Equatable {
 public struct MacroBinding: Sendable, Equatable {
     public let id: String
     public let key: String
-    public let chordKeys: [String]?
     public let modifiers: Set<String>
     public let gesture: GestureKind
     public let action: MacroAction
@@ -21,14 +20,12 @@ public struct MacroBinding: Sendable, Equatable {
     public init(
         id: String,
         key: String,
-        chordKeys: [String]? = nil,
         modifiers: Set<String> = [],
         gesture: GestureKind,
         action: MacroAction
     ) {
         self.id = id
         self.key = key
-        self.chordKeys = chordKeys?.sorted()
         self.modifiers = modifiers
         self.gesture = gesture
         self.action = action
@@ -40,8 +37,7 @@ public struct MacroBinding: Sendable, Equatable {
         }
         switch (gesture, resolved.kind) {
         case (.chord(let expected), .chord(let actual)):
-            let canonicalExpected = (chordKeys ?? expected).sorted()
-            return canonicalExpected == actual.sorted()
+            return expected.sorted() == actual.sorted()
         case (.keyDown, .keyDown), (.singleTap, .singleTap), (.doubleTap, .doubleTap), (.hold, .hold):
             return key == resolved.key
         default:
@@ -87,10 +83,14 @@ public struct ActiveMacroLayer: Sendable, Equatable {
 /// support, renewable `ttl_ms` leases, and `EVFILT_PROC` auto-pop on target process exit.
 public final class MacroLayerManager: @unchecked Sendable {
     private let lock = NSLock()
+    /// Serializes `processWatcher.watch`/`unwatch` transitions so concurrent `applyStateDelta` and
+    /// `expireLeases` can never race to drop an active PID's `EVFILT_PROC` watch.
+    private let watcherLock = NSLock()
     private let clock: MacroClock
     private let processWatcher: ProcessExitWatcher?
     private var definitions: [String: RegisteredMacroLayer] = [:]
     private var active: [String: ActiveMacroLayer] = [:]
+    private var watchedPids: Set<Int32> = []
 
     public init(clock: MacroClock, processWatcher: ProcessExitWatcher? = nil) {
         self.clock = clock
@@ -105,25 +105,7 @@ public final class MacroLayerManager: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Unregisters a layer definition and pops it if currently active.
-    public func unregisterLayer(layerId: String) {
-        var pidToUnwatch: Int32?
-        lock.lock()
-        definitions.removeValue(forKey: layerId)
-        if let removed = active.removeValue(forKey: layerId), let pid = removed.ownerPid {
-            if !active.values.contains(where: { $0.ownerPid == pid }) {
-                pidToUnwatch = pid
-            }
-        }
-        lock.unlock()
-
-        if let pid = pidToUnwatch {
-            processWatcher?.unwatch(pid: pid)
-        }
-    }
-
-    /// Evaluates a `StateEntry` snapshot (e.g. from `state.watch` initial snapshot) against all
-    /// registered `macro_layers[]` triggers.
+    /// Evaluates a `StateEntry` snapshot (e.g. from `state.watch`) against all registered layers.
     public func applyStateEntry(_ entry: StateEntry, ownerPid: Int32? = nil) throws {
         let delta = StateDeltaParams(
             serviceId: entry.serviceId,
@@ -138,26 +120,31 @@ public final class MacroLayerManager: @unchecked Sendable {
     }
 
     /// Evaluates an incoming `StateDeltaParams` update against all registered `macro_layers[]`.
-    /// Matching state activates or renews the layer (and arms `EVFILT_PROC` on `ownerPid`);
-    /// non-matching or removed state immediately pops the layer.
+    /// Matching state activates or renews the layer (arming `EVFILT_PROC` on `ownerPid`, rotating
+    /// old PIDs, and rolling back if `watch()` fails); non-matching or removed state pops the layer.
     public func applyStateDelta(_ delta: StateDeltaParams, ownerPid: Int32? = nil) throws {
         let nowMs = clock.nowMs()
-        var pidsToWatch: [Int32] = []
-        var pidsToUnwatch: [Int32] = []
+        watcherLock.lock()
+        defer { watcherLock.unlock() }
 
         lock.lock()
         let matchingDefs = definitions.values.filter {
             $0.spec.whenState.serviceId == delta.serviceId && $0.spec.whenState.key == delta.key
         }
+        lock.unlock()
 
         for def in matchingDefs {
             let layerId = def.spec.layerId
             let shouldActivate = !delta.removed && Self.triggerMatches(def.spec.whenState, delta: delta)
 
             if shouldActivate {
-                let effectivePid = ownerPid
-                    ?? delta.payload?["owner_pid"]?.intValue.flatMap { Int32(exactly: $0) }
-                    ?? def.ownerPid
+                let payloadPid = delta.payload?["owner_pid"]?.intValue
+                    .flatMap { Int32(exactly: $0) }
+                    .flatMap { $0 > 0 ? $0 : nil }
+                let explicitPid = ownerPid.flatMap { $0 > 0 ? $0 : nil }
+                let defPid = def.ownerPid.flatMap { $0 > 0 ? $0 : nil }
+                let effectivePid = explicitPid ?? payloadPid ?? defPid
+
                 let expiresAt: UInt64?
                 if let ttl = def.spec.ttlMs {
                     let (sum, overflow) = nowMs.addingReportingOverflow(ttl)
@@ -165,11 +152,8 @@ public final class MacroLayerManager: @unchecked Sendable {
                 } else {
                     expiresAt = nil
                 }
-                let alreadyWatchingPid = effectivePid.map { pid in
-                    active.values.contains { $0.ownerPid == pid }
-                } ?? false
 
-                active[layerId] = ActiveMacroLayer(
+                let newLayer = ActiveMacroLayer(
                     layerId: layerId,
                     ownerServiceId: def.spec.whenState.serviceId,
                     ownerPid: effectivePid,
@@ -180,23 +164,45 @@ public final class MacroLayerManager: @unchecked Sendable {
                     bindings: def.bindings
                 )
 
-                if let pid = effectivePid, pid > 0, !alreadyWatchingPid {
-                    pidsToWatch.append(pid)
-                }
-            } else if let removed = active.removeValue(forKey: layerId), let pid = removed.ownerPid {
-                if !active.values.contains(where: { $0.ownerPid == pid }) {
-                    pidsToUnwatch.append(pid)
-                }
-            }
-        }
-        lock.unlock()
+                lock.lock()
+                let previousLayer = active[layerId]
+                active[layerId] = newLayer
+                let needsWatch = effectivePid.map { !watchedPids.contains($0) } ?? false
+                lock.unlock()
 
-        for pid in pidsToUnwatch {
-            processWatcher?.unwatch(pid: pid)
-        }
-        for pid in pidsToWatch {
-            try processWatcher?.watch(pid: pid) { [weak self] exitedPid in
-                self?.handleProcessExit(pid: exitedPid)
+                if let pid = effectivePid, needsWatch {
+                    do {
+                        lock.lock()
+                        watchedPids.insert(pid)
+                        lock.unlock()
+                        try processWatcher?.watch(pid: pid) { [weak self] exitedPid in
+                            self?.handleProcessExit(pid: exitedPid)
+                        }
+                    } catch {
+                        // Roll back layer activation on watch failure so no unguarded layer stays active.
+                        lock.lock()
+                        watchedPids.remove(pid)
+                        if let prev = previousLayer {
+                            active[layerId] = prev
+                        } else {
+                            active.removeValue(forKey: layerId)
+                        }
+                        lock.unlock()
+                        throw error
+                    }
+                }
+
+                // If renewal rotated `ownerPid`, unwatch the previous PID when no active layer uses it.
+                if let oldPid = previousLayer?.ownerPid, oldPid != effectivePid {
+                    unwatchIfUnusedLocked(pid: oldPid)
+                }
+            } else {
+                lock.lock()
+                let removed = active.removeValue(forKey: layerId)
+                lock.unlock()
+                if let oldPid = removed?.ownerPid {
+                    unwatchIfUnusedLocked(pid: oldPid)
+                }
             }
         }
     }
@@ -205,8 +211,11 @@ public final class MacroLayerManager: @unchecked Sendable {
     @discardableResult
     public func expireLeases(nowMs: UInt64? = nil) -> [String] {
         let now = nowMs ?? clock.nowMs()
+        watcherLock.lock()
+        defer { watcherLock.unlock() }
+
         var expiredIds: [String] = []
-        var pidsToUnwatch: [Int32] = []
+        var candidatePids: Set<Int32> = []
 
         lock.lock()
         for (layerId, layer) in active {
@@ -214,21 +223,15 @@ public final class MacroLayerManager: @unchecked Sendable {
                 expiredIds.append(layerId)
             }
         }
-        var candidatePids: [Int32] = []
         for id in expiredIds {
             if let removed = active.removeValue(forKey: id), let pid = removed.ownerPid {
-                candidatePids.append(pid)
-            }
-        }
-        for pid in candidatePids {
-            if !active.values.contains(where: { $0.ownerPid == pid }) {
-                pidsToUnwatch.append(pid)
+                candidatePids.insert(pid)
             }
         }
         lock.unlock()
 
-        for pid in pidsToUnwatch {
-            processWatcher?.unwatch(pid: pid)
+        for pid in candidatePids {
+            unwatchIfUnusedLocked(pid: pid)
         }
         return expiredIds
     }
@@ -238,6 +241,7 @@ public final class MacroLayerManager: @unchecked Sendable {
     public func handleProcessExit(pid: Int32) -> [String] {
         var popped: [String] = []
         lock.lock()
+        watchedPids.remove(pid)
         for (layerId, layer) in active where layer.ownerPid == pid {
             popped.append(layerId)
         }
@@ -270,15 +274,36 @@ public final class MacroLayerManager: @unchecked Sendable {
         activeLayers(nowMs: nowMs).first
     }
 
-    /// Returns `true` when any active layer requires `0 ms` key-down dispatch for `key`.
-    public func requiresZeroDownLag(forKey key: String, nowMs: UInt64? = nil) -> Bool {
+    /// Returns `true` iff an active `zeroDownLag` layer expects immediate `.keyDown` dispatch
+    /// for `(key, modifiers)` (leaving `.hold`/`.doubleTap`/`.singleTap` bindings unaffected).
+    public func requiresZeroDownLag(
+        forKey key: String,
+        modifiers: Set<String> = [],
+        nowMs: UInt64? = nil
+    ) -> Bool {
         let layers = activeLayers(nowMs: nowMs)
         for layer in layers where layer.zeroDownLag {
-            if layer.bindings.isEmpty || layer.bindings.contains(where: { $0.key == key }) {
+            if layer.bindings.isEmpty {
+                return true
+            }
+            if layer.bindings.contains(where: {
+                $0.key == key && $0.modifiers == modifiers && $0.gesture == .keyDown
+            }) {
                 return true
             }
         }
         return false
+    }
+
+    private func unwatchIfUnusedLocked(pid: Int32) {
+        lock.lock()
+        let stillReferenced = active.values.contains(where: { $0.ownerPid == pid })
+        let shouldUnwatch = !stillReferenced && watchedPids.remove(pid) != nil
+        lock.unlock()
+
+        if shouldUnwatch {
+            processWatcher?.unwatch(pid: pid)
+        }
     }
 
     private static func triggerMatches(_ trigger: MacroLayerTrigger, delta: StateDeltaParams) -> Bool {

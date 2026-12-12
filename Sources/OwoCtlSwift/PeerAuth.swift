@@ -72,7 +72,6 @@ public struct PeerAuthPolicy: Sendable, Equatable {
     }
 
     public static let clientDefault = PeerAuthPolicy(allowLaunchdActivation: true)
-    public static let serverStrict = PeerAuthPolicy(allowLaunchdActivation: false)
 }
 
 /// Verified outcome of a macOS `launchd` socket-activation peer policy check.
@@ -110,8 +109,8 @@ public func validateAuditTokenFields(
         )
     }
     let tokenPidRaw = token.words[AUDIT_TOKEN_PID_INDEX]
-    if tokenPidRaw == 0 {
-        throw OwoCtlError.peerAuth("LOCAL_PEERTOKEN contains zero pid")
+    if tokenPidRaw == 0 || tokenPidRaw > UInt32(Int32.max) {
+        throw OwoCtlError.peerAuth("LOCAL_PEERTOKEN contains invalid pid \(tokenPidRaw)")
     }
     if let expectedPid {
         if expectedPid <= 0 || tokenPidRaw != UInt32(expectedPid) {

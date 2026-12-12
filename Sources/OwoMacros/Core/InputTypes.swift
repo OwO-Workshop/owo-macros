@@ -112,6 +112,8 @@ public struct ResolvedGesture: Sendable, Equatable {
 }
 
 /// Parser converting `owod` `event.emit` frames on topic `hw.input.key` into `UnifiedInputEvent`.
+/// Always stamps `timestampMs` from the local monotonic `MacroClock` (`nowMs`) so external
+/// Unix-epoch timestamps never corrupt monotonic TTL leases or hold timers.
 public enum HwInputKeyParser {
     public static let topicName = "hw.input.key"
 
@@ -137,18 +139,12 @@ public enum HwInputKeyParser {
                 }
             }
         }
-        let tsMs: UInt64
-        if let rawTs = event.payload["ts_ms"]?.intValue, rawTs >= 0 {
-            tsMs = UInt64(rawTs)
-        } else {
-            tsMs = nowMs
-        }
         return UnifiedInputEvent(
             source: .hardwareKey,
             key: key,
             modifiers: modifiers,
             phase: pressed ? .down : .up,
-            timestampMs: tsMs
+            timestampMs: nowMs
         )
     }
 }
@@ -185,11 +181,12 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
     private var tapPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var activeRunLoop: CFRunLoop?
-    private var callbackBox: CallbackBox?
+    private var retainedBox: Unmanaged<CallbackBox>?
 
     private final class CallbackBox: @unchecked Sendable {
         let clock: MacroClock
         let handler: @Sendable (UnifiedInputEvent) -> Void
+        var tapPort: CFMachPort?
 
         init(clock: MacroClock, handler: @escaping @Sendable (UnifiedInputEvent) -> Void) {
             self.clock = clock
@@ -214,19 +211,29 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
     }
 
     public func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {
+        // Tear down any existing tap first so repeated start() never leaks ports or frees an active box.
+        stop()
+
         // Fail closed when macOS Accessibility permissions are missing (AGENTS.md §2).
         guard isAccessibilityTrusted() else {
             throw GlobalHotkeyError.accessibilityPermissionDenied
         }
 
         let box = CallbackBox(clock: clock, handler: handler)
-        let userInfo = Unmanaged.passUnretained(box).toOpaque()
+        let retained = Unmanaged.passRetained(box)
+        let userInfo = retained.toOpaque()
         let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
 
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
+            let box = Unmanaged<CallbackBox>.fromOpaque(refcon).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let port = box.tapPort {
+                    CGEvent.tapEnable(tap: port, enable: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }
             if type == .keyDown || type == .keyUp {
-                let box = Unmanaged<CallbackBox>.fromOpaque(refcon).takeUnretainedValue()
                 let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
                 let mods = CGEventTapHotkeySource.extractModifiers(event.flags)
                 let unified = UnifiedInputEvent(
@@ -250,20 +257,27 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
             callback: callback,
             userInfo: userInfo
         ) else {
+            retained.release()
             throw GlobalHotkeyError.eventTapCreationFailed
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            retained.release()
+            throw GlobalHotkeyError.eventTapCreationFailed
+        }
+
+        box.tapPort = port
+        let currentRunLoop = CFRunLoopGetCurrent()
+
         lock.lock()
-        self.callbackBox = box
+        self.retainedBox = retained
         self.tapPort = port
         self.runLoopSource = source
-        self.activeRunLoop = CFRunLoopGetCurrent()
+        self.activeRunLoop = currentRunLoop
         lock.unlock()
 
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-        }
+        CFRunLoopAddSource(currentRunLoop, source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
     }
 
@@ -272,18 +286,24 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
         let port = tapPort
         let source = runLoopSource
         let runLoop = activeRunLoop
+        let boxRef = retainedBox
         tapPort = nil
         runLoopSource = nil
         activeRunLoop = nil
-        callbackBox = nil
+        retainedBox = nil
         lock.unlock()
 
+        // Disable, invalidate, and detach from RunLoop BEFORE releasing retained CallbackBox.
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
         }
         if let source, let runLoop {
             CFRunLoopRemoveSource(runLoop, source, .commonModes)
+        }
+        if let boxRef {
+            boxRef.takeUnretainedValue().tapPort = nil
+            boxRef.release()
         }
     }
 

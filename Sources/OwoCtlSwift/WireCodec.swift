@@ -82,6 +82,22 @@ public enum WireEnvelope: Sendable, Equatable {
     }
 }
 
+/// Single-pass dynamic coding key for strict unknown-field rejection on `WireEnvelope`.
+private struct AnyCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
+    }
+}
+
 extension WireEnvelope: Codable {
     private enum EnvelopeKey: String, CodingKey {
         case type
@@ -96,23 +112,21 @@ extension WireEnvelope: Codable {
     }
 
     public init(from decoder: Decoder) throws {
-        let rawMap = try decoder.singleValueContainer().decode([String: JSONValue].self)
+        let allContainer = try decoder.container(keyedBy: AnyCodingKey.self)
+        let presentKeys = Set(allContainer.allKeys.map(\.stringValue))
         let allowedKeys: Set<String> = ["type", "id", "ok", "method", "seq", "ts_ms", "params", "result", "error"]
-        for key in rawMap.keys where !allowedKeys.contains(key) {
+        for key in presentKeys where !allowedKeys.contains(key) {
             throw OwoCtlError.invalidFrame("unknown field '\(key)' in wire envelope")
         }
 
-        guard case .string(let kind) = rawMap["type"] else {
-            throw OwoCtlError.invalidFrame("envelope missing string field 'type'")
-        }
-
         let container = try decoder.container(keyedBy: EnvelopeKey.self)
+        let kind = try container.decode(String.self, forKey: .type)
         let env: WireEnvelope
+
         switch kind {
         case "req":
-            if rawMap["ok"] != nil || rawMap["seq"] != nil || rawMap["ts_ms"] != nil
-                || rawMap["result"] != nil || rawMap["error"] != nil
-            {
+            let forbidden: Set<String> = ["ok", "seq", "ts_ms", "result", "error"]
+            if !presentKeys.isDisjoint(with: forbidden) {
                 throw OwoCtlError.invalidFrame("unexpected field in req envelope")
             }
             let id = try container.decode(UInt64.self, forKey: .id)
@@ -121,21 +135,20 @@ extension WireEnvelope: Codable {
             env = .req(id: id, method: method, params: params)
 
         case "res":
-            if rawMap["method"] != nil || rawMap["seq"] != nil || rawMap["ts_ms"] != nil
-                || rawMap["params"] != nil
-            {
+            let forbidden: Set<String> = ["method", "seq", "ts_ms", "params"]
+            if !presentKeys.isDisjoint(with: forbidden) {
                 throw OwoCtlError.invalidFrame("unexpected field in res envelope")
             }
             let id = try container.decode(UInt64.self, forKey: .id)
             let ok = try container.decode(Bool.self, forKey: .ok)
             if ok {
-                if rawMap["error"] != nil {
+                if presentKeys.contains("error") {
                     throw OwoCtlError.invalidFrame("res envelope with ok=true cannot carry error")
                 }
                 let result = try container.decode([String: JSONValue].self, forKey: .result)
                 env = .resOk(id: id, result: result)
             } else {
-                if rawMap["result"] != nil {
+                if presentKeys.contains("result") {
                     throw OwoCtlError.invalidFrame("res envelope with ok=false cannot carry result")
                 }
                 let error = try container.decode(ErrorObject.self, forKey: .error)
@@ -143,7 +156,8 @@ extension WireEnvelope: Codable {
             }
 
         case "notify":
-            if rawMap["id"] != nil || rawMap["ok"] != nil || rawMap["result"] != nil || rawMap["error"] != nil {
+            let forbidden: Set<String> = ["id", "ok", "result", "error"]
+            if !presentKeys.isDisjoint(with: forbidden) {
                 throw OwoCtlError.invalidFrame("unexpected field in notify envelope")
             }
             let method = try container.decode(String.self, forKey: .method)
@@ -153,10 +167,8 @@ extension WireEnvelope: Codable {
             env = .notify(method: method, seq: seq, tsMs: tsMs, params: params)
 
         case "ping", "pong":
-            if rawMap["id"] != nil || rawMap["ok"] != nil || rawMap["method"] != nil
-                || rawMap["seq"] != nil || rawMap["params"] != nil || rawMap["result"] != nil
-                || rawMap["error"] != nil
-            {
+            let forbidden: Set<String> = ["id", "ok", "method", "seq", "params", "result", "error"]
+            if !presentKeys.isDisjoint(with: forbidden) {
                 throw OwoCtlError.invalidFrame("unexpected field in \(kind) envelope")
             }
             let tsMs = try container.decode(UInt64.self, forKey: .tsMs)
@@ -201,6 +213,30 @@ extension WireEnvelope: Codable {
             try container.encode("pong", forKey: .type)
             try container.encode(tsMs, forKey: .tsMs)
         }
+    }
+}
+
+/// Direct single-pass encoder for typed request/notify envelopes (avoids double JSON round-trip on hot paths).
+private struct TypedReqEnvelope<P: Encodable>: Encodable {
+    let type = "req"
+    let id: UInt64
+    let method: String
+    let params: P
+}
+
+private struct TypedNotifyEnvelope<P: Encodable>: Encodable {
+    let type = "notify"
+    let method: String
+    let seq: UInt64?
+    let tsMs: UInt64?
+    let params: P
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case method
+        case seq
+        case tsMs = "ts_ms"
+        case params
     }
 }
 
@@ -286,31 +322,144 @@ public enum WireCodec {
         }
     }
 
-    /// Encodes a `WireEnvelope` into a compact `u32 BE` length-prefixed UTF-8 JSON frame.
+    /// Encodes a `WireEnvelope` into a compact `u32 BE` length-prefixed UTF-8 JSON frame
+    /// using the zero-reflection `JSONValue` UTF-8 writer.
     public static func encodeEnvelope(
         _ envelope: WireEnvelope,
         maxFrameBytes: Int = MAX_FRAME_BYTES
     ) throws -> Data {
         try envelope.validate()
-        let encoder = JSONEncoder()
+        let obj: [String: JSONValue]
+        switch envelope {
+        case .req(let id, let method, let params):
+            obj = [
+                "type": .string("req"),
+                "id": .uint(id),
+                "method": .string(method),
+                "params": .object(params),
+            ]
+        case .resOk(let id, let result):
+            obj = [
+                "type": .string("res"),
+                "id": .uint(id),
+                "ok": .bool(true),
+                "result": .object(result),
+            ]
+        case .resErr(let id, let error):
+            var errObj: [String: JSONValue] = [
+                "code": .string(error.code.rawValue),
+                "message": .string(error.message),
+                "retryable": .bool(error.retryable),
+            ]
+            if let approvalId = error.approvalId { errObj["approval_id"] = .string(approvalId) }
+            if let data = error.data { errObj["data"] = .object(data) }
+            obj = [
+                "type": .string("res"),
+                "id": .uint(id),
+                "ok": .bool(false),
+                "error": .object(errObj),
+            ]
+        case .notify(let method, let seq, let tsMs, let params):
+            var map: [String: JSONValue] = [
+                "type": .string("notify"),
+                "method": .string(method),
+                "params": .object(params),
+            ]
+            if let seq { map["seq"] = .uint(seq) }
+            if let tsMs { map["ts_ms"] = .uint(tsMs) }
+            obj = map
+        case .ping(let tsMs):
+            obj = ["type": .string("ping"), "ts_ms": .uint(tsMs)]
+        case .pong(let tsMs):
+            obj = ["type": .string("pong"), "ts_ms": .uint(tsMs)]
+        }
+        let payload = try JSONValue.object(obj).encodeUTF8()
+        return try frameJsonPayload(payload, maxFrameBytes: maxFrameBytes)
+    }
+
+    /// Zero-reflection hot-path encoder for `service.call` requests.
+    public static func encodeServiceCallRequest(
+        id: UInt64,
+        params: ServiceCallParams,
+        maxFrameBytes: Int = MAX_FRAME_BYTES
+    ) throws -> Data {
+        guard id > 0 else {
+            throw OwoCtlError.invalidParams("req.id must be >= 1")
+        }
+        var pObj: [String: JSONValue] = [
+            "service_id": .string(params.serviceId),
+            "action": .string(params.action),
+            "arguments": .object(params.arguments),
+        ]
+        if let timeoutMs = params.timeoutMs { pObj["timeout_ms"] = .uint(timeoutMs) }
+        if !params.callStack.isEmpty { pObj["call_stack"] = .array(params.callStack.map { .string($0) }) }
+        if let deadline = params.deadlineUnixMs { pObj["deadline_unix_ms"] = .uint(deadline) }
+        if let idem = params.idempotencyKey { pObj["idempotency_key"] = .string(idem) }
+        if let targetHost = params.targetHost { pObj["target_host"] = .string(targetHost) }
+        return try encodeEnvelope(.req(id: id, method: "service.call", params: pObj), maxFrameBytes: maxFrameBytes)
+    }
+
+    /// Zero-reflection hot-path encoder for `log.emit` notifications.
+    public static func encodeLogEmitNotify(
+        params: LogEmitParams,
+        maxFrameBytes: Int = MAX_FRAME_BYTES
+    ) throws -> Data {
+        var pObj: [String: JSONValue] = [
+            "level": .string(params.level.rawValue),
+            "service": .string(params.service),
+            "kind": .string(params.kind.rawValue),
+            "message": .string(params.message),
+            "payload": params.payload,
+        ]
+        if let tsMs = params.tsMs { pObj["ts_ms"] = .uint(tsMs) }
+        if let tsMonoNs = params.tsMonoNs { pObj["ts_mono_ns"] = .uint(tsMonoNs) }
+        if let sessionId = params.sessionId { pObj["session_id"] = .string(sessionId) }
+        if let opId = params.opId { pObj["op_id"] = .string(opId) }
+        return try encodeEnvelope(.notify(method: "log.emit", seq: nil, tsMs: params.tsMs, params: pObj), maxFrameBytes: maxFrameBytes)
+    }
+
+    /// Single-pass typed `req` frame encoder for low-latency RPC hot paths.
+    public static func encodeTypedRequest<P: Encodable>(
+        id: UInt64,
+        method: String,
+        params: P,
+        maxFrameBytes: Int = MAX_FRAME_BYTES
+    ) throws -> Data {
+        guard id > 0 else {
+            throw OwoCtlError.invalidParams("req.id must be >= 1")
+        }
+        guard isValidMethodName(method) else {
+            throw OwoCtlError.invalidParams("invalid req.method '\(method)'")
+        }
         let payload: Data
         do {
-            payload = try encoder.encode(envelope)
+            payload = try JSONEncoder().encode(TypedReqEnvelope(id: id, method: method, params: params))
         } catch {
-            throw OwoCtlError.invalidFrame("failed to serialize envelope: \(error)")
+            throw OwoCtlError.invalidFrame("failed to serialize typed req: \(error)")
         }
-        let cap = min(maxFrameBytes, MAX_FRAME_BYTES)
-        if payload.isEmpty {
-            throw OwoCtlError.invalidFrame("serialized envelope cannot be empty")
+        return try frameJsonPayload(payload, maxFrameBytes: maxFrameBytes)
+    }
+
+    /// Single-pass typed `notify` frame encoder for low-latency `log.emit` hot paths.
+    public static func encodeTypedNotify<P: Encodable>(
+        method: String,
+        seq: UInt64? = nil,
+        tsMs: UInt64? = nil,
+        params: P,
+        maxFrameBytes: Int = MAX_FRAME_BYTES
+    ) throws -> Data {
+        guard isValidMethodName(method) else {
+            throw OwoCtlError.invalidParams("invalid notify.method '\(method)'")
         }
-        if payload.count > cap {
-            throw OwoCtlError.frameTooLarge(len: payload.count, max: cap)
+        let payload: Data
+        do {
+            payload = try JSONEncoder().encode(
+                TypedNotifyEnvelope(method: method, seq: seq, tsMs: tsMs, params: params)
+            )
+        } catch {
+            throw OwoCtlError.invalidFrame("failed to serialize typed notify: \(error)")
         }
-        let headerWord = UInt32(payload.count).bigEndian
-        var frame = Data(capacity: FRAME_HEADER_LEN + payload.count)
-        withUnsafeBytes(of: headerWord) { frame.append(contentsOf: $0) }
-        frame.append(payload)
-        return frame
+        return try frameJsonPayload(payload, maxFrameBytes: maxFrameBytes)
     }
 
     /// Encodes an `inband` MSB binary frame (`bit 31 = 1`, `bit 30 = 0`).
@@ -333,24 +482,8 @@ public enum WireCodec {
         return out
     }
 
-    /// Encodes a multiplexed `WireFrame` (`control` JSON or `bit 31` `inband` binary).
-    public static func encodeWireFrame(
-        _ frame: WireFrame,
-        maxFrameBytes: Int = MAX_FRAME_BYTES
-    ) throws -> Data {
-        switch frame {
-        case .control(let envelope):
-            return try encodeEnvelope(envelope, maxFrameBytes: maxFrameBytes)
-        case .inband(let inband):
-            return try encodeInbandFrame(
-                streamId: inband.streamId,
-                payload: inband.payload,
-                maxFrameBytes: maxFrameBytes
-            )
-        }
-    }
-
-    /// Decodes a validated JSON payload (without the 4-byte length prefix) into a `WireEnvelope`.
+    /// Decodes a validated JSON payload (without the 4-byte length prefix) into a `WireEnvelope`
+    /// using the zero-throw `JSONValue.parseUTF8` parser for `< 150 us` p99 control dispatch.
     public static func decodePayload(_ payload: Data) throws -> WireEnvelope {
         if payload.isEmpty {
             throw OwoCtlError.invalidFrame("zero-length payload is forbidden")
@@ -362,29 +495,123 @@ public enum WireCodec {
             throw OwoCtlError.invalidUtf8("wire payload is not valid UTF-8")
         }
         try checkJsonDepth(payload, maxDepth: MAX_JSON_DEPTH)
-        do {
-            return try JSONDecoder().decode(WireEnvelope.self, from: payload)
-        } catch let err as OwoCtlError {
-            throw err
-        } catch {
-            throw OwoCtlError.invalidFrame("malformed or invalid envelope JSON: \(error)")
+        let parsed = try JSONValue.parseUTF8(payload, maxDepth: MAX_JSON_DEPTH)
+        guard case .object(let map) = parsed else {
+            throw OwoCtlError.invalidFrame("wire envelope must be a JSON object")
         }
+        return try buildEnvelope(from: map)
     }
 
-    /// Decodes a complete `u32 BE` length-prefixed JSON control frame.
+    private static func buildEnvelope(from map: [String: JSONValue]) throws -> WireEnvelope {
+        let allowedKeys: Set<String> = ["type", "id", "ok", "method", "seq", "ts_ms", "params", "result", "error"]
+        for key in map.keys where !allowedKeys.contains(key) {
+            throw OwoCtlError.invalidFrame("unknown field '\(key)' in wire envelope")
+        }
+        guard case .string(let kind) = map["type"] else {
+            throw OwoCtlError.invalidFrame("envelope missing string field 'type'")
+        }
+        let env: WireEnvelope
+        switch kind {
+        case "req":
+            if map["ok"] != nil || map["seq"] != nil || map["ts_ms"] != nil || map["result"] != nil || map["error"] != nil {
+                throw OwoCtlError.invalidFrame("unexpected field in req envelope")
+            }
+            guard let id = map["id"]?.uintValue else {
+                throw OwoCtlError.invalidFrame("req envelope missing uint64 'id'")
+            }
+            guard let method = map["method"]?.stringValue else {
+                throw OwoCtlError.invalidFrame("req envelope missing string 'method'")
+            }
+            guard let params = map["params"]?.objectValue else {
+                throw OwoCtlError.invalidFrame("req envelope missing object 'params'")
+            }
+            env = .req(id: id, method: method, params: params)
+
+        case "res":
+            if map["method"] != nil || map["seq"] != nil || map["ts_ms"] != nil || map["params"] != nil {
+                throw OwoCtlError.invalidFrame("unexpected field in res envelope")
+            }
+            guard let id = map["id"]?.uintValue else {
+                throw OwoCtlError.invalidFrame("res envelope missing uint64 'id'")
+            }
+            guard let ok = map["ok"]?.boolValue else {
+                throw OwoCtlError.invalidFrame("res envelope missing bool 'ok'")
+            }
+            if ok {
+                if map["error"] != nil {
+                    throw OwoCtlError.invalidFrame("res envelope with ok=true cannot carry error")
+                }
+                guard let result = map["result"]?.objectValue else {
+                    throw OwoCtlError.invalidFrame("res envelope missing object 'result'")
+                }
+                env = .resOk(id: id, result: result)
+            } else {
+                if map["result"] != nil {
+                    throw OwoCtlError.invalidFrame("res envelope with ok=false cannot carry result")
+                }
+                guard let errMap = map["error"]?.objectValue else {
+                    throw OwoCtlError.invalidFrame("res envelope missing object 'error'")
+                }
+                guard let codeStr = errMap["code"]?.stringValue,
+                    let code = ErrorCode(rawValue: codeStr),
+                    let msg = errMap["message"]?.stringValue
+                else {
+                    throw OwoCtlError.invalidFrame("malformed error object in res envelope")
+                }
+                let retryable = errMap["retryable"]?.boolValue ?? false
+                let approvalId = errMap["approval_id"]?.stringValue
+                let data = errMap["data"]?.objectValue
+                env = .resErr(
+                    id: id,
+                    error: ErrorObject(code: code, message: msg, retryable: retryable, approvalId: approvalId, data: data)
+                )
+            }
+
+        case "notify":
+            if map["id"] != nil || map["ok"] != nil || map["result"] != nil || map["error"] != nil {
+                throw OwoCtlError.invalidFrame("unexpected field in notify envelope")
+            }
+            guard let method = map["method"]?.stringValue else {
+                throw OwoCtlError.invalidFrame("notify envelope missing string 'method'")
+            }
+            guard let params = map["params"]?.objectValue else {
+                throw OwoCtlError.invalidFrame("notify envelope missing object 'params'")
+            }
+            let seq = map["seq"].flatMap { $0 == .null ? nil : $0.uintValue }
+            let tsMs = map["ts_ms"].flatMap { $0 == .null ? nil : $0.uintValue }
+            env = .notify(method: method, seq: seq, tsMs: tsMs, params: params)
+
+        case "ping", "pong":
+            if map["id"] != nil || map["ok"] != nil || map["method"] != nil || map["seq"] != nil
+                || map["params"] != nil || map["result"] != nil || map["error"] != nil
+            {
+                throw OwoCtlError.invalidFrame("unexpected field in \(kind) envelope")
+            }
+            guard let tsMs = map["ts_ms"]?.uintValue else {
+                throw OwoCtlError.invalidFrame("\(kind) envelope missing uint64 'ts_ms'")
+            }
+            env = (kind == "ping") ? .ping(tsMs: tsMs) : .pong(tsMs: tsMs)
+
+        default:
+            throw OwoCtlError.invalidFrame("unknown envelope type '\(kind)'")
+        }
+        try env.validate()
+        return env
+    }
+
+    /// Decodes a complete `u32 BE` length-prefixed JSON control frame (rejects `bit 31` inband).
     public static func decodeEnvelopeFrame(
         _ frameBytes: Data,
         maxFrameBytes: Int = MAX_FRAME_BYTES
     ) throws -> WireEnvelope {
-        let word = try readHeaderWord(frameBytes)
-        let declaredLen = try validateJsonFrameHeader(word, maxFrameBytes: maxFrameBytes)
-        let body = frameBytes.dropFirst(FRAME_HEADER_LEN)
-        guard body.count == declaredLen else {
+        switch try decodeWireFrame(frameBytes, maxFrameBytes: maxFrameBytes) {
+        case .control(let envelope):
+            return envelope
+        case .inband:
             throw OwoCtlError.invalidFrame(
-                "declared length \(declaredLen) does not match payload length \(body.count)"
+                "unexpected inband binary frame (bit 31 = 1) on JSON control decoder"
             )
         }
-        return try decodePayload(Data(body))
     }
 
     /// Decodes a complete multiplexed `u32 BE` wire frame (`control` JSON or `inband` binary).
@@ -414,6 +641,21 @@ public enum WireCodec {
             let payload = Data(bodyData.dropFirst(INBAND_STREAM_ID_LEN))
             return .inband(InbandFrame(streamId: streamId, payload: payload))
         }
+    }
+
+    private static func frameJsonPayload(_ payload: Data, maxFrameBytes: Int) throws -> Data {
+        let cap = min(maxFrameBytes, MAX_FRAME_BYTES)
+        if payload.isEmpty {
+            throw OwoCtlError.invalidFrame("serialized envelope cannot be empty")
+        }
+        if payload.count > cap {
+            throw OwoCtlError.frameTooLarge(len: payload.count, max: cap)
+        }
+        let headerWord = UInt32(payload.count).bigEndian
+        var frame = Data(capacity: FRAME_HEADER_LEN + payload.count)
+        withUnsafeBytes(of: headerWord) { frame.append(contentsOf: $0) }
+        frame.append(payload)
+        return frame
     }
 
     static func readHeaderWord(_ bytes: Data) throws -> UInt32 {

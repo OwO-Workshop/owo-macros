@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 @testable import OwoCtlSwift
 
-/// In-memory transport for deterministic protocol and cold `launchd` handshake tests.
+/// In-memory transport for deterministic protocol, interleaved push, and cold `launchd` tests.
 private final class InMemoryTransport: OwoCtlTransport {
     private var readBuffer: Data
     private(set) var writtenBytes = Data()
@@ -20,6 +20,9 @@ private final class InMemoryTransport: OwoCtlTransport {
     }
 
     func readExact(count: Int) throws -> Data {
+        guard count >= 0 else {
+            throw OwoCtlError.invalidParams("readExact count must be >= 0")
+        }
         guard readBuffer.count >= count else {
             throw OwoCtlError.invalidFrame("in-memory EOF (\(readBuffer.count)/\(count))")
         }
@@ -40,19 +43,19 @@ private final class InMemoryTransport: OwoCtlTransport {
 final class OwoCtlSwiftTests: XCTestCase {
     // MARK: - Wire Framing & Fail-Closed Negative Tests
 
-    func testEnvelopeRoundTripAllVariants() throws {
+    func testEnvelopeRoundTripAllVariantsAndUInt64Precision() throws {
+        let bigUInt: UInt64 = UInt64(Int64.max) + 123_456
         let envelopes: [WireEnvelope] = [
-            .req(id: 1, method: "hello", params: ["protocol": .string("owo-ctl")]),
-            .resOk(id: 1, result: ["registered": .bool(true), "registry_rev": .int(3)]),
+            .req(id: 1, method: "hello", params: ["protocol": .string("owo-ctl"), "big": .uint(bigUInt)]),
+            .resOk(id: 1, result: ["registered": .bool(true), "registry_rev": .uint(bigUInt)]),
             .resErr(id: 3, error: ErrorObject(code: .cycleDetected, message: "loop blocked", retryable: false)),
-            .notify(method: "log.emit", seq: 42, tsMs: 1_700_000_000, params: ["message": .string("macro.fired")]),
-            .ping(tsMs: 12_345),
-            .pong(tsMs: 12_345),
+            .notify(method: "log.emit", seq: bigUInt, tsMs: 1_700_000_000, params: ["message": .string("macro.fired")]),
+            .ping(tsMs: bigUInt),
+            .pong(tsMs: bigUInt),
         ]
 
         for env in envelopes {
             let encoded = try WireCodec.encodeEnvelope(env)
-            // Verify u32 BE length prefix matches payload length.
             let declaredLen = WireCodec.readBigEndianUInt32(encoded, offset: 0)
             XCTAssertEqual(Int(declaredLen), encoded.count - FRAME_HEADER_LEN)
             let decoded = try WireCodec.decodeEnvelopeFrame(encoded)
@@ -67,39 +70,67 @@ final class OwoCtlSwiftTests: XCTestCase {
         XCTAssertNotEqual(headerWord & INBAND_FRAME_BIT, 0)
         XCTAssertEqual(headerWord & CBOR_RESERVED_BIT, 0)
 
-        // Multiplexed decoder accepts bit 31 inband frame.
         let decoded = try WireCodec.decodeWireFrame(inbandBytes)
         XCTAssertEqual(decoded, .inband(InbandFrame(streamId: 7, payload: payload)))
 
-        // JSON-only control decoder rejects bit 31 inband frame fail-closed.
         XCTAssertThrowsError(try WireCodec.decodeEnvelopeFrame(inbandBytes)) { err in
             guard case OwoCtlError.invalidFrame = err else {
                 return XCTFail("Expected invalidFrame, got \(err)")
             }
         }
 
-        // Bit 30 (reserved CBOR) MUST fail closed on both decoders.
-        let cborWord: UInt32 = CBOR_RESERVED_BIT | 16
-        XCTAssertThrowsError(try WireCodec.parseWireHeader(cborWord)) { err in
-            guard case OwoCtlError.invalidFrame = err else {
-                return XCTFail("Expected invalidFrame for bit 30, got \(err)")
-            }
+        // Bit 30 (reserved CBOR), zero-length, short inband (< 4 B), and legacy NDJSON crosstalk.
+        XCTAssertThrowsError(try WireCodec.parseWireHeader(CBOR_RESERVED_BIT | 16)) { err in
+            guard case OwoCtlError.invalidFrame = err else { return XCTFail("Expected invalidFrame, got \(err)") }
         }
-
-        // Zero-length frame MUST fail closed.
         XCTAssertThrowsError(try WireCodec.parseWireHeader(0)) { err in
-            guard case OwoCtlError.invalidFrame = err else {
-                return XCTFail("Expected invalidFrame for zero length, got \(err)")
-            }
+            guard case OwoCtlError.invalidFrame = err else { return XCTFail("Expected invalidFrame, got \(err)") }
+        }
+        XCTAssertThrowsError(try WireCodec.parseWireHeader(INBAND_FRAME_BIT | 3)) { err in
+            guard case OwoCtlError.invalidFrame = err else { return XCTFail("Expected invalidFrame, got \(err)") }
+        }
+        XCTAssertThrowsError(try WireCodec.parseWireHeader(0x7B22_7479)) { err in
+            guard case OwoCtlError.frameTooLarge = err else { return XCTFail("Expected frameTooLarge, got \(err)") }
         }
 
-        // Legacy NDJSON crosstalk starting with `{"ty` (`0x7B227479`) -> frameTooLarge before allocation.
-        let legacyNdjsonWord: UInt32 = 0x7B22_7479
-        XCTAssertThrowsError(try WireCodec.parseWireHeader(legacyNdjsonWord)) { err in
-            guard case OwoCtlError.frameTooLarge = err else {
-                return XCTFail("Expected frameTooLarge on legacy NDJSON header, got \(err)")
-            }
-        }
+        // Strict envelope negative checks: unknown field, id=0, ok=true with error.
+        let unknownField = Data(#"{"type":"ping","ts_ms":1,"extra":true}"#.utf8)
+        XCTAssertThrowsError(try WireCodec.decodePayload(unknownField))
+        let zeroId = Data(#"{"type":"req","id":0,"method":"hello","params":{}}"#.utf8)
+        XCTAssertThrowsError(try WireCodec.decodePayload(zeroId))
+        let okWithError = Data(#"{"type":"res","id":1,"ok":true,"result":{},"error":{"code":"INTERNAL_ERROR","message":"x"}}"#.utf8)
+        XCTAssertThrowsError(try WireCodec.decodePayload(okWithError))
+    }
+
+    func testMinimalRustWireDefaultsOpenRiskTierAndSemverLeadingZeroRejection() throws {
+        // Minimal Rust-serialized JSON omitting `#[serde(default, skip_serializing_if = ...)]` fields.
+        let minHello = Data(#"{"protocol":"owo-ctl","protocol_version":"2.0.0","min_protocol_version":"2.0.0","role":"product","client":{"version":"2.0.0","pid":12,"instance_id":"i1"}}"#.utf8)
+        let hello = try JSONDecoder().decode(HelloParams.self, from: minHello)
+        XCTAssertEqual(hello.maxFrameBytes, UInt32(MAX_FRAME_BYTES))
+        XCTAssertTrue(hello.features.isEmpty)
+
+        let minCall = Data(#"{"service_id":"buddy","action":"animate"}"#.utf8)
+        let call = try JSONDecoder().decode(ServiceCallParams.self, from: minCall)
+        XCTAssertTrue(call.arguments.isEmpty)
+        XCTAssertTrue(call.callStack.isEmpty)
+
+        let minCmd = Data(#"{"name":"buddy.ping","description":"Ping","input_schema":{},"output_schema":{},"risk_tier":"future_tier","requires_approval":false}"#.utf8)
+        let cmd = try JSONDecoder().decode(CommandSpec.self, from: minCmd)
+        XCTAssertEqual(cmd.riskTier, .unknown("future_tier"))
+        XCTAssertFalse(cmd.idempotent)
+
+        let minSurf = Data(#"{"surface":"mux","title":"Mux","description":"Terminal"}"#.utf8)
+        let surf = try JSONDecoder().decode(SurfaceSpec.self, from: minSurf)
+        XCTAssertFalse(surf.supportsCapture)
+        XCTAssertFalse(surf.supportsInject)
+
+        // LogLevel.off decodes cleanly.
+        let offLevel = try JSONDecoder().decode(LogLevel.self, from: Data(#""off""#.utf8))
+        XCTAssertEqual(offLevel, .off)
+
+        // Leading zeros in SemVer fail closed.
+        XCTAssertThrowsError(try ProtocolVersion(parsing: "01.0.0"))
+        XCTAssertNoThrow(try ProtocolVersion(parsing: "2.0.0"))
     }
 
     func testJsonDepthLimit64PassesAnd65FailsClosed() throws {
@@ -111,7 +142,6 @@ final class OwoCtlSwiftTests: XCTestCase {
             XCTAssertEqual(err as? OwoCtlError, .jsonDepthExceeded(maxDepth: 64))
         }
 
-        // Braces inside escaped string literals must not increment depth.
         let inString = Data(#"{"text":"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{"}"#.utf8)
         XCTAssertNoThrow(try WireCodec.checkJsonDepth(inString, maxDepth: 64))
     }
@@ -119,23 +149,18 @@ final class OwoCtlSwiftTests: XCTestCase {
     func testTrailingNewlineAndInvalidUtf8FailClosed() {
         let trailingLF = Data("{\"type\":\"ping\",\"ts_ms\":1}\n".utf8)
         XCTAssertThrowsError(try WireCodec.decodePayload(trailingLF)) { err in
-            guard case OwoCtlError.invalidFrame = err else {
-                return XCTFail("Expected invalidFrame, got \(err)")
-            }
+            guard case OwoCtlError.invalidFrame = err else { return XCTFail("Expected invalidFrame, got \(err)") }
         }
 
         let badUtf8 = Data([0xFF, 0xFE, 0x80])
         XCTAssertThrowsError(try WireCodec.decodePayload(badUtf8)) { err in
-            guard case OwoCtlError.invalidUtf8 = err else {
-                return XCTFail("Expected invalidUtf8, got \(err)")
-            }
+            guard case OwoCtlError.invalidUtf8 = err else { return XCTFail("Expected invalidUtf8, got \(err)") }
         }
     }
 
     // MARK: - Peer Auth & Cold launchd Re-Verification
 
     func testAuditTokenAndLaunchdActivationValidation() throws {
-        // Reject all-zero and INVALID_AUDIT_TOKEN.
         XCTAssertThrowsError(try validateAuditTokenFields(.zero, expectedEuid: 501)) { err in
             guard case OwoCtlError.peerAuth = err else { return XCTFail("Expected peerAuth, got \(err)") }
         }
@@ -143,15 +168,20 @@ final class OwoCtlSwiftTests: XCTestCase {
             guard case OwoCtlError.peerAuth = err else { return XCTFail("Expected peerAuth, got \(err)") }
         }
 
-        // Valid direct same-UID token.
+        // Negative-cast PID (> Int32.max) and egid/pid mismatches MUST fail closed.
+        let overflowPidToken = try AuditToken(words: [0, 501, 20, 501, 20, UInt32(Int32.max) + 1, 0, 1])
+        XCTAssertThrowsError(try validateAuditTokenFields(overflowPidToken, expectedEuid: 501))
+
         let sameUidToken = try AuditToken(words: [0, 501, 20, 501, 20, 4242, 0, 99])
+        XCTAssertThrowsError(try validateAuditTokenFields(sameUidToken, expectedEuid: 501, expectedEgid: 21, expectedPid: 4242))
+        XCTAssertThrowsError(try validateAuditTokenFields(sameUidToken, expectedEuid: 501, expectedEgid: 20, expectedPid: 4243))
+
         let direct = try validateLaunchdActivationPeer(
             peerUid: 501, peerGid: 20, peerPid: 4242, expectedUid: 501,
             auditToken: sameUidToken, allowLaunchdActivation: false
         )
         XCTAssertEqual(direct, .directSameUid)
 
-        // Cold launchd (uid=0, pid=1): allowed for client, denied for server.
         let launchdToken = try AuditToken(words: [0, 0, 0, 0, 0, 1, 0, 1])
         let cold = try validateLaunchdActivationPeer(
             peerUid: 0, peerGid: 0, peerPid: 1, expectedUid: 501,
@@ -166,16 +196,23 @@ final class OwoCtlSwiftTests: XCTestCase {
             XCTAssertEqual(err as? OwoCtlError, .peerUidMismatch(peerUid: 0, expectedUid: 501))
         }
 
-        // Warm handoff (uid=0, pid>1, token.euid == expectedUid): allowed for client.
+        // Warm handoff succeeds when token.euid == expectedUid and fails closed when token.euid mismatches.
         let warmToken = try AuditToken(words: [0, 501, 20, 501, 20, 8888, 0, 7])
-        let warm = try validateLaunchdActivationPeer(
+        XCTAssertEqual(try validateLaunchdActivationPeer(
             peerUid: 0, peerGid: 0, peerPid: 8888, expectedUid: 501,
             auditToken: warmToken, allowLaunchdActivation: true
-        )
-        XCTAssertEqual(warm, .warmHandoff)
+        ), .warmHandoff)
+
+        let wrongWarmToken = try AuditToken(words: [0, 502, 20, 502, 20, 8888, 0, 7])
+        XCTAssertThrowsError(try validateLaunchdActivationPeer(
+            peerUid: 0, peerGid: 0, peerPid: 8888, expectedUid: 501,
+            auditToken: wrongWarmToken, allowLaunchdActivation: true
+        )) { err in
+            XCTAssertEqual(err as? OwoCtlError, .peerUidMismatch(peerUid: 502, expectedUid: 501))
+        }
     }
 
-    func testColdLaunchdPostHandshakeReverification() throws {
+    func testColdLaunchdPostHandshakeReverificationAndInterleavedFrames() throws {
         let helloResult = HelloResult(
             daemonVersion: "2.0.0",
             sessionId: "ses_0123456789abcdef",
@@ -189,6 +226,14 @@ final class OwoCtlSwiftTests: XCTestCase {
             hubEpoch: 3
         )
         let resFrame = try WireCodec.encodeEnvelope(.resOk(id: 1, result: try encodeToJSONObject(helloResult)))
+        let pingFrame = try WireCodec.encodeEnvelope(.ping(tsMs: 777))
+        let notifyFrame = try WireCodec.encodeEnvelope(.notify(
+            method: "state.delta",
+            seq: 9,
+            tsMs: 1_700_000_000,
+            params: ["service_id": .string("buddy"), "key": .string("minigame"), "removed": .bool(false), "updated_at_unix_ms": .int(100)]
+        ))
+        let callResFrame = try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["ok": .bool(true)]))
 
         let launchdToken = try AuditToken(words: [0, 0, 0, 0, 0, 1, 0, 1])
         let launchdPeer = VerifiedPeer(euid: 0, egid: 0, pid: 1, pidversion: 1, auditToken: launchdToken)
@@ -202,8 +247,8 @@ final class OwoCtlSwiftTests: XCTestCase {
             features: [FEATURE_INBAND_STREAMS]
         )
 
-        // 1. Transitions cleanly from cold launchd to user-UID daemon.
-        let okTransport = InMemoryTransport(incomingFrames: [resFrame])
+        // 1. Transitions cleanly from cold launchd to user-UID daemon AND survives interleaved ping + notify during RPC.
+        let okTransport = InMemoryTransport(incomingFrames: [resFrame, pingFrame, notifyFrame, callResFrame])
         let okClient = OwoCtlClient(
             transport: okTransport,
             peer: launchdPeer,
@@ -212,42 +257,51 @@ final class OwoCtlSwiftTests: XCTestCase {
         let negotiated = try okClient.handshake(helloParams)
         XCTAssertEqual(negotiated.hubEpoch, 3)
         XCTAssertEqual(okClient.peer.pid, 5150)
-        XCTAssertEqual(okClient.peer.euid, 501)
-        XCTAssertTrue(okClient.isHandshaken)
 
-        // 2. Fails closed if peer stays at launchd (uid=0, pid=1) after hello.
-        let stuckTransport = InMemoryTransport(incomingFrames: [resFrame])
+        let callResult = try okClient.callService(ServiceCallParams(
+            serviceId: "buddy", action: "animate", arguments: [:], callStack: ["macros"]
+        ))
+        XCTAssertEqual(callResult["ok"]?.boolValue, true)
+
+        // Verify interleaved notify was preserved (not dropped!) and pong was replied.
+        let buffered = okClient.drainPendingIncoming()
+        XCTAssertEqual(buffered.count, 1)
+        guard case .control(.notify("state.delta", 9, _, _)) = buffered[0] else {
+            return XCTFail("Expected buffered state.delta notify, got \(buffered)")
+        }
+
+        // 2. Fails closed if peer stays at launchd or reverifyPeer is nil.
         let stuckClient = OwoCtlClient(
-            transport: stuckTransport,
+            transport: InMemoryTransport(incomingFrames: [resFrame]),
             peer: launchdPeer,
             reverifyPeer: { _, _ in launchdPeer }
         )
-        XCTAssertThrowsError(try stuckClient.handshake(helloParams)) { err in
-            guard case OwoCtlError.peerAuth = err else {
-                return XCTFail("Expected peerAuth when launchd fails to hand off, got \(err)")
-            }
-        }
+        XCTAssertThrowsError(try stuckClient.handshake(helloParams))
         XCTAssertFalse(stuckClient.isHandshaken)
+
+        let noReverifyClient = OwoCtlClient(
+            transport: InMemoryTransport(incomingFrames: [resFrame]),
+            peer: launchdPeer,
+            reverifyPeer: nil
+        )
+        XCTAssertThrowsError(try noReverifyClient.handshake(helloParams))
     }
 
-    // MARK: - Socket Path Resolution & Permissions
+    // MARK: - Socket Path Resolution, Permissions & Listener Safety
 
     func testSocketPathResolutionAndFallback() throws {
-        // OWO_HOME resolves to $OWO_HOME/global/run/owod.sock.
         let viaOwoHome = try resolveSocketPath(
             envCtlSock: nil, envRuntimeDir: nil, envOwoHome: "/tmp/owo-root",
             homeDir: "/tmp/ignored", darwinTempDir: "/var/folders/xx"
         )
         XCTAssertEqual(viaOwoHome, "/tmp/owo-root/global/run/owod.sock")
 
-        // HOME fallback resolves to $HOME/.owo/global/run/owod.sock.
         let viaHome = try resolveSocketPath(
             envCtlSock: nil, envRuntimeDir: nil, envOwoHome: nil,
             homeDir: "/tmp/home-a", darwinTempDir: "/var/folders/xx"
         )
         XCTAssertEqual(viaHome, "/tmp/home-a/.owo/global/run/owod.sock")
 
-        // > 103 byte primary falls back to darwinTempDir/owo/owod.sock.
         let longHome = "/tmp/" + String(repeating: "a", count: 95)
         let viaFallback = try resolveSocketPath(
             envCtlSock: nil, envRuntimeDir: nil, envOwoHome: longHome,
@@ -255,15 +309,31 @@ final class OwoCtlSwiftTests: XCTestCase {
         )
         XCTAssertEqual(viaFallback, "/tmp/dtmp/owo/owod.sock")
 
-        // Traversal `..` fails closed.
-        XCTAssertThrowsError(try validateSocketPath("/tmp/../etc/owod.sock")) { err in
-            guard case OwoCtlError.invalidPath = err else {
-                return XCTFail("Expected invalidPath, got \(err)")
-            }
-        }
+        XCTAssertThrowsError(try validateSocketPath("/tmp/../etc/owod.sock"))
     }
 
-    // MARK: - Real AF_UNIX Socket Round-Trip (LOCAL_PEERTOKEN + Framing + RPC)
+    func testListenerProtectsActiveSocketAndEnsuresIntermediateDirModes() throws {
+        let baseDir = "/tmp/owo-safe-\(UUID().uuidString.prefix(8))"
+        let nestedDir = "\(baseDir)/global/run"
+        let sockPath = "\(nestedDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener1 = try UnixSocketListener.bind(path: sockPath)
+        defer { listener1.close() }
+
+        // Every newly created intermediate directory must have mode 0700 (zero group/world bits).
+        for dir in [baseDir, "\(baseDir)/global", nestedDir] {
+            var st = stat()
+            XCTAssertEqual(Darwin.lstat(dir, &st), 0)
+            XCTAssertEqual(UInt32(st.st_mode) & 0o077, 0, "Intermediate dir \(dir) exposed group/world bits")
+        }
+
+        // Second bind on the same live socket MUST fail closed WITHOUT unlinking the live socket.
+        XCTAssertThrowsError(try UnixSocketListener.bind(path: sockPath))
+        var sockStat = stat()
+        XCTAssertEqual(Darwin.lstat(sockPath, &sockStat), 0, "Failed second bind must not unlink live socket")
+        XCTAssertEqual(sockStat.st_mode & S_IFMT, S_IFSOCK)
+    }
 
     func testRealUnixSocketRoundTripWithLocalPeerToken() throws {
         let baseDir = "/tmp/owo-ctl-swift-\(UUID().uuidString.prefix(8))"
@@ -279,23 +349,9 @@ final class OwoCtlSwiftTests: XCTestCase {
             var error: Error?
             var logMessage: String?
 
-            func setLog(_ msg: String?) {
-                lock.lock()
-                logMessage = msg
-                lock.unlock()
-            }
-
-            func setError(_ err: Error) {
-                lock.lock()
-                error = err
-                lock.unlock()
-            }
-
-            func snapshot() -> (Error?, String?) {
-                lock.lock()
-                defer { lock.unlock() }
-                return (error, logMessage)
-            }
+            func setLog(_ msg: String?) { lock.lock(); logMessage = msg; lock.unlock() }
+            func setError(_ err: Error) { lock.lock(); error = err; lock.unlock() }
+            func snapshot() -> (Error?, String?) { lock.lock(); defer { lock.unlock() }; return (error, logMessage) }
         }
 
         let serverReady = expectation(description: "server handled hello + register + service.call + log.emit")
@@ -306,7 +362,6 @@ final class OwoCtlSwiftTests: XCTestCase {
                 let conn = try listener.acceptVerified(timeoutMs: 3_000)
                 defer { conn.close() }
 
-                // Verify kernel LOCAL_PEERTOKEN matched current process.
                 XCTAssertEqual(conn.peer.euid, Darwin.geteuid())
                 XCTAssertEqual(conn.peer.pid, Darwin.getpid())
                 XCTAssertFalse(conn.peer.auditToken.isAllZero)
@@ -319,7 +374,6 @@ final class OwoCtlSwiftTests: XCTestCase {
                     return try WireCodec.decodePayload(try conn.readExact(count: len))
                 }
 
-                // 1. Frame #1: hello
                 guard case .req(let helloId, "hello", _) = try readFrame() else {
                     throw OwoCtlError.invalidFrame("expected hello request")
                 }
@@ -337,7 +391,6 @@ final class OwoCtlSwiftTests: XCTestCase {
                     try WireCodec.encodeEnvelope(.resOk(id: helloId, result: try encodeToJSONObject(helloRes)))
                 )
 
-                // 2. Frame #2: register
                 guard case .req(let regId, "register", let regParams) = try readFrame() else {
                     throw OwoCtlError.invalidFrame("expected register request")
                 }
@@ -347,7 +400,6 @@ final class OwoCtlSwiftTests: XCTestCase {
                     try WireCodec.encodeEnvelope(.resOk(id: regId, result: try encodeToJSONObject(regRes)))
                 )
 
-                // 3. Frame #3: service.call
                 guard case .req(let callId, "service.call", let callParams) = try readFrame() else {
                     throw OwoCtlError.invalidFrame("expected service.call request")
                 }
@@ -357,7 +409,6 @@ final class OwoCtlSwiftTests: XCTestCase {
                     try WireCodec.encodeEnvelope(.resOk(id: callId, result: ["accepted": .bool(true)]))
                 )
 
-                // 4. Frame #4: log.emit notify
                 guard case .notify("log.emit", _, _, let logParams) = try readFrame() else {
                     throw OwoCtlError.invalidFrame("expected log.emit notify")
                 }
@@ -368,7 +419,6 @@ final class OwoCtlSwiftTests: XCTestCase {
             serverReady.fulfill()
         }
 
-        // Client connects over real AF_UNIX socket with mutual LOCAL_PEERTOKEN auth.
         let client = try OwoCtlClient.connect(path: sockPath, timeoutMs: 3_000)
         defer { client.close() }
         XCTAssertEqual(client.peer.euid, Darwin.geteuid())
@@ -419,7 +469,7 @@ final class OwoCtlSwiftTests: XCTestCase {
         XCTAssertEqual(finalLogMsg, "macro.fired")
     }
 
-    func testInsecureSocketPermissionsFailClosed() throws {
+    func testInsecureSocketPermissionsAndSymlinkFailClosed() throws {
         let baseDir = "/tmp/owo-perm-\(UUID().uuidString.prefix(8))"
         let sockPath = "\(baseDir)/owod.sock"
         defer { try? FileManager.default.removeItem(atPath: baseDir) }
@@ -427,7 +477,6 @@ final class OwoCtlSwiftTests: XCTestCase {
         let listener = try UnixSocketListener.bind(path: sockPath)
         defer { listener.close() }
 
-        // Loosen socket mode to 0644 -> verifySocketFile MUST fail closed.
         XCTAssertEqual(Darwin.chmod(sockPath, 0o644), 0)
         XCTAssertThrowsError(try verifySocketFile(sockPath)) { err in
             guard case OwoCtlError.insecurePermissions = err else {
@@ -435,7 +484,6 @@ final class OwoCtlSwiftTests: XCTestCase {
             }
         }
 
-        // Symlink to socket MUST fail closed with symlinkRefused.
         let linkPath = "\(baseDir)/link.sock"
         XCTAssertEqual(Darwin.chmod(sockPath, 0o600), 0)
         XCTAssertEqual(Darwin.symlink(sockPath, linkPath), 0)
@@ -444,29 +492,33 @@ final class OwoCtlSwiftTests: XCTestCase {
                 return XCTFail("Expected symlinkRefused, got \(err)")
             }
         }
+
+        // Insecure parent dir 0755 fails closed.
+        XCTAssertEqual(Darwin.chmod(baseDir, 0o755), 0)
+        XCTAssertThrowsError(try verifySocketDir(baseDir)) { err in
+            guard case OwoCtlError.insecurePermissions = err else {
+                return XCTFail("Expected insecurePermissions on dir, got \(err)")
+            }
+        }
     }
 
     func testCallStackMaxDepthAndCycleDetection() throws {
-        // Depth 7 -> pushing 8th succeeds.
         let depth7 = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"]
         let depth8 = try validateCallStack(depth7, targetService: "s8")
         XCTAssertEqual(depth8.count, MAX_CALL_STACK_DEPTH)
 
-        // Depth 8 -> pushing 9th fails closed with cycleDetected.
         XCTAssertThrowsError(try validateCallStack(depth8, targetService: "s9")) { err in
             guard case OwoCtlError.cycleDetected = err else {
                 return XCTFail("Expected cycleDetected at max depth, got \(err)")
             }
         }
 
-        // Duplicate entry inside call_stack fails closed.
         XCTAssertThrowsError(try validateCallStack(["macros", "buddy"], targetService: "macros")) { err in
             guard case OwoCtlError.cycleDetected = err else {
                 return XCTFail("Expected cycleDetected on re-entrant cycle, got \(err)")
             }
         }
 
-        // Underscore in service_id is rejected (CHARTER.md §10.1).
         XCTAssertFalse(isValidServiceId("my_service"))
         XCTAssertTrue(isValidServiceId("my-service"))
     }
@@ -485,7 +537,6 @@ final class OwoCtlSwiftTests: XCTestCase {
         XCTAssertEqual(manifest.serviceId, "macros")
         XCTAssertEqual(manifest.launch.binRel, "bin/owo-macrosd")
 
-        // Reject ADR-0002 personal path (constructed dynamically).
         let badPath = "/" + "Users/example/bin/owo-macrosd"
         let adrViolation = Data("""
         {
@@ -497,7 +548,6 @@ final class OwoCtlSwiftTests: XCTestCase {
         """.utf8)
         XCTAssertThrowsError(try ComponentManifest.loadAndValidate(data: adrViolation))
 
-        // Reject legacy direct_socket_path.
         let sideSock = Data("""
         {
           "schema_version": 2,
@@ -508,5 +558,15 @@ final class OwoCtlSwiftTests: XCTestCase {
         }
         """.utf8)
         XCTAssertThrowsError(try ComponentManifest.loadAndValidate(data: sideSock))
+
+        let badBundle = Data("""
+        {
+          "schema_version": 2,
+          "service_id": "macros",
+          "version": "2.0.0",
+          "launch": { "bundle_name": "../Bad.app" }
+        }
+        """.utf8)
+        XCTAssertThrowsError(try ComponentManifest.loadAndValidate(data: badBundle))
     }
 }

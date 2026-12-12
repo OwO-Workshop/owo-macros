@@ -3,23 +3,11 @@ import Foundation
 /// Canonical `owo-ctl` protocol identifier negotiated during `hello`.
 public let PROTOCOL_NAME = "owo-ctl"
 
-/// Current `owo-ctl` v2 wire protocol SemVer string.
-public let PROTOCOL_VERSION_STR = "2.0.0"
-
-/// Minimum supported `owo-ctl` v2 wire protocol SemVer string.
-public let MIN_PROTOCOL_VERSION_STR = "2.0.0"
-
 /// Minimum allowed `max_frame_bytes` during `hello` negotiation.
 public let MIN_NEGOTIATED_FRAME_BYTES: UInt32 = 4_096
 
 /// Maximum `service.call` `call_stack` depth (Red-Team Invariant #1).
 public let MAX_CALL_STACK_DEPTH = 8
-
-/// Maximum `event.emit` payload size in bytes (`4 KiB`).
-public let MAX_EVENT_PAYLOAD_BYTES = 4_096
-
-/// Maximum `state.publish` / `state.delta` payload size in bytes (`4 KiB`).
-public let MAX_STATE_PAYLOAD_BYTES = 4_096
 
 /// macOS App Nap keepalive interval (`0` disables idle pings, `CHARTER.md` §10.6).
 public let APP_NAP_PING_INTERVAL_MS: UInt64 = 0
@@ -32,9 +20,6 @@ public let FEATURE_INBAND_STREAMS = "inband_streams"
 
 /// Canonical feature name advertising idempotent `rpc.cancel`.
 public let FEATURE_RPC_CANCEL = "rpc_cancel"
-
-/// Canonical feature name gating POSIX `SCM_RIGHTS` FD passing.
-public let FEATURE_SCM_RIGHTS = "scm_rights"
 
 // MARK: - Boundary Validators
 
@@ -198,13 +183,13 @@ private func isValidSessionId(_ value: String) -> Bool {
 // MARK: - SemVer Protocol Version
 
 public struct ProtocolVersion: Sendable, Equatable, Comparable, CustomStringConvertible {
-    public let major: UInt32
-    public let minor: UInt32
-    public let patch: UInt32
+    public let major: UInt16
+    public let minor: UInt16
+    public let patch: UInt16
 
     public static let v2_0_0 = ProtocolVersion(major: 2, minor: 0, patch: 0)
 
-    public init(major: UInt32, minor: UInt32, patch: UInt32) {
+    public init(major: UInt16, minor: UInt16, patch: UInt16) {
         self.major = major
         self.minor = minor
         self.patch = patch
@@ -212,16 +197,24 @@ public struct ProtocolVersion: Sendable, Equatable, Comparable, CustomStringConv
 
     public init(parsing raw: String) throws {
         let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3,
-            let maj = UInt32(parts[0]),
-            let min = UInt32(parts[1]),
-            let pat = UInt32(parts[2])
-        else {
+        guard parts.count == 3 else {
             throw OwoCtlError.invalidParams("invalid semver '\(raw)'")
         }
-        self.major = maj
-        self.minor = min
-        self.patch = pat
+        func parsePart(_ s: Substring) throws -> UInt16 {
+            guard !s.isEmpty, s.utf8.allSatisfy(isAsciiDigit) else {
+                throw OwoCtlError.invalidParams("invalid semver component '\(s)' in '\(raw)'")
+            }
+            if s.count > 1 && s.first == "0" {
+                throw OwoCtlError.invalidParams("leading zero disallowed in semver '\(raw)'")
+            }
+            guard let val = UInt16(s) else {
+                throw OwoCtlError.invalidParams("semver component out of u16 range in '\(raw)'")
+            }
+            return val
+        }
+        self.major = try parsePart(parts[0])
+        self.minor = try parsePart(parts[1])
+        self.patch = try parsePart(parts[2])
     }
 
     public var description: String { "\(major).\(minor).\(patch)" }
@@ -320,6 +313,20 @@ public struct HelloParams: Codable, Sendable, Equatable {
         self.capabilities = capabilities
         self.features = features
         self.requiredFeatures = requiredFeatures
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.protocolName = try c.decode(String.self, forKey: .protocolName)
+        self.protocolVersion = try c.decode(ProtocolVersion.self, forKey: .protocolVersion)
+        self.minProtocolVersion = try c.decode(ProtocolVersion.self, forKey: .minProtocolVersion)
+        self.specVersion = try c.decodeIfPresent(String.self, forKey: .specVersion)
+        self.maxFrameBytes = try c.decodeIfPresent(UInt32.self, forKey: .maxFrameBytes) ?? UInt32(MAX_FRAME_BYTES)
+        self.role = try c.decode(PeerRole.self, forKey: .role)
+        self.client = try c.decode(ClientIdentity.self, forKey: .client)
+        self.capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        self.features = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+        self.requiredFeatures = try c.decodeIfPresent([String].self, forKey: .requiredFeatures) ?? []
     }
 
     public func validate() throws {
@@ -478,11 +485,45 @@ public struct HelloResult: Codable, Sendable, Equatable {
 
 // MARK: - AbilityManifest & StateTable DTOs
 
-public enum RiskTier: String, Codable, Sendable, Equatable {
-    case readOnly = "read_only"
+/// Open risk tier matching `crates/owo-ctl/src/model.rs` (preserves unknown future tiers).
+public enum RiskTier: Sendable, Equatable, Hashable {
+    case readOnly
     case write
     case privileged
     case physical
+    case unknown(String)
+
+    public var wireString: String {
+        switch self {
+        case .readOnly: return "read_only"
+        case .write: return "write"
+        case .privileged: return "privileged"
+        case .physical: return "physical"
+        case .unknown(let raw): return raw
+        }
+    }
+}
+
+extension RiskTier: Codable {
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "read_only": self = .readOnly
+        case "write": self = .write
+        case "privileged": self = .privileged
+        case "physical": self = .physical
+        default:
+            if raw.isEmpty || raw.utf8.count > 64 || raw.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) {
+                throw OwoCtlError.invalidParams("invalid risk_tier '\(raw)'")
+            }
+            self = .unknown(raw)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wireString)
+    }
 }
 
 public enum SummaryState: String, Codable, Sendable, Equatable {
@@ -530,6 +571,17 @@ public struct CommandSpec: Codable, Sendable, Equatable {
         self.requiresApproval = requiresApproval
         self.idempotent = idempotent
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.description = try c.decode(String.self, forKey: .description)
+        self.inputSchema = try c.decode([String: JSONValue].self, forKey: .inputSchema)
+        self.outputSchema = try c.decode([String: JSONValue].self, forKey: .outputSchema)
+        self.riskTier = try c.decode(RiskTier.self, forKey: .riskTier)
+        self.requiresApproval = try c.decode(Bool.self, forKey: .requiresApproval)
+        self.idempotent = try c.decodeIfPresent(Bool.self, forKey: .idempotent) ?? false
+    }
 }
 
 public struct EventSpec: Codable, Sendable, Equatable {
@@ -569,6 +621,15 @@ public struct SurfaceSpec: Codable, Sendable, Equatable {
         self.description = description
         self.supportsCapture = supportsCapture
         self.supportsInject = supportsInject
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.surface = try c.decode(String.self, forKey: .surface)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.description = try c.decode(String.self, forKey: .description)
+        self.supportsCapture = try c.decodeIfPresent(Bool.self, forKey: .supportsCapture) ?? false
+        self.supportsInject = try c.decodeIfPresent(Bool.self, forKey: .supportsInject) ?? false
     }
 }
 
@@ -814,6 +875,18 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
         self.targetHost = targetHost
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serviceId = try c.decode(String.self, forKey: .serviceId)
+        self.action = try c.decode(String.self, forKey: .action)
+        self.arguments = try c.decodeIfPresent([String: JSONValue].self, forKey: .arguments) ?? [:]
+        self.timeoutMs = try c.decodeIfPresent(UInt64.self, forKey: .timeoutMs)
+        self.callStack = try c.decodeIfPresent([String].self, forKey: .callStack) ?? []
+        self.deadlineUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .deadlineUnixMs)
+        self.idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+        self.targetHost = try c.decodeIfPresent(String.self, forKey: .targetHost)
+    }
+
     public func validate() throws {
         guard isValidServiceId(serviceId) else {
             throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
@@ -837,6 +910,7 @@ public enum LogLevel: String, Codable, Sendable, Equatable {
     case info
     case warn
     case error
+    case off
 }
 
 public enum LogKind: String, Codable, Sendable, Equatable {
@@ -1404,8 +1478,30 @@ public struct ComponentManifest: Codable, Sendable, Equatable {
         if let execRel = launch.executableRel, !isSafeRelativePath(execRel) {
             throw OwoCtlError.invalidParams("launch.executable_rel '\(execRel)' must be strictly prefix-relative")
         }
-        if let iconRel, !isSafeRelativePath(iconRel) {
-            throw OwoCtlError.invalidParams("icon_rel '\(iconRel)' must be strictly prefix-relative")
+        if let bundleName = launch.bundleName {
+            let validBundle = bundleName.hasSuffix(".app")
+                && !bundleName.contains("/")
+                && !bundleName.contains("..")
+                && bundleName.utf8.count <= 68
+                && bundleName.utf8.first.map({ isAsciiLower($0) || isAsciiUpper($0) || isAsciiDigit($0) }) == true
+            if !validBundle {
+                throw OwoCtlError.invalidParams("launch.bundle_name '\(bundleName)' is invalid")
+            }
+        }
+        if let label = launch.label {
+            let bytes = Array(label.utf8)
+            let validLabel = bytes.count >= 2 && bytes.count <= 64
+                && (isAsciiLower(bytes[0]) || isAsciiDigit(bytes[0]))
+                && bytes.dropFirst().allSatisfy { isAsciiLower($0) || isAsciiDigit($0) || $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "-") }
+            if !validLabel {
+                throw OwoCtlError.invalidParams("launch.label '\(label)' is invalid")
+            }
+        }
+        if let iconRel {
+            let hasIconExt = iconRel.hasSuffix(".svg") || iconRel.hasSuffix(".png")
+            if !isSafeRelativePath(iconRel) || !hasIconExt {
+                throw OwoCtlError.invalidParams("icon_rel '\(iconRel)' must be a prefix-relative .svg or .png path")
+            }
         }
         if let args = launch.args {
             for arg in args {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OwoCtlSwift
 import OwoMacros
@@ -32,6 +33,25 @@ private func printJSON(_ value: [String: JSONValue], toStderr: Bool = false) {
     }
 }
 
+private func redactHomePath(_ path: String) -> String {
+    if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, path.hasPrefix(home) {
+        return "~" + path.dropFirst(home.count)
+    }
+    return path
+}
+
+/// Expands `${OWO_HOME}` and leading `~` in CLI socket arguments (since `launchd` does not shell-expand).
+private func expandSocketArg(_ raw: String) -> String {
+    let env = ProcessInfo.processInfo.environment
+    let home = env["HOME"] ?? ""
+    let owoHome = env["OWO_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? (home.isEmpty ? ".owo" : "\(home)/.owo")
+    var expanded = raw.replacingOccurrences(of: "${OWO_HOME}", with: owoHome)
+    if expanded.hasPrefix("~/") && !home.isEmpty {
+        expanded = home + expanded.dropFirst(1)
+    }
+    return expanded
+}
+
 private func runValidateManifest(path: String) -> Int32 {
     do {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -60,13 +80,6 @@ private func runValidateManifest(path: String) -> Int32 {
     }
 }
 
-private func redactHomePath(_ path: String) -> String {
-    if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, path.hasPrefix(home) {
-        return "~" + path.dropFirst(home.count)
-    }
-    return path
-}
-
 private func runDoctor() -> Int32 {
     let hotkey = CGEventTapHotkeySource()
     let accessibilityTrusted = hotkey.isAccessibilityTrusted()
@@ -75,8 +88,11 @@ private func runDoctor() -> Int32 {
     if let socketPath {
         socketReady = (try? verifySocketFile(socketPath)) != nil
     }
+    let healthy = accessibilityTrusted && socketReady
+    let status = healthy ? "ok" : (!socketReady ? "owod_unreachable" : "accessibility_denied")
     printJSON([
-        "ok": .bool(true),
+        "ok": .bool(healthy),
+        "status": .string(status),
         "service_id": .string(MacroDispatcher.canonicalServiceId),
         "accessibility_trusted": .bool(accessibilityTrusted),
         "socket_path": socketPath.map { .string(redactHomePath($0)) } ?? .null,
@@ -92,7 +108,6 @@ private func runSelfCheck() -> Int32 {
         let binding = MacroBinding(
             id: "chord-3",
             key: "k1+k2+k3",
-            chordKeys: ["k1", "k2", "k3"],
             gesture: .chord(keys: ["k1", "k2", "k3"]),
             action: .serviceCall(serviceId: "buddy", action: "minigame_start", arguments: [:])
         )
@@ -139,12 +154,146 @@ private func runSelfCheck() -> Int32 {
     }
 }
 
+/// Runs the live `owo-macrosd` daemon connected to `owod.sock` over `0600` `AF_UNIX`.
+/// Performs `hello`, `register`, `event.subscribe(["hw.input.key"])`, `state.watch`, and
+/// serves incoming `event.emit`, `state.delta`, and `service.call` frames.
+private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
+    do {
+        let resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
+        let client = try OwoCtlClient.connect(path: resolvedPath)
+        defer { client.close() }
+
+        let pid = UInt32(Darwin.getpid())
+        _ = try client.handshake(HelloParams(
+            role: .product,
+            client: ClientIdentity(
+                serviceId: MacroDispatcher.canonicalServiceId,
+                version: "2.0.0",
+                pid: pid,
+                instanceId: "macros-\(pid)"
+            ),
+            capabilities: ["commands", "events", "state"]
+        ))
+
+        let manifest = MacroDispatcher.defaultAbilityManifest()
+        let reg = try client.register(RegisterParams(
+            serviceId: MacroDispatcher.canonicalServiceId,
+            version: "2.0.0",
+            pid: pid,
+            capabilities: ["commands", "events", "state"],
+            abilities: manifest
+        ))
+
+        _ = try client.subscribeEvents(EventSubscribeParams(topics: [HwInputKeyParser.topicName]))
+        let watchRes = try client.watchState(StateWatchParams())
+
+        let clock = UptimeClock()
+        let procWatcher = try KqueueProcessWatcher()
+        defer { procWatcher.stop() }
+        let layerManager = MacroLayerManager(clock: clock, processWatcher: procWatcher)
+        let sink = OwoCtlControlPlaneSink(client: client)
+        let dispatcher = MacroDispatcher(clock: clock, layerManager: layerManager, sink: sink)
+
+        for entry in watchRes.snapshot {
+            try layerManager.applyStateEntry(entry)
+        }
+
+        if once {
+            printJSON([
+                "ok": .bool(true),
+                "registered": .bool(reg.registered),
+                "service_id": .string(reg.serviceId),
+                "registry_rev": .int(Int64(clamping: reg.registryRev)),
+            ])
+            return 0
+        }
+
+        // Main event loop servicing `owod` notifications and forwarded `service.call` RPCs.
+        while true {
+            let frame: WireFrame
+            do {
+                frame = try client.nextWireFrame()
+            } catch OwoCtlError.timeout {
+                _ = try? dispatcher.tick()
+                continue
+            } catch {
+                return 0
+            }
+
+            switch frame {
+            case .control(.ping(let tsMs)):
+                try client.sendEnvelope(.pong(tsMs: tsMs))
+
+            case .control(.notify("event.emit", _, _, let params)):
+                if let ev = try? decodeFromJSONObject(EventEmitParams.self, from: params),
+                    ev.topic == HwInputKeyParser.topicName
+                {
+                    _ = try? dispatcher.handleHwInputKeyEvent(ev)
+                }
+
+            case .control(.notify("state.delta", _, _, let params)):
+                if let delta = try? decodeFromJSONObject(StateDeltaParams.self, from: params) {
+                    try? layerManager.applyStateDelta(delta)
+                }
+
+            case .control(.req(let id, "service.call", let params)):
+                do {
+                    let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                    switch call.action {
+                    case "inject":
+                        let batch = try decodeFromJSONObject(InjectBatchParams.self, from: call.arguments)
+                        let outcomes = try dispatcher.handleInjectBatch(batch, callStack: call.callStack)
+                        try client.sendEnvelope(.resOk(id: id, result: ["dispatched": .int(Int64(outcomes.count))]))
+                    case "list_layers":
+                        let ids = layerManager.activeLayers().map { JSONValue.string($0.layerId) }
+                        try client.sendEnvelope(.resOk(id: id, result: ["layers": .array(ids)]))
+                    case "status":
+                        let count = layerManager.activeLayers().count
+                        try client.sendEnvelope(.resOk(id: id, result: [
+                            "service_id": .string(dispatcher.serviceId),
+                            "active_layers": .int(Int64(count)),
+                            "suppressed_self_logs": .int(Int64(clamping: dispatcher.suppressedSelfLogCount)),
+                        ]))
+                    default:
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: .methodNotFound, message: "unknown macros action '\(call.action)'")
+                        ))
+                    }
+                } catch let err as OwoCtlError {
+                    try? client.sendEnvelope(.resErr(
+                        id: id,
+                        error: ErrorObject(code: err.errorCode, message: err.description)
+                    ))
+                }
+
+            default:
+                continue
+            }
+        }
+    } catch let err as OwoCtlError {
+        printJSON([
+            "ok": .bool(false),
+            "code": .string(err.errorCode.rawValue),
+            "error": .string(err.description),
+        ], toStderr: true)
+        return 1
+    } catch {
+        printJSON([
+            "ok": .bool(false),
+            "code": .string(ErrorCode.unavailable.rawValue),
+            "error": .string("\(error)"),
+        ], toStderr: true)
+        return 1
+    }
+}
+
 private func runMain() -> Int32 {
     let args = Array(CommandLine.arguments.dropFirst())
     if args.isEmpty || args.contains("--help") || args.contains("-h") {
         printJSON([
             "ok": .bool(true),
-            "usage": .string("owo-macrosd [--validate-manifest <path> | --doctor | --self-check]"),
+            "usage": .string("owo-macrosd [--socket <path> [--once] | --validate-manifest <path> | --doctor | --self-check]"),
         ])
         return 0
     }
@@ -163,6 +312,16 @@ private func runMain() -> Int32 {
     }
     if args.contains("--self-check") {
         return runSelfCheck()
+    }
+    if let idx = args.firstIndex(of: "--socket") {
+        guard idx + 1 < args.count else {
+            printJSON([
+                "ok": .bool(false),
+                "error": .string("--socket requires a socket path"),
+            ], toStderr: true)
+            return 2
+        }
+        return runDaemon(socketArg: args[idx + 1], once: args.contains("--once"))
     }
     printJSON([
         "ok": .bool(false),

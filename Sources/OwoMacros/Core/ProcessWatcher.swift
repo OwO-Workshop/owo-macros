@@ -10,15 +10,28 @@ public protocol ProcessExitWatcher: AnyObject {
     func stop()
 }
 
-/// Real Darwin `kqueue` + `EVFILT_PROC` (`NOTE_EXIT`) watcher with zero polling and clean shutdown.
+/// Real Darwin `kqueue` + `EVFILT_PROC` (`NOTE_EXIT`) watcher with zero polling, zero retain
+/// cycles (safe to drop without calling `stop()`), serialized `kevent64` registration/deletion,
+/// and deterministic shutdown (safe even when `stop()` is called re-entrantly from `onExit`).
 public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable {
-    private let kqFd: Int32
-    private let wakeReadFd: Int32
-    private let wakeWriteFd: Int32
-    private let lock = NSLock()
-    private var callbacks: [Int32: @Sendable (Int32) -> Void] = [:]
-    private var stopped = false
-    private var workerThread: Thread?
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        var kqFd: Int32
+        var wakeReadFd: Int32
+        var wakeWriteFd: Int32
+        var callbacks: [Int32: @Sendable (Int32) -> Void] = [:]
+        var stopped = false
+        weak var workerThread: Thread?
+
+        init(kqFd: Int32, wakeReadFd: Int32, wakeWriteFd: Int32) {
+            self.kqFd = kqFd
+            self.wakeReadFd = wakeReadFd
+            self.wakeWriteFd = wakeWriteFd
+        }
+    }
+
+    private let state: State
 
     public init() throws {
         let kq = Darwin.kqueue()
@@ -61,21 +74,21 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
             Darwin.close(pipeFds[1])
             Darwin.close(kq)
             throw OwoCtlError.ioError(
-                context: "kevent(EVFILT_READ wakeup)",
+                context: "kevent64(EVFILT_READ wakeup)",
                 code: code,
                 message: String(cString: Darwin.strerror(code))
             )
         }
 
-        self.kqFd = kq
-        self.wakeReadFd = pipeFds[0]
-        self.wakeWriteFd = pipeFds[1]
+        let sharedState = State(kqFd: kq, wakeReadFd: pipeFds[0], wakeWriteFd: pipeFds[1])
+        self.state = sharedState
 
-        let thread = Thread { [weak self] in
-            self?.runLoop()
+        // Worker thread captures ONLY `sharedState` (never `self`) so `deinit` always runs.
+        let thread = Thread {
+            Self.runLoop(state: sharedState)
         }
         thread.name = "owo-macros.kqueue-proc-watcher"
-        self.workerThread = thread
+        sharedState.workerThread = thread
         thread.start()
     }
 
@@ -88,13 +101,15 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
             throw OwoCtlError.invalidParams("EVFILT_PROC pid must be > 0, got \(pid)")
         }
 
-        lock.lock()
-        if stopped {
-            lock.unlock()
+        let pidVersion = Self.queryPidVersion(pid: pid)
+        var fireImmediately: (@Sendable (Int32) -> Void)?
+
+        state.lock.lock()
+        guard !state.stopped && state.kqFd >= 0 else {
+            state.lock.unlock()
             return
         }
-        callbacks[pid] = onExit
-        lock.unlock()
+        state.callbacks[pid] = onExit
 
         var procEvent = kevent64_s(
             ident: UInt64(pid),
@@ -102,82 +117,105 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
             flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
             fflags: UInt32(NOTE_EXIT),
             data: 0,
-            udata: 0,
+            udata: pidVersion,
             ext: (0, 0)
         )
-        let rc = Darwin.kevent64(kqFd, &procEvent, 1, nil, 0, 0, nil)
+        // Non-blocking registration (`nevents == 0`) under lock prevents FD-close and EV_ADD/EV_DELETE races.
+        let rc = Darwin.kevent64(state.kqFd, &procEvent, 1, nil, 0, 0, nil)
         if rc < 0 {
             let code = errno
             if code == ESRCH {
-                // Target process already exited before kevent registration: fire immediately.
-                lock.lock()
-                let cb = callbacks.removeValue(forKey: pid)
-                lock.unlock()
-                cb?(pid)
+                fireImmediately = state.callbacks.removeValue(forKey: pid)
+                state.lock.unlock()
+                fireImmediately?(pid)
                 return
             }
-            lock.lock()
-            callbacks.removeValue(forKey: pid)
-            lock.unlock()
+            state.callbacks.removeValue(forKey: pid)
+            state.lock.unlock()
             throw OwoCtlError.ioError(
-                context: "kevent(EVFILT_PROC pid=\(pid))",
+                context: "kevent64(EVFILT_PROC pid=\(pid))",
                 code: code,
                 message: String(cString: Darwin.strerror(code))
             )
         }
+        state.lock.unlock()
     }
 
     public func unwatch(pid: Int32) {
-        lock.lock()
-        let existed = callbacks.removeValue(forKey: pid) != nil
-        let isStopped = stopped
-        lock.unlock()
-
-        guard existed && !isStopped else { return }
-        var delEvent = kevent64_s(
-            ident: UInt64(pid),
-            filter: Int16(EVFILT_PROC),
-            flags: UInt16(EV_DELETE),
-            fflags: 0,
-            data: 0,
-            udata: 0,
-            ext: (0, 0)
-        )
-        _ = Darwin.kevent64(kqFd, &delEvent, 1, nil, 0, 0, nil)
+        state.lock.lock()
+        let existed = state.callbacks.removeValue(forKey: pid) != nil
+        if existed && !state.stopped && state.kqFd >= 0 {
+            var delEvent = kevent64_s(
+                ident: UInt64(pid),
+                filter: Int16(EVFILT_PROC),
+                flags: UInt16(EV_DELETE),
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: (0, 0)
+            )
+            _ = Darwin.kevent64(state.kqFd, &delEvent, 1, nil, 0, 0, nil)
+        }
+        state.lock.unlock()
     }
 
     public func stop() {
-        lock.lock()
-        if stopped {
-            lock.unlock()
+        state.lock.lock()
+        if state.stopped {
+            state.lock.unlock()
             return
         }
-        stopped = true
-        callbacks.removeAll()
-        lock.unlock()
+        state.stopped = true
+        state.callbacks.removeAll()
+        let writeFd = state.wakeWriteFd
+        let isOnWorker = (Thread.current === state.workerThread)
+        state.lock.unlock()
 
-        var byte: UInt8 = 1
-        _ = Darwin.write(wakeWriteFd, &byte, 1)
-
-        // Wait briefly for the worker thread to exit cleanly before closing descriptors.
-        let deadline = Date().addingTimeInterval(1.0)
-        while let thread = workerThread, !thread.isFinished, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.005)
+        if writeFd >= 0 {
+            var byte: UInt8 = 1
+            _ = Darwin.write(writeFd, &byte, 1)
         }
-        workerThread = nil
 
-        Darwin.close(wakeWriteFd)
-        Darwin.close(wakeReadFd)
-        Darwin.close(kqFd)
+        // Wait deterministically for runLoop to exit and close FDs unless called re-entrantly from onExit.
+        if !isOnWorker {
+            state.exitSemaphore.wait()
+        }
     }
 
-    private func runLoop() {
+    private static func runLoop(state: State) {
+        let kqFd = state.kqFd
+        let wakeReadFd = state.wakeReadFd
         var events = [kevent64_s](repeating: kevent64_s(), count: 16)
+
+        defer {
+            // Only the worker thread closes the descriptors right as it terminates, guaranteeing zero FD reuse races.
+            state.lock.lock()
+            let wFd = state.wakeWriteFd
+            let rFd = state.wakeReadFd
+            let kFd = state.kqFd
+            state.wakeWriteFd = -1
+            state.wakeReadFd = -1
+            state.kqFd = -1
+            state.stopped = true
+            state.callbacks.removeAll()
+            state.lock.unlock()
+
+            if wFd >= 0 { Darwin.close(wFd) }
+            if rFd >= 0 { Darwin.close(rFd) }
+            if kFd >= 0 { Darwin.close(kFd) }
+            state.exitSemaphore.signal()
+        }
+
         while true {
+            state.lock.lock()
+            let alreadyStopped = state.stopped
+            state.lock.unlock()
+            if alreadyStopped { return }
+
             let count = Darwin.kevent64(kqFd, nil, 0, &events, Int32(events.count), 0, nil)
             if count < 0 {
                 if errno == EINTR { continue }
-                break
+                return
             }
             for idx in 0..<Int(count) {
                 let ev = events[idx]
@@ -186,12 +224,21 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
                 }
                 if ev.filter == Int16(EVFILT_PROC) && (ev.fflags & UInt32(NOTE_EXIT)) != 0 {
                     let exitedPid = Int32(ev.ident)
-                    lock.lock()
-                    let cb = callbacks.removeValue(forKey: exitedPid)
-                    lock.unlock()
+                    state.lock.lock()
+                    let cb = state.callbacks.removeValue(forKey: exitedPid)
+                    state.lock.unlock()
                     cb?(exitedPid)
                 }
             }
         }
+    }
+
+    /// Queries Darwin `PROC_PIDTBSDINFO` to stamp process start timestamp into kqueue `udata`.
+    private static func queryPidVersion(pid: Int32) -> UInt64 {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let rc = Darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard rc == size else { return 0 }
+        return (info.pbi_start_tvsec &<< 20) ^ info.pbi_start_tvusec
     }
 }

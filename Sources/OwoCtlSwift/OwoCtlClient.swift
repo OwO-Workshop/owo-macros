@@ -2,7 +2,8 @@ import Foundation
 
 /// Bidirectional `owo-ctl` v2 Swift client using odd request IDs (`1, 3, 5, ...`),
 /// mandatory frame #1 `hello` handshake, cold `launchd` post-handshake `LOCAL_PEERTOKEN`
-/// re-verification, and fail-closed `u32 BE` JSON framing.
+/// re-verification, multiplexed frame buffering (handles interleaved `notify`/`ping`/`req`/`inband`),
+/// and fail-closed `u32 BE` JSON framing.
 public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public typealias PeerReverifyHandler = (Transport, PeerAuthPolicy) throws -> VerifiedPeer
 
@@ -16,7 +17,9 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public private(set) var negotiatedFeatures: [String] = []
     public private(set) var hubEpoch: UInt64?
     public private(set) var clientId: String?
-    public private(set) var lastSeenSeq: UInt64?
+
+    /// Interleaved server pushes received while waiting for a correlated `res` frame.
+    private var pendingIncoming: [WireFrame] = []
 
     public init(
         transport: Transport,
@@ -41,8 +44,7 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     /// (`euid == 0 && pid == 1`) post-handshake `LOCAL_PEERTOKEN` re-verification.
     public func handshake(_ hello: HelloParams) throws -> HelloResult {
         try hello.validate()
-        let paramsObj = try encodeToJSONObject(hello)
-        let resultObj = try callRawUnchecked(method: "hello", params: paramsObj)
+        let resultObj = try callTypedUnchecked(method: "hello", params: hello)
         let res = try decodeFromJSONObject(HelloResult.self, from: resultObj)
         try res.validate()
 
@@ -88,7 +90,6 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         self.negotiatedFeatures = res.features
         self.hubEpoch = res.hubEpoch
         self.clientId = res.clientId
-        self.lastSeenSeq = nil
         self.isHandshaken = true
         return res
     }
@@ -97,28 +98,38 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public func register(_ params: RegisterParams) throws -> RegisterResult {
         try requireHandshaken()
         try params.validate()
-        let resultObj = try callRaw(method: "register", params: try encodeToJSONObject(params))
+        let resultObj = try callTypedUnchecked(method: "register", params: params)
         return try decodeFromJSONObject(RegisterResult.self, from: resultObj)
     }
 
-    /// Invokes a target service action via `service.call` (with `call_stack` cycle validation).
+    /// Invokes a target service action via `service.call` (zero-reflection JSON encode + `call_stack` guard).
     public func callService(_ params: ServiceCallParams) throws -> [String: JSONValue] {
         try requireHandshaken()
         try params.validate()
-        return try callRaw(method: "service.call", params: try encodeToJSONObject(params))
+        let reqId = allocateRequestId()
+        let frame = try WireCodec.encodeServiceCallRequest(
+            id: reqId,
+            params: params,
+            maxFrameBytes: maxFrameBytes
+        )
+        return try sendAndAwaitResponse(reqId: reqId, frame: frame)
     }
 
-    /// Emits a non-blocking observation log frame via `notify` `"log.emit"`.
+    /// Emits a non-blocking observation log frame via `notify` `"log.emit"` (zero-reflection JSON encode).
     public func emitLog(_ params: LogEmitParams) throws {
         try requireHandshaken()
         try params.validate()
-        try sendNotify(method: "log.emit", seq: nil, tsMs: params.tsMs, params: try encodeToJSONObject(params))
+        let frame = try WireCodec.encodeLogEmitNotify(
+            params: params,
+            maxFrameBytes: maxFrameBytes
+        )
+        try transport.writeAll(frame)
     }
 
     /// Watches retained `StateTable` entries via `state.watch`.
     public func watchState(_ params: StateWatchParams) throws -> StateWatchResult {
         try requireHandshaken()
-        let resultObj = try callRaw(method: "state.watch", params: try encodeToJSONObject(params))
+        let resultObj = try callTypedUnchecked(method: "state.watch", params: params)
         return try decodeFromJSONObject(StateWatchResult.self, from: resultObj)
     }
 
@@ -126,40 +137,42 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public func subscribeEvents(_ params: EventSubscribeParams) throws -> EventSubscribeResult {
         try requireHandshaken()
         try params.validate()
-        let resultObj = try callRaw(method: "event.subscribe", params: try encodeToJSONObject(params))
+        let resultObj = try callTypedUnchecked(method: "event.subscribe", params: params)
         return try decodeFromJSONObject(EventSubscribeResult.self, from: resultObj)
     }
 
-    /// Sends a one-way `notify` envelope.
-    public func sendNotify(
-        method: String,
-        seq: UInt64? = nil,
-        tsMs: UInt64? = nil,
-        params: [String: JSONValue]
-    ) throws {
-        let env = WireEnvelope.notify(method: method, seq: seq, tsMs: tsMs, params: params)
-        let bytes = try WireCodec.encodeEnvelope(env, maxFrameBytes: maxFrameBytes)
+    /// Sends a response envelope back to `owod` (e.g. replying to an incoming `service.call`).
+    public func sendEnvelope(_ envelope: WireEnvelope) throws {
+        let bytes = try WireCodec.encodeEnvelope(envelope, maxFrameBytes: maxFrameBytes)
         try transport.writeAll(bytes)
     }
 
-    /// Sends a raw `req` envelope and waits synchronously for its correlated `res`.
-    public func callRaw(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireHandshaken()
-        return try callRawUnchecked(method: method, params: params)
+    /// Drains any interleaved server push frames (`notify`, server `req`, `inband`) buffered during RPCs.
+    public func drainPendingIncoming() -> [WireFrame] {
+        let drained = pendingIncoming
+        pendingIncoming.removeAll(keepingCapacity: true)
+        return drained
     }
 
-    /// Reads one `WireEnvelope` frame from the underlying transport, validating its `u32 BE`
-    /// header before allocating payload storage.
-    public func readEnvelope() throws -> WireEnvelope {
-        let headerBytes = try transport.readExact(count: FRAME_HEADER_LEN)
-        let word = try WireCodec.readHeaderWord(headerBytes)
-        let payloadLen = try WireCodec.validateJsonFrameHeader(word, maxFrameBytes: maxFrameBytes)
-        let payloadBytes = try transport.readExact(count: payloadLen)
-        return try WireCodec.decodePayload(payloadBytes)
+    /// Reads the next incoming `WireFrame` (returning any buffered push frame first).
+    public func nextWireFrame() throws -> WireFrame {
+        if !pendingIncoming.isEmpty {
+            return pendingIncoming.removeFirst()
+        }
+        return try readWireFrameFromTransport()
     }
 
-    /// Reads one multiplexed `WireFrame` (`control` JSON or `bit 31` `inband` binary).
-    public func readWireFrame() throws -> WireFrame {
+    public func close() {
+        transport.close()
+    }
+
+    private func requireHandshaken() throws {
+        guard isHandshaken else {
+            throw OwoCtlError.handshakeRequired
+        }
+    }
+
+    private func readWireFrameFromTransport() throws -> WireFrame {
         let headerBytes = try transport.readExact(count: FRAME_HEADER_LEN)
         let word = try WireCodec.readHeaderWord(headerBytes)
         let kind = try WireCodec.parseWireHeader(word, maxFrameBytes: maxFrameBytes)
@@ -175,57 +188,47 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         }
     }
 
-    /// Returns `true` iff `originClientId` matches this session's ephemeral `client_id`.
-    public func isSelfEcho(originClientId: String?) -> Bool {
-        guard let mine = clientId, let origin = originClientId else { return false }
-        return mine == origin
-    }
-
-    /// Validates an incoming `(hub_epoch, seq)` stamp against the session cursor.
-    public func observeNotifySeq(hubEpoch incomingEpoch: UInt64, seq: UInt64) -> Bool {
-        guard incomingEpoch > 0 && seq > 0 else { return false }
-        if let expectedEpoch = hubEpoch {
-            if expectedEpoch != incomingEpoch { return false }
-        } else {
-            hubEpoch = incomingEpoch
-        }
-        if let last = lastSeenSeq, seq <= last {
-            return false
-        }
-        lastSeenSeq = seq
-        return true
-    }
-
-    public func close() {
-        transport.close()
-    }
-
-    private func requireHandshaken() throws {
-        guard isHandshaken else {
-            throw OwoCtlError.handshakeRequired
-        }
-    }
-
-    private func callRawUnchecked(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+    /// Sends one typed `req` and reads until its correlated `res(id: reqId)` arrives.
+    /// Automatically replies `pong` to interleaved `ping` frames and buffers interleaved `notify`,
+    /// server-forwarded `req`, and `inband` frames so bidirectional subscriptions never desync.
+    private func callTypedUnchecked<P: Encodable>(
+        method: String,
+        params: P
+    ) throws -> [String: JSONValue] {
         let reqId = allocateRequestId()
-        let env = WireEnvelope.req(id: reqId, method: method, params: params)
-        let frame = try WireCodec.encodeEnvelope(env, maxFrameBytes: maxFrameBytes)
+        let frame = try WireCodec.encodeTypedRequest(
+            id: reqId,
+            method: method,
+            params: params,
+            maxFrameBytes: maxFrameBytes
+        )
+        return try sendAndAwaitResponse(reqId: reqId, frame: frame)
+    }
+
+    private func sendAndAwaitResponse(reqId: UInt64, frame: Data) throws -> [String: JSONValue] {
         try transport.writeAll(frame)
 
-        let response = try readEnvelope()
-        switch response {
-        case .resOk(let id, let result):
-            guard id == reqId else {
-                throw OwoCtlError.invalidFrame("mismatched response id \(id) (expected \(reqId))")
+        while true {
+            let incoming = try readWireFrameFromTransport()
+            switch incoming {
+            case .control(.resOk(let id, let result)):
+                guard id == reqId else {
+                    throw OwoCtlError.invalidFrame("mismatched response id \(id) (expected \(reqId))")
+                }
+                return result
+            case .control(.resErr(let id, let errorObj)):
+                guard id == reqId else {
+                    throw OwoCtlError.invalidFrame("mismatched error response id \(id) (expected \(reqId))")
+                }
+                throw OwoCtlError.remoteError(errorObj)
+            case .control(.ping(let tsMs)):
+                let pongBytes = try WireCodec.encodeEnvelope(.pong(tsMs: tsMs), maxFrameBytes: maxFrameBytes)
+                try transport.writeAll(pongBytes)
+            case .control(.pong):
+                continue
+            case .control(.notify), .control(.req), .inband:
+                pendingIncoming.append(incoming)
             }
-            return result
-        case .resErr(let id, let errorObj):
-            guard id == reqId else {
-                throw OwoCtlError.invalidFrame("mismatched error response id \(id) (expected \(reqId))")
-            }
-            throw OwoCtlError.remoteError(errorObj)
-        default:
-            throw OwoCtlError.invalidFrame("expected res envelope for request \(reqId), got \(response)")
         }
     }
 }

@@ -56,10 +56,10 @@ public struct DispatchOutcome: Sendable, Equatable {
     }
 }
 
-/// Unified `OwO Macros` input dispatcher converging `hw.input.key`, `CGEventTap`, and
-/// in-process `macros.inject` with split Observation (`log.emit("macro.fired")`) +
+/// Unified, thread-safe `OwO Macros` input dispatcher converging `hw.input.key`, `CGEventTap`,
+/// and in-process `macros.inject` with split Observation (`log.emit("macro.fired")`) +
 /// Control (`service.call`) planes and all 4 infinite-loop guardrails (`CHARTER.md` §6).
-public final class MacroDispatcher {
+public final class MacroDispatcher: @unchecked Sendable {
     public static let canonicalServiceId = "macros"
     public static let macroFiredLogMessage = "macro.fired"
 
@@ -68,10 +68,23 @@ public final class MacroDispatcher {
     public let gestureEngine: GestureEngine
     public let layerManager: MacroLayerManager
     private let sink: ControlPlaneSink
-    private var baseBindings: [MacroBinding]
+    private let baseBindings: [MacroBinding]
+    private let lock = NSLock()
 
-    public private(set) var suppressedSelfLogCount: UInt64 = 0
-    public private(set) var observedExternalLogCount: UInt64 = 0
+    private var _suppressedSelfLogCount: UInt64 = 0
+    private var _observedExternalLogCount: UInt64 = 0
+
+    public var suppressedSelfLogCount: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _suppressedSelfLogCount
+    }
+
+    public var observedExternalLogCount: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _observedExternalLogCount
+    }
 
     public init(
         serviceId: String = MacroDispatcher.canonicalServiceId,
@@ -89,11 +102,7 @@ public final class MacroDispatcher {
         self.sink = sink
     }
 
-    public func setBaseBindings(_ bindings: [MacroBinding]) {
-        self.baseBindings = bindings
-    }
-
-    /// Builds the v2 `AbilityManifest` for `service_id: "macros"`.
+    /// Builds the v2 `AbilityManifest` for `service_id: "macros"` with Draft 2020-12 satisfiable schemas.
     public static func defaultAbilityManifest() -> AbilityManifest {
         AbilityManifest(
             commands: [
@@ -104,11 +113,22 @@ public final class MacroDispatcher {
                         "type": .string("object"),
                         "required": .array([.string("events")]),
                         "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "surface": .object(["type": .string("string")]),
+                            "events": .object([
+                                "type": .string("array"),
+                                "minItems": .int(1),
+                                "maxItems": .int(256),
+                            ]),
+                        ]),
                     ],
                     outputSchema: [
                         "type": .string("object"),
                         "required": .array([.string("dispatched")]),
                         "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "dispatched": .object(["type": .string("integer"), "minimum": .int(0)])
+                        ]),
                     ],
                     riskTier: .write,
                     requiresApproval: false,
@@ -120,11 +140,18 @@ public final class MacroDispatcher {
                     inputSchema: [
                         "type": .string("object"),
                         "additionalProperties": .bool(false),
+                        "properties": .object([:]),
                     ],
                     outputSchema: [
                         "type": .string("object"),
                         "required": .array([.string("layers")]),
                         "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "layers": .object([
+                                "type": .string("array"),
+                                "items": .object(["type": .string("string")]),
+                            ])
+                        ]),
                     ],
                     riskTier: .readOnly,
                     requiresApproval: false,
@@ -136,11 +163,17 @@ public final class MacroDispatcher {
                     inputSchema: [
                         "type": .string("object"),
                         "additionalProperties": .bool(false),
+                        "properties": .object([:]),
                     ],
                     outputSchema: [
                         "type": .string("object"),
                         "required": .array([.string("service_id"), .string("active_layers")]),
                         "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "service_id": .object(["type": .string("string")]),
+                            "active_layers": .object(["type": .string("integer"), "minimum": .int(0)]),
+                            "suppressed_self_logs": .object(["type": .string("integer"), "minimum": .int(0)]),
+                        ]),
                     ],
                     riskTier: .readOnly,
                     requiresApproval: false,
@@ -192,7 +225,8 @@ public final class MacroDispatcher {
     }
 
     /// Executes an in-process `macros.inject` batch (`OwO-Workshop/owo-core-v2#2`) with zero
-    /// OS-global `CGEvent` synthesis. Advances `ManualClock` when `advance_ms` steps are supplied.
+    /// OS-global `CGEvent` synthesis. Tracks a deterministic virtual timestamp offset so
+    /// `.keyHold` and `.advanceMs` work identically under both `ManualClock` and `UptimeClock`.
     public func handleInjectBatch(
         _ batch: InjectBatchParams,
         callStack: [String] = [],
@@ -201,6 +235,24 @@ public final class MacroDispatcher {
         try batch.validate()
         var outcomes: [DispatchOutcome] = []
         let manualClock = clock as? ManualClock
+        var virtualOffsetMs: UInt64 = 0
+
+        func currentInjectMs() -> UInt64 {
+            if let manualClock {
+                return manualClock.nowMs()
+            }
+            let (sum, overflow) = clock.nowMs().addingReportingOverflow(virtualOffsetMs)
+            return overflow ? UInt64.max : sum
+        }
+
+        func advanceInject(ms: UInt64) {
+            if let manualClock {
+                manualClock.advance(ms: ms)
+            } else {
+                let (sum, overflow) = virtualOffsetMs.addingReportingOverflow(ms)
+                virtualOffsetMs = overflow ? UInt64.max : sum
+            }
+        }
 
         for ev in batch.events {
             switch ev {
@@ -210,7 +262,7 @@ public final class MacroDispatcher {
                     key: key,
                     modifiers: Set(mods),
                     phase: .down,
-                    timestampMs: clock.nowMs()
+                    timestampMs: currentInjectMs()
                 )
                 outcomes.append(
                     contentsOf: try processInput(input, callStack: callStack, reactionDepth: reactionDepth)
@@ -222,7 +274,7 @@ public final class MacroDispatcher {
                     key: key,
                     modifiers: Set(mods),
                     phase: .up,
-                    timestampMs: clock.nowMs()
+                    timestampMs: currentInjectMs()
                 )
                 outcomes.append(
                     contentsOf: try processInput(input, callStack: callStack, reactionDepth: reactionDepth)
@@ -236,24 +288,24 @@ public final class MacroDispatcher {
                         key: key,
                         modifiers: modSet,
                         phase: .down,
-                        timestampMs: clock.nowMs()
+                        timestampMs: currentInjectMs()
                     )
                     outcomes.append(
                         contentsOf: try processInput(down, callStack: callStack, reactionDepth: reactionDepth)
                     )
-                    manualClock?.advance(ms: 10)
+                    advanceInject(ms: 10)
                     let up = UnifiedInputEvent(
                         source: .injected,
                         key: key,
                         modifiers: modSet,
                         phase: .up,
-                        timestampMs: clock.nowMs()
+                        timestampMs: currentInjectMs()
                     )
                     outcomes.append(
                         contentsOf: try processInput(up, callStack: callStack, reactionDepth: reactionDepth)
                     )
                     if idx + 1 < count {
-                        manualClock?.advance(ms: 40)
+                        advanceInject(ms: 40)
                     }
                 }
 
@@ -264,19 +316,25 @@ public final class MacroDispatcher {
                     key: key,
                     modifiers: modSet,
                     phase: .down,
-                    timestampMs: clock.nowMs()
+                    timestampMs: currentInjectMs()
                 )
                 outcomes.append(
                     contentsOf: try processInput(down, callStack: callStack, reactionDepth: reactionDepth)
                 )
-                manualClock?.advance(ms: durationMs)
-                outcomes.append(contentsOf: try tick(callStack: callStack, reactionDepth: reactionDepth))
+                advanceInject(ms: durationMs)
+                outcomes.append(
+                    contentsOf: try tick(
+                        atMs: currentInjectMs(),
+                        callStack: callStack,
+                        reactionDepth: reactionDepth
+                    )
+                )
                 let up = UnifiedInputEvent(
                     source: .injected,
                     key: key,
                     modifiers: modSet,
                     phase: .up,
-                    timestampMs: clock.nowMs()
+                    timestampMs: currentInjectMs()
                 )
                 outcomes.append(
                     contentsOf: try processInput(up, callStack: callStack, reactionDepth: reactionDepth)
@@ -288,15 +346,21 @@ public final class MacroDispatcher {
                     key: keyId,
                     modifiers: [],
                     phase: pressed ? .down : .up,
-                    timestampMs: clock.nowMs()
+                    timestampMs: currentInjectMs()
                 )
                 outcomes.append(
                     contentsOf: try processInput(input, callStack: callStack, reactionDepth: reactionDepth)
                 )
 
             case .advanceMs(let ms):
-                manualClock?.advance(ms: ms)
-                outcomes.append(contentsOf: try tick(callStack: callStack, reactionDepth: reactionDepth))
+                advanceInject(ms: ms)
+                outcomes.append(
+                    contentsOf: try tick(
+                        atMs: currentInjectMs(),
+                        callStack: callStack,
+                        reactionDepth: reactionDepth
+                    )
+                )
             }
         }
         return outcomes
@@ -310,21 +374,30 @@ public final class MacroDispatcher {
         reactionDepth: Int = 0
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
-        let zeroDownLag = layerManager.requiresZeroDownLag(forKey: event.key, nowMs: event.timestampMs)
+        lock.lock()
+        defer { lock.unlock() }
+        let zeroDownLag = layerManager.requiresZeroDownLag(
+            forKey: event.key,
+            modifiers: event.modifiers,
+            nowMs: event.timestampMs
+        )
         let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag)
-        return try dispatchResolved(resolved, callStack: callStack)
+        return try dispatchResolvedLocked(resolved, callStack: callStack)
     }
 
-    /// Advances time-based gesture timers and lease expirations at `clock.nowMs()`.
+    /// Advances time-based gesture timers and lease expirations at `atMs` (or `clock.nowMs()`).
     public func tick(
+        atMs: UInt64? = nil,
         callStack: [String] = [],
         reactionDepth: Int = 0
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
-        let nowMs = clock.nowMs()
+        lock.lock()
+        defer { lock.unlock() }
+        let nowMs = atMs ?? clock.nowMs()
         _ = layerManager.expireLeases(nowMs: nowMs)
         let resolved = gestureEngine.tick(nowMs: nowMs)
-        return try dispatchResolved(resolved, callStack: callStack)
+        return try dispatchResolvedLocked(resolved, callStack: callStack)
     }
 
     // MARK: - Loop Guardrail #2: Self-Log Suppression
@@ -348,11 +421,13 @@ public final class MacroDispatcher {
     /// (never emits `service.call` mutations in response to log streams).
     @discardableResult
     public func observeLogRecord(_ record: LogRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         if shouldSuppressObservedLog(record) {
-            suppressedSelfLogCount += 1
+            _suppressedSelfLogCount += 1
             return false
         }
-        observedExternalLogCount += 1
+        _observedExternalLogCount += 1
         return true
     }
 
@@ -367,7 +442,7 @@ public final class MacroDispatcher {
         }
     }
 
-    private func dispatchResolved(
+    private func dispatchResolvedLocked(
         _ gestures: [ResolvedGesture],
         callStack: [String]
     ) throws -> [DispatchOutcome] {
@@ -397,8 +472,15 @@ public final class MacroDispatcher {
             var controlDispatched = false
             switch binding.action {
             case .serviceCall(let targetService, let action, let arguments):
-                // Loop Guardrail #4: validate call_stack before sending (rejects cycles & depth >= 8).
-                let outgoingStack = try validateCallStack(callStack, targetService: serviceId)
+                // Loop Guardrail #4: mirror `owod/src/registry.rs` — push `serviceId` only if not
+                // already pushed by `owod` on an incoming forwarded `service.call`, then validate
+                // `targetService` against cycles and depth >= 8.
+                let outgoingStack: [String]
+                if callStack.last == serviceId {
+                    outgoingStack = callStack
+                } else {
+                    outgoingStack = try validateCallStack(callStack, targetService: serviceId)
+                }
                 _ = try validateCallStack(outgoingStack, targetService: targetService)
                 let callParams = ServiceCallParams(
                     serviceId: targetService,
@@ -413,14 +495,15 @@ public final class MacroDispatcher {
                 break
             }
 
-            // Passive Observation path: `log.emit("macro.fired")` stamped with `origin_client_id`.
+            // Passive Observation path: `log.emit("macro.fired")` stamped with Unix epoch `ts_ms`,
+            // monotonic `ts_mono_ns`, and `origin_client_id` for self-log suppression.
             var logPayload: [String: JSONValue] = [
                 "binding_id": .string(binding.id),
                 "key": .string(gesture.key),
                 "keys": .array(gesture.keys.map { .string($0) }),
                 "gesture": .string(gesture.kind.wireName),
                 "source": .string(gesture.source.rawValue),
-                "latency_ms": .int(Int64(gesture.latencyMs)),
+                "latency_ms": .int(Int64(clamping: gesture.latencyMs)),
             ]
             if let layerId = matchedLayerId {
                 logPayload["layer_id"] = .string(layerId)
@@ -429,8 +512,9 @@ public final class MacroDispatcher {
                 logPayload["origin_client_id"] = .string(cid)
             }
 
+            let unixEpochMs = UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
             let logParams = LogEmitParams(
-                tsMs: gesture.resolvedAtMs,
+                tsMs: unixEpochMs,
                 tsMonoNs: startNs,
                 level: .info,
                 service: serviceId,

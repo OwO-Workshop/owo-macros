@@ -8,6 +8,7 @@ public let MAX_SUN_PATH_BYTES = 103
 public let DEFAULT_SOCKET_NAME = "owod.sock"
 
 private let DARWIN_CS_DARWIN_USER_TEMP_DIR: Int32 = 65537
+private let UMASK_LOCK = NSLock()
 
 /// Abstract byte-stream transport seam (`PROG-043`: seam at the transport, real client runs in every sim).
 public protocol OwoCtlTransport: AnyObject {
@@ -151,10 +152,9 @@ public func verifySocketDir(_ dir: String) throws {
 /// Verifies an existing socket file via `lstat`: non-symlink, `S_IFSOCK`, owned by `geteuid()`, `0600`.
 public func verifySocketFile(_ path: String) throws {
     try validateSocketPath(path)
+    // Never bypass verifySocketDir on relative paths: check "." when no "/" is present.
     let parent = parentDirectory(of: path)
-    if !parent.isEmpty {
-        try verifySocketDir(parent)
-    }
+    try verifySocketDir(parent.isEmpty ? "." : parent)
 
     var st = stat()
     if Darwin.lstat(path, &st) != 0 {
@@ -195,15 +195,24 @@ public func verifySocketFile(_ path: String) throws {
 }
 
 /// Ensures `dir` exists as a non-symlink `0700` directory owned by `geteuid()`.
+/// Serializes `umask(0o077)` around intermediate directory creation so newly created ancestors
+/// never expose group/other permission bits.
 public func ensureSocketDir(_ dir: String) throws {
     var st = stat()
     if Darwin.lstat(dir, &st) != 0 {
         if errno == ENOENT {
-            try FileManager.default.createDirectory(
-                atPath: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            UMASK_LOCK.lock()
+            let prev = Darwin.umask(0o077)
+            let createResult: Result<Void, Error> = Result {
+                try FileManager.default.createDirectory(
+                    atPath: dir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            }
+            _ = Darwin.umask(prev)
+            UMASK_LOCK.unlock()
+            try createResult.get()
         } else {
             let code = errno
             throw OwoCtlError.ioError(
@@ -333,6 +342,9 @@ public final class UnixSocketStream: OwoCtlTransport {
     }
 
     public func readExact(count: Int) throws -> Data {
+        guard count >= 0 else {
+            throw OwoCtlError.invalidParams("readExact count must be >= 0, got \(count)")
+        }
         if count == 0 { return Data() }
         guard fd >= 0 else {
             throw OwoCtlError.ioError(context: "readExact", code: EBADF, message: "socket is closed")
@@ -380,7 +392,9 @@ public final class UnixSocketStream: OwoCtlTransport {
             }
             if n > 0 {
                 written += n
-            } else if n < 0 {
+            } else if n == 0 {
+                throw OwoCtlError.ioError(context: "write", code: EPIPE, message: "zero-byte write on Unix socket")
+            } else {
                 let code = errno
                 if code == EINTR { continue }
                 if code == EAGAIN || code == EWOULDBLOCK {
@@ -404,14 +418,21 @@ public final class UnixSocketStream: OwoCtlTransport {
 }
 
 /// Hardened `0700`/`0600` `AF_UNIX` server listener verifying incoming peers via `LOCAL_PEERTOKEN`.
-/// Primarily used by local integration tests and mock `owod` fixtures.
+/// Holds an exclusive `flock` lockfile, probes before unlinking stale sockets, and verifies
+/// `(st_dev, st_ino)` before unlinking on teardown so it can never delete a live daemon's socket.
 public final class UnixSocketListener: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32
+    private var lockFd: Int32
+    private let boundDev: dev_t
+    private let boundIno: UInt64
     public let path: String
 
-    private init(fd: Int32, path: String) {
+    private init(fd: Int32, lockFd: Int32, boundDev: dev_t, boundIno: UInt64, path: String) {
         self.fd = fd
+        self.lockFd = lockFd
+        self.boundDev = boundDev
+        self.boundIno = boundIno
         self.path = path
     }
 
@@ -422,22 +443,74 @@ public final class UnixSocketListener: @unchecked Sendable {
     public static func bind(path: String) throws -> UnixSocketListener {
         try validateSocketPath(path)
         let parent = parentDirectory(of: path)
-        if !parent.isEmpty {
-            try ensureSocketDir(parent)
-        }
+        let resolvedParent = parent.isEmpty ? "." : parent
+        try ensureSocketDir(resolvedParent)
 
-        // Refuse overwriting a symlink or non-socket file; unlink stale socket if present.
+        // Acquire exclusive non-blocking lockfile atomically via Darwin O_EXLOCK | O_NONBLOCK.
+        let lockPath = joinPath(resolvedParent, ".owod.lock")
+        let lockFd = Darwin.open(
+            lockPath,
+            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK,
+            0o600
+        )
+        if lockFd < 0 {
+            let code = errno
+            if code == ELOOP { throw OwoCtlError.symlinkRefused(lockPath) }
+            if code == EAGAIN || code == EWOULDBLOCK {
+                throw OwoCtlError.invalidPath(
+                    path: lockPath,
+                    reason: "another listener holds the exclusive socket lock"
+                )
+            }
+            throw OwoCtlError.ioError(
+                context: "open lock \(lockPath)",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
+        _ = Darwin.fchmod(lockFd, 0o600)
+
+        // Probe any existing entry: only unlink genuinely stale sockets (ECONNREFUSED).
         var existing = stat()
         if Darwin.lstat(path, &existing) == 0 {
             let fileType = existing.st_mode & S_IFMT
             if fileType == S_IFLNK {
+                Darwin.close(lockFd)
                 throw OwoCtlError.symlinkRefused(path)
             }
             if fileType != S_IFSOCK {
+                Darwin.close(lockFd)
                 throw OwoCtlError.invalidPath(path: path, reason: "refusing to overwrite non-socket file")
+            }
+            let probeFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            if probeFd >= 0 {
+                defer { Darwin.close(probeFd) }
+                var probeAddr = try makeUnixSockAddr(path: path)
+                let probeRc = withUnsafePointer(to: &probeAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        Darwin.connect(probeFd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                if probeRc == 0 {
+                    Darwin.close(lockFd)
+                    throw OwoCtlError.invalidPath(
+                        path: path,
+                        reason: "socket is already in use by an active listener"
+                    )
+                }
+                let probeErr = errno
+                if probeErr != ECONNREFUSED {
+                    Darwin.close(lockFd)
+                    throw OwoCtlError.ioError(
+                        context: "probe existing socket \(path)",
+                        code: probeErr,
+                        message: String(cString: Darwin.strerror(probeErr))
+                    )
+                }
             }
             if Darwin.unlink(path) != 0 {
                 let code = errno
+                Darwin.close(lockFd)
                 throw OwoCtlError.ioError(
                     context: "unlink stale socket \(path)",
                     code: code,
@@ -449,6 +522,7 @@ public final class UnixSocketListener: @unchecked Sendable {
         let listenFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if listenFd < 0 {
             let code = errno
+            Darwin.close(lockFd)
             throw OwoCtlError.ioError(
                 context: "socket(AF_UNIX)",
                 code: code,
@@ -456,23 +530,32 @@ public final class UnixSocketListener: @unchecked Sendable {
             )
         }
 
+        var didBind = false
         do {
             try setCloexec(listenFd)
             var addr = try makeUnixSockAddr(path: path)
             let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+
+            UMASK_LOCK.lock()
+            let prevMask = Darwin.umask(0o077)
             let rc = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                     Darwin.bind(listenFd, sockPtr, addrLen)
                 }
             }
+            let bindErrno = errno
+            _ = Darwin.umask(prevMask)
+            UMASK_LOCK.unlock()
+
             if rc != 0 {
-                let code = errno
                 throw OwoCtlError.ioError(
                     context: "bind \(path)",
-                    code: code,
-                    message: String(cString: Darwin.strerror(code))
+                    code: bindErrno,
+                    message: String(cString: Darwin.strerror(bindErrno))
                 )
             }
+            didBind = true
+
             if Darwin.chmod(path, 0o600) != 0 {
                 let code = errno
                 throw OwoCtlError.ioError(
@@ -490,10 +573,30 @@ public final class UnixSocketListener: @unchecked Sendable {
                 )
             }
             try verifySocketFile(path)
-            return UnixSocketListener(fd: listenFd, path: path)
+
+            var boundStat = stat()
+            if Darwin.lstat(path, &boundStat) != 0 {
+                let code = errno
+                throw OwoCtlError.ioError(
+                    context: "lstat bound \(path)",
+                    code: code,
+                    message: String(cString: Darwin.strerror(code))
+                )
+            }
+
+            return UnixSocketListener(
+                fd: listenFd,
+                lockFd: lockFd,
+                boundDev: boundStat.st_dev,
+                boundIno: boundStat.st_ino,
+                path: path
+            )
         } catch {
             Darwin.close(listenFd)
-            _ = Darwin.unlink(path)
+            if didBind {
+                _ = Darwin.unlink(path)
+            }
+            Darwin.close(lockFd)
             throw error
         }
     }
@@ -501,13 +604,44 @@ public final class UnixSocketListener: @unchecked Sendable {
     public func acceptVerified(timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS) throws -> UnixSocketStream {
         lock.lock()
         let currentFd = fd
-        lock.unlock()
         guard currentFd >= 0 else {
+            lock.unlock()
             throw OwoCtlError.ioError(context: "accept", code: EBADF, message: "listener is closed")
         }
+        // Duplicate the listener FD while holding `lock` so concurrent `close()` cannot cause FD reuse.
+        let dupFd = Darwin.fcntl(currentFd, F_DUPFD_CLOEXEC, 0)
+        lock.unlock()
+        if dupFd < 0 {
+            let code = errno
+            throw OwoCtlError.ioError(
+                context: "dup listener fd",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
+        defer { Darwin.close(dupFd) }
+
+        // Enforce `timeoutMs` on accept via poll(2).
+        var pfd = pollfd(fd: dupFd, events: Int16(POLLIN), revents: 0)
+        let pollTimeout = Int32(min(timeoutMs, UInt64(Int32.max)))
+        while true {
+            let prc = Darwin.poll(&pfd, 1, pollTimeout)
+            if prc > 0 { break }
+            if prc == 0 {
+                throw OwoCtlError.timeout("timed out waiting for incoming Unix socket connection")
+            }
+            if errno == EINTR { continue }
+            let code = errno
+            throw OwoCtlError.ioError(
+                context: "poll accept \(path)",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
+
         var clientFd: Int32 = -1
         while true {
-            clientFd = Darwin.accept(currentFd, nil, nil)
+            clientFd = Darwin.accept(dupFd, nil, nil)
             if clientFd >= 0 { break }
             let code = errno
             if code == EINTR { continue }
@@ -532,14 +666,25 @@ public final class UnixSocketListener: @unchecked Sendable {
     public func close() {
         lock.lock()
         let currentFd = fd
+        let currentLockFd = lockFd
         fd = -1
+        lockFd = -1
         lock.unlock()
+
         if currentFd >= 0 {
             Darwin.close(currentFd)
             var st = stat()
-            if Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK {
+            // Only unlink if (st_dev, st_ino) still matches the exact socket we bound.
+            if Darwin.lstat(path, &st) == 0,
+                (st.st_mode & S_IFMT) == S_IFSOCK,
+                st.st_dev == boundDev,
+                st.st_ino == boundIno
+            {
                 _ = Darwin.unlink(path)
             }
+        }
+        if currentLockFd >= 0 {
+            Darwin.close(currentLockFd)
         }
     }
 }
