@@ -1,0 +1,71 @@
+{
+  "schema_version": 2,
+  "service_id": "macros",
+  "version": "2.0.0",
+  "name": "OwO Macros",
+  "description": "Headless macOS global hotkey and hardware input macro router with StateTable-triggered macro_layers[].",
+  "transport": "owod",
+  "launch": {
+    "bin_rel": "bin/owo-macrosd",
+    "label": "dev.owo.macrosd",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": true,
+    "run_at_load": true
+  },
+  "doctor": {
+    "bin_rel": "bin/owo-macrosd",
+    "args": [
+      "--doctor"
+    ],
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "macros-binary-present",
+        "kind": "path_exists",
+        "target_rel": "bin/owo-macrosd",
+        "fix_hint": "Reinstall owo-macros-v2 so bin/owo-macrosd exists relative to the component prefix."
+      }
+    ]
+  },
+  "icon_rel": "assets/macros-icon.svg",
+  "host_id": "local",
+  "settings_meta": {
+    "category": "Input & Macros",
+    "order": 30,
+    "x-owo-scope": "product",
+    "properties": {
+      "macros.chord_window_ms": {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 200,
+        "default": 60,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "macros.double_tap_window_ms": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 600,
+        "default": 280,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "macros.hold_threshold_ms": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 2000,
+        "default": 600,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      }
+    }
+  }
+}

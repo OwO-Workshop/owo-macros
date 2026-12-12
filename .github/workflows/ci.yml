@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: ADR-0002 path hygiene check
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          forbidden = ["/" + "Users/", "/" + "Volumes/", "/" + "opt/homebrew"]
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for path in files:
+              try:
+                  text = open(path, "r", encoding="utf-8").read()
+              except (OSError, UnicodeDecodeError):
+                  continue
+              for tok in forbidden:
+                  if tok in text:
+                      hits.append(f"{path}: contains forbidden path token '{tok}'")
+          if hits:
+              print("\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print(f"ADR-0002 check passed across {len(files)} tracked files.")
+          PY
+
+      - name: Build (warnings as errors)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Self-check and manifest validation
+        run: |
+          .build/debug/owo-macrosd --validate-manifest owo-component.json
+          .build/debug/owo-macrosd --self-check
