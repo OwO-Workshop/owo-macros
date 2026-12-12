@@ -289,6 +289,8 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
 }
 
 private func runMain() -> Int32 {
+    // Defense-in-depth: ignore SIGPIPE so closed Unix sockets/pipes return EPIPE instead of terminating.
+    Darwin.signal(SIGPIPE, SIG_IGN)
     let args = Array(CommandLine.arguments.dropFirst())
     if args.isEmpty || args.contains("--help") || args.contains("-h") {
         printJSON([

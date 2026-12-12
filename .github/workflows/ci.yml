@@ -33,13 +33,19 @@ jobs:
           print(f"ADR-0002 check passed across {len(files)} tracked files.")
           PY
 
-      - name: Build (warnings as errors)
+      - name: Build (debug, warnings as errors)
         run: swift build -Xswiftc -warnings-as-errors
 
-      - name: Test
+      - name: Test (debug)
         run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Build (release, warnings as errors)
+        run: swift build -c release -Xswiftc -warnings-as-errors
+
+      - name: Test (release — enforces strict < 150 us p99 budget)
+        run: swift test -c release -Xswiftc -warnings-as-errors
 
       - name: Self-check and manifest validation
         run: |
-          .build/debug/owo-macrosd --validate-manifest owo-component.json
-          .build/debug/owo-macrosd --self-check
+          .build/release/owo-macrosd --validate-manifest owo-component.json
+          .build/release/owo-macrosd --self-check

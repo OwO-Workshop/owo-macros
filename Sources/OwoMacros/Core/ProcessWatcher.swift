@@ -57,6 +57,11 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
         }
         _ = Darwin.fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC)
         _ = Darwin.fcntl(pipeFds[1], F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(pipeFds[1], F_SETNOSIGPIPE, 1)
+        let writeFlags = Darwin.fcntl(pipeFds[1], F_GETFL)
+        if writeFlags >= 0 {
+            _ = Darwin.fcntl(pipeFds[1], F_SETFL, writeFlags | O_NONBLOCK)
+        }
 
         var wakeEvent = kevent64_s(
             ident: UInt64(pipeFds[0]),
@@ -167,14 +172,14 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
         }
         state.stopped = true
         state.callbacks.removeAll()
-        let writeFd = state.wakeWriteFd
         let isOnWorker = (Thread.current === state.workerThread)
-        state.lock.unlock()
-
-        if writeFd >= 0 {
+        // Write under lock (non-blocking + F_SETNOSIGPIPE) so runLoop's defer cannot close
+        // wakeReadFd/wakeWriteFd concurrently and trigger SIGPIPE or EBADF.
+        if state.wakeWriteFd >= 0 {
             var byte: UInt8 = 1
-            _ = Darwin.write(writeFd, &byte, 1)
+            _ = Darwin.write(state.wakeWriteFd, &byte, 1)
         }
+        state.lock.unlock()
 
         // Wait deterministically for runLoop to exit and close FDs unless called re-entrantly from onExit.
         if !isOnWorker {
