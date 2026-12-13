@@ -105,6 +105,28 @@ public final class MacroLayerManager: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Returns the currently registered definition for `layerId`, if present.
+    public func registeredLayer(id layerId: String) -> RegisteredMacroLayer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return definitions[layerId]
+    }
+
+    /// Unregisters a layer definition and pops it if currently active, releasing unused `EVFILT_PROC` watches.
+    public func unregisterLayer(id layerId: String) {
+        watcherLock.lock()
+        defer { watcherLock.unlock() }
+
+        lock.lock()
+        definitions.removeValue(forKey: layerId)
+        let removed = active.removeValue(forKey: layerId)
+        lock.unlock()
+
+        if let oldPid = removed?.ownerPid {
+            unwatchIfUnusedLocked(pid: oldPid)
+        }
+    }
+
     /// Evaluates a `StateEntry` snapshot (e.g. from `state.watch`) against all registered layers.
     public func applyStateEntry(_ entry: StateEntry, ownerPid: Int32? = nil) throws {
         let delta = StateDeltaParams(
