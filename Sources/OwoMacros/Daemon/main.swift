@@ -191,11 +191,37 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
         let procWatcher = try KqueueProcessWatcher()
         defer { procWatcher.stop() }
         let layerManager = MacroLayerManager(clock: clock, processWatcher: procWatcher)
+        for layer in MacroDispatcher.defaultRegisteredLayers() {
+            try layerManager.registerLayer(layer)
+        }
         let sink = OwoCtlControlPlaneSink(client: client)
-        let dispatcher = MacroDispatcher(clock: clock, layerManager: layerManager, sink: sink)
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            layerManager: layerManager,
+            baseBindings: MacroDispatcher.defaultBaseBindings(),
+            sink: sink,
+            onDispatchError: { binding, error in
+                printJSON([
+                    "ok": .bool(false),
+                    "event": .string("dispatch_error"),
+                    "binding_id": .string(binding.id),
+                    "error": .string("\(error)"),
+                ], toStderr: true)
+            }
+        )
 
         for entry in watchRes.snapshot {
-            try layerManager.applyStateEntry(entry)
+            do {
+                try layerManager.applyStateEntry(entry)
+            } catch {
+                printJSON([
+                    "ok": .bool(false),
+                    "event": .string("state_snapshot_error"),
+                    "service_id": .string(entry.serviceId),
+                    "key": .string(entry.key),
+                    "error": .string("\(error)"),
+                ], toStderr: true)
+            }
         }
 
         if once {
@@ -209,31 +235,75 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
         }
 
         // Main event loop servicing `owod` notifications and forwarded `service.call` RPCs.
+        // Polls at 15 ms so GestureEngine.tick() drives 280 ms tap and 600 ms hold timers without
+        // blocking on the 2,000 ms SO_RCVTIMEO read timeout.
+        let pollIntervalMs: Int32 = 15
         while true {
-            let frame: WireFrame
             do {
-                frame = try client.nextWireFrame()
+                _ = try dispatcher.tick()
+            } catch {
+                printJSON([
+                    "ok": .bool(false),
+                    "event": .string("tick_error"),
+                    "error": .string("\(error)"),
+                ], toStderr: true)
+            }
+
+            let maybeFrame: WireFrame?
+            do {
+                maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
             } catch OwoCtlError.timeout {
-                _ = try? dispatcher.tick()
                 continue
             } catch {
+                printJSON([
+                    "ok": .bool(false),
+                    "event": .string("transport_closed"),
+                    "error": .string("\(error)"),
+                ], toStderr: true)
                 return 0
+            }
+
+            guard let frame = maybeFrame else {
+                continue
             }
 
             switch frame {
             case .control(.ping(let tsMs)):
-                try client.sendEnvelope(.pong(tsMs: tsMs))
+                do {
+                    try client.sendEnvelope(.pong(tsMs: tsMs))
+                } catch {
+                    printJSON([
+                        "ok": .bool(false),
+                        "event": .string("pong_error"),
+                        "error": .string("\(error)"),
+                    ], toStderr: true)
+                    return 0
+                }
 
             case .control(.notify("event.emit", _, _, let params)):
-                if let ev = try? decodeFromJSONObject(EventEmitParams.self, from: params),
-                    ev.topic == HwInputKeyParser.topicName
-                {
-                    _ = try? dispatcher.handleHwInputKeyEvent(ev)
+                do {
+                    let ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
+                    if ev.topic == HwInputKeyParser.topicName {
+                        _ = try dispatcher.handleHwInputKeyEvent(ev)
+                    }
+                } catch {
+                    printJSON([
+                        "ok": .bool(false),
+                        "event": .string("hw_input_error"),
+                        "error": .string("\(error)"),
+                    ], toStderr: true)
                 }
 
             case .control(.notify("state.delta", _, _, let params)):
-                if let delta = try? decodeFromJSONObject(StateDeltaParams.self, from: params) {
-                    try? layerManager.applyStateDelta(delta)
+                do {
+                    let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
+                    try layerManager.applyStateDelta(delta)
+                } catch {
+                    printJSON([
+                        "ok": .bool(false),
+                        "event": .string("state_delta_error"),
+                        "error": .string("\(error)"),
+                    ], toStderr: true)
                 }
 
             case .control(.req(let id, "service.call", let params)):
@@ -261,10 +331,33 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                         ))
                     }
                 } catch let err as OwoCtlError {
-                    try? client.sendEnvelope(.resErr(
-                        id: id,
-                        error: ErrorObject(code: err.errorCode, message: err.description)
-                    ))
+                    do {
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: err.errorCode, message: err.description)
+                        ))
+                    } catch {
+                        printJSON([
+                            "ok": .bool(false),
+                            "event": .string("service_call_reply_error"),
+                            "error": .string("\(error)"),
+                        ], toStderr: true)
+                        return 0
+                    }
+                } catch {
+                    do {
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: .internalError, message: "\(error)")
+                        ))
+                    } catch {
+                        printJSON([
+                            "ok": .bool(false),
+                            "event": .string("service_call_reply_error"),
+                            "error": .string("\(error)"),
+                        ], toStderr: true)
+                        return 0
+                    }
                 }
 
             default:

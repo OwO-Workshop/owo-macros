@@ -60,6 +60,8 @@ public struct DispatchOutcome: Sendable, Equatable {
 /// and in-process `macros.inject` with split Observation (`log.emit("macro.fired")`) +
 /// Control (`service.call`) planes and all 4 infinite-loop guardrails (`CHARTER.md` §6).
 public final class MacroDispatcher: @unchecked Sendable {
+    public typealias DispatchErrorHandler = @Sendable (MacroBinding, Error) -> Void
+
     public static let canonicalServiceId = "macros"
     public static let macroFiredLogMessage = "macro.fired"
 
@@ -69,6 +71,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     public let layerManager: MacroLayerManager
     private let sink: ControlPlaneSink
     private let baseBindings: [MacroBinding]
+    private let onDispatchError: DispatchErrorHandler?
     private let lock = NSLock()
 
     private var _suppressedSelfLogCount: UInt64 = 0
@@ -92,7 +95,8 @@ public final class MacroDispatcher: @unchecked Sendable {
         gestureEngine: GestureEngine = GestureEngine(),
         layerManager: MacroLayerManager? = nil,
         baseBindings: [MacroBinding] = [],
-        sink: ControlPlaneSink
+        sink: ControlPlaneSink,
+        onDispatchError: DispatchErrorHandler? = nil
     ) {
         self.serviceId = serviceId
         self.clock = clock
@@ -100,6 +104,146 @@ public final class MacroDispatcher: @unchecked Sendable {
         self.layerManager = layerManager ?? MacroLayerManager(clock: clock)
         self.baseBindings = baseBindings
         self.sink = sink
+        self.onDispatchError = onDispatchError
+    }
+
+    /// Default hardware `K1`/`K2`/`K3` macro bindings routed over `owod` `service.call`.
+    public static func defaultBaseBindings() -> [MacroBinding] {
+        [
+            MacroBinding(
+                id: "hw-k1-single-tap",
+                key: "k1",
+                gesture: .singleTap,
+                action: .serviceCall(serviceId: "speak", action: "dictation_toggle", arguments: [:])
+            ),
+            MacroBinding(
+                id: "hw-k1-double-tap",
+                key: "k1",
+                gesture: .doubleTap,
+                action: .serviceCall(serviceId: "speak", action: "dictation_cancel", arguments: [:])
+            ),
+            MacroBinding(
+                id: "hw-k2-single-tap",
+                key: "k2",
+                gesture: .singleTap,
+                action: .serviceCall(
+                    serviceId: "mux",
+                    action: "inject",
+                    arguments: [
+                        "surface": .string("mux"),
+                        "events": .array([
+                            .object([
+                                "kind": .string("key_tap"),
+                                "key": .string("ArrowDown"),
+                                "modifiers": .array([.string("cmd")]),
+                                "count": .int(1),
+                            ])
+                        ]),
+                    ]
+                )
+            ),
+            MacroBinding(
+                id: "hw-k2-double-tap",
+                key: "k2",
+                gesture: .doubleTap,
+                action: .serviceCall(
+                    serviceId: "buddy",
+                    action: "minigame_start",
+                    arguments: ["game_id": .string("crabby-jump")]
+                )
+            ),
+            MacroBinding(
+                id: "hw-k2-hold",
+                key: "k2",
+                gesture: .hold,
+                action: .serviceCall(
+                    serviceId: "buddy",
+                    action: "minigame_start",
+                    arguments: ["game_id": .string("crabby-jump")]
+                )
+            ),
+            MacroBinding(
+                id: "hw-k3-single-tap",
+                key: "k3",
+                gesture: .singleTap,
+                action: .serviceCall(
+                    serviceId: "buddy",
+                    action: "care",
+                    arguments: ["action": .string("pet")]
+                )
+            ),
+            MacroBinding(
+                id: "hw-k3-double-tap",
+                key: "k3",
+                gesture: .doubleTap,
+                action: .serviceCall(
+                    serviceId: "buddy",
+                    action: "care",
+                    arguments: ["action": .string("feed")]
+                )
+            ),
+            MacroBinding(
+                id: "hw-k1-k2-k3-chord",
+                key: "k1+k2+k3",
+                gesture: .chord(keys: ["k1", "k2", "k3"]),
+                action: .serviceCall(
+                    serviceId: "buddy",
+                    action: "minigame_start",
+                    arguments: ["game_id": .string("crabby-jump")]
+                )
+            ),
+        ]
+    }
+
+    /// Default `StateTable`-triggered `macro_layers[]` registered on `owo-macrosd` boot.
+    public static func defaultRegisteredLayers() -> [RegisteredMacroLayer] {
+        [
+            RegisteredMacroLayer(
+                spec: MacroLayerSpec(
+                    layerId: "minigame",
+                    whenState: MacroLayerTrigger(
+                        serviceId: "buddy",
+                        key: "buddy.minigame",
+                        summaryState: .working
+                    ),
+                    ttlMs: 300_000,
+                    priority: 2
+                ),
+                bindings: [
+                    MacroBinding(
+                        id: "minigame-k1-jump",
+                        key: "k1",
+                        gesture: .keyDown,
+                        action: .serviceCall(
+                            serviceId: "buddy",
+                            action: "minigame_input",
+                            arguments: ["input": .string("jump")]
+                        )
+                    ),
+                    MacroBinding(
+                        id: "minigame-k2-action",
+                        key: "k2",
+                        gesture: .keyDown,
+                        action: .serviceCall(
+                            serviceId: "buddy",
+                            action: "minigame_input",
+                            arguments: ["input": .string("action")]
+                        )
+                    ),
+                    MacroBinding(
+                        id: "minigame-k3-stop",
+                        key: "k3",
+                        gesture: .keyDown,
+                        action: .serviceCall(
+                            serviceId: "buddy",
+                            action: "minigame_stop",
+                            arguments: [:]
+                        )
+                    ),
+                ],
+                zeroDownLag: true
+            )
+        ]
     }
 
     /// Builds the v2 `AbilityManifest` for `service_id: "macros"` with Draft 2020-12 satisfiable schemas.
@@ -470,6 +614,7 @@ public final class MacroDispatcher: @unchecked Sendable {
             }
 
             var controlDispatched = false
+            var rpcFailed = false
             switch binding.action {
             case .serviceCall(let targetService, let action, let arguments):
                 // Loop Guardrail #4: mirror `owod/src/registry.rs` — push `serviceId` only if not
@@ -488,11 +633,33 @@ public final class MacroDispatcher: @unchecked Sendable {
                     arguments: arguments,
                     callStack: outgoingStack
                 )
-                _ = try sink.invokeServiceCall(callParams)
-                controlDispatched = true
+                do {
+                    _ = try sink.invokeServiceCall(callParams)
+                    controlDispatched = true
+                } catch {
+                    // Isolate per-gesture RPC errors so an offline optional service never stalls
+                    // remaining gestures in the same tick or subsequent key presses.
+                    rpcFailed = true
+                    onDispatchError?(binding, error)
+                }
 
             case .observeOnly:
                 break
+            }
+
+            if rpcFailed {
+                let elapsedNs = clock.nowNs() &- startNs
+                outcomes.append(
+                    DispatchOutcome(
+                        gesture: gesture,
+                        layerId: matchedLayerId,
+                        bindingId: binding.id,
+                        observationEmitted: false,
+                        controlCallDispatched: false,
+                        dispatchLatencyNs: elapsedNs
+                    )
+                )
+                continue
             }
 
             // Passive Observation path: `log.emit("macro.fired")` stamped with Unix epoch `ts_ms`,
@@ -522,7 +689,13 @@ public final class MacroDispatcher: @unchecked Sendable {
                 message: Self.macroFiredLogMessage,
                 payload: .object(logPayload)
             )
-            try sink.emitObservationLog(logParams)
+            var observationEmitted = false
+            do {
+                try sink.emitObservationLog(logParams)
+                observationEmitted = true
+            } catch {
+                onDispatchError?(binding, error)
+            }
 
             let elapsedNs = clock.nowNs() &- startNs
             outcomes.append(
@@ -530,7 +703,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                     gesture: gesture,
                     layerId: matchedLayerId,
                     bindingId: binding.id,
-                    observationEmitted: true,
+                    observationEmitted: observationEmitted,
                     controlCallDispatched: controlDispatched,
                     dispatchLatencyNs: elapsedNs
                 )

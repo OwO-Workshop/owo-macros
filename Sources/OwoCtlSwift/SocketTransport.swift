@@ -14,6 +14,7 @@ private let UMASK_LOCK = NSLock()
 public protocol OwoCtlTransport: AnyObject {
     func readExact(count: Int) throws -> Data
     func writeAll(_ data: Data) throws
+    func pollReadable(timeoutMs: Int32) throws -> Bool
     func close()
 }
 
@@ -406,6 +407,39 @@ public final class UnixSocketStream: OwoCtlTransport {
                     message: String(cString: Darwin.strerror(code))
                 )
             }
+        }
+    }
+
+    public func pollReadable(timeoutMs: Int32) throws -> Bool {
+        guard timeoutMs >= 0 else {
+            throw OwoCtlError.invalidParams("pollReadable timeoutMs must be >= 0, got \(timeoutMs)")
+        }
+        guard fd >= 0 else {
+            throw OwoCtlError.ioError(context: "pollReadable", code: EBADF, message: "socket is closed")
+        }
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let rc = Darwin.poll(&pfd, 1, timeoutMs)
+            if rc > 0 {
+                if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                    throw OwoCtlError.ioError(
+                        context: "pollReadable",
+                        code: EBADF,
+                        message: "invalid socket descriptor"
+                    )
+                }
+                return true
+            }
+            if rc == 0 {
+                return false
+            }
+            let code = errno
+            if code == EINTR { continue }
+            throw OwoCtlError.ioError(
+                context: "pollReadable",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
         }
     }
 

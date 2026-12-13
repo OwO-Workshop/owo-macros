@@ -35,6 +35,13 @@ private final class InMemoryTransport: OwoCtlTransport {
         writtenBytes.append(data)
     }
 
+    func pollReadable(timeoutMs: Int32) throws -> Bool {
+        guard timeoutMs >= 0 else {
+            throw OwoCtlError.invalidParams("pollReadable timeoutMs must be >= 0")
+        }
+        return !readBuffer.isEmpty
+    }
+
     func close() {
         isClosed = true
     }
@@ -568,5 +575,73 @@ final class OwoCtlSwiftTests: XCTestCase {
         }
         """.utf8)
         XCTAssertThrowsError(try ComponentManifest.loadAndValidate(data: badBundle))
+    }
+
+    // MARK: - Non-Blocking pollReadable & waitForNextFrame
+
+    func testPollReadableNonBlockingTimeoutAndWaitForNextFrame() throws {
+        let baseDir = "/tmp/owo-poll-\(UUID().uuidString.prefix(8))"
+        let sockPath = "\(baseDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        let sendPing = DispatchSemaphore(value: 0)
+        let serverDone = expectation(description: "server sent delayed ping after idle poll")
+        final class ErrBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var err: Error?
+            func set(_ e: Error) { lock.lock(); err = e; lock.unlock() }
+            func get() -> Error? { lock.lock(); defer { lock.unlock() }; return err }
+        }
+        let errBox = ErrBox()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let conn = try listener.acceptVerified(timeoutMs: 3_000)
+                defer { conn.close() }
+                _ = sendPing.wait(timeout: .now() + .seconds(3))
+                try conn.writeAll(try WireCodec.encodeEnvelope(.ping(tsMs: 42)))
+                // Keep socket open briefly while client reads the frame.
+                Thread.sleep(forTimeInterval: 0.05)
+            } catch {
+                errBox.set(error)
+            }
+            serverDone.fulfill()
+        }
+
+        // Connect with full 2,000 ms SO_RCVTIMEO; waitForNextFrame(15) must return nil well below 500 ms.
+        let client = try OwoCtlClient.connect(path: sockPath, timeoutMs: 2_000)
+        defer { client.close() }
+
+        XCTAssertFalse(client.hasBufferedIncoming)
+        XCTAssertThrowsError(try client.waitForNextFrame(timeoutMs: -1)) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("Expected invalidParams for negative poll timeout, got \(err)")
+            }
+        }
+
+        let start = Date()
+        let idleFrame = try client.waitForNextFrame(timeoutMs: 15)
+        let elapsedMs = Date().timeIntervalSince(start) * 1_000
+        XCTAssertNil(idleFrame)
+        XCTAssertLessThan(elapsedMs, 500, "waitForNextFrame(15) must not block on 2,000 ms SO_RCVTIMEO (took \(elapsedMs) ms)")
+
+        sendPing.signal()
+        let received = try client.waitForNextFrame(timeoutMs: 1_000)
+        XCTAssertEqual(received, .control(.ping(tsMs: 42)))
+
+        wait(for: [serverDone], timeout: 5.0)
+        XCTAssertNil(errBox.get())
+
+        // After close, waitForNextFrame fails closed with EBADF ioError.
+        client.close()
+        XCTAssertThrowsError(try client.waitForNextFrame(timeoutMs: 15)) { err in
+            guard case OwoCtlError.ioError(_, let code, _) = err else {
+                return XCTFail("Expected ioError on closed socket, got \(err)")
+            }
+            XCTAssertEqual(code, EBADF)
+        }
     }
 }

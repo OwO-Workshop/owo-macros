@@ -154,10 +154,30 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         return drained
     }
 
+    /// Returns `true` when at least one interleaved push frame is already buffered in memory.
+    public var hasBufferedIncoming: Bool {
+        !pendingIncoming.isEmpty
+    }
+
     /// Reads the next incoming `WireFrame` (returning any buffered push frame first).
     public func nextWireFrame() throws -> WireFrame {
         if !pendingIncoming.isEmpty {
             return pendingIncoming.removeFirst()
+        }
+        return try readWireFrameFromTransport()
+    }
+
+    /// Polls up to `timeoutMs` ms for the next incoming `WireFrame` without blocking on `SO_RCVTIMEO`.
+    /// Returns `nil` when no buffered or readable frame arrives before `timeoutMs` elapses.
+    public func waitForNextFrame(timeoutMs: Int32) throws -> WireFrame? {
+        guard timeoutMs >= 0 else {
+            throw OwoCtlError.invalidParams("waitForNextFrame timeoutMs must be >= 0, got \(timeoutMs)")
+        }
+        if !pendingIncoming.isEmpty {
+            return pendingIncoming.removeFirst()
+        }
+        guard try transport.pollReadable(timeoutMs: timeoutMs) else {
+            return nil
         }
         return try readWireFrameFromTransport()
     }

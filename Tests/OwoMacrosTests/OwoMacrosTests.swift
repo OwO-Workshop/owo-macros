@@ -103,6 +103,13 @@ private final class LoopbackCtlTransport: OwoCtlTransport {
         }
     }
 
+    func pollReadable(timeoutMs: Int32) throws -> Bool {
+        guard timeoutMs >= 0 else {
+            throw OwoCtlError.invalidParams("pollReadable timeoutMs must be >= 0")
+        }
+        return !responseBuffer.isEmpty
+    }
+
     func close() {}
 }
 
@@ -876,5 +883,463 @@ final class OwoMacrosTests: XCTestCase {
         XCTAssertEqual(proc.terminationStatus, 0)
         let stdout = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         XCTAssertTrue(stdout.contains("\"registered\":true"), "Expected registered JSON, got: \(stdout)")
+    }
+
+    // MARK: - Default Hardware K1/K2/K3 Bindings, 0 ms Minigame Layer & Error Isolation
+
+    func testDefaultHardwareBindingsAndMinigameZeroDownLagLayer() throws {
+        let clock = ManualClock(initialMs: 1_000)
+        let sink = SpyControlPlaneSink(clientId: "cli_default_hw")
+        let layers = MacroLayerManager(clock: clock)
+        for layer in MacroDispatcher.defaultRegisteredLayers() {
+            try layers.registerLayer(layer)
+        }
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            layerManager: layers,
+            baseBindings: MacroDispatcher.defaultBaseBindings(),
+            sink: sink
+        )
+
+        func hwPress(_ key: String, pressed: Bool) throws -> [DispatchOutcome] {
+            try dispatcher.handleHwInputKeyEvent(EventEmitParams(
+                topic: HwInputKeyParser.topicName,
+                sourceService: "hw",
+                payload: ["key_id": .string(key), "pressed": .bool(pressed)]
+            ))
+        }
+
+        // K1 single-tap -> speak.dictation_toggle
+        _ = try hwPress("k1", pressed: true)
+        clock.advance(ms: 15)
+        _ = try hwPress("k1", pressed: false)
+        clock.advance(ms: 281)
+        let k1Tap = try dispatcher.tick()
+        XCTAssertEqual(k1Tap.count, 1)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "speak")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "dictation_toggle")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, [:])
+
+        // K1 double-tap -> speak.dictation_cancel
+        clock.advance(ms: 100)
+        _ = try hwPress("k1", pressed: true)
+        clock.advance(ms: 10)
+        _ = try hwPress("k1", pressed: false)
+        clock.advance(ms: 80)
+        let k1Dbl = try hwPress("k1", pressed: true)
+        _ = try hwPress("k1", pressed: false)
+        XCTAssertEqual(k1Dbl.count, 1)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "speak")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "dictation_cancel")
+
+        // K2 single-tap -> mux.inject Cmd+ArrowDown session hop
+        clock.advance(ms: 100)
+        _ = try hwPress("k2", pressed: true)
+        clock.advance(ms: 10)
+        _ = try hwPress("k2", pressed: false)
+        clock.advance(ms: 281)
+        let k2Tap = try dispatcher.tick()
+        XCTAssertEqual(k2Tap.count, 1)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "mux")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "inject")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, [
+            "surface": .string("mux"),
+            "events": .array([
+                .object([
+                    "kind": .string("key_tap"),
+                    "key": .string("ArrowDown"),
+                    "modifiers": .array([.string("cmd")]),
+                    "count": .int(1),
+                ])
+            ]),
+        ])
+
+        // K2 double-tap -> buddy.minigame_start(crabby-jump)
+        clock.advance(ms: 100)
+        _ = try hwPress("k2", pressed: true)
+        clock.advance(ms: 10)
+        _ = try hwPress("k2", pressed: false)
+        clock.advance(ms: 80)
+        let k2Dbl = try hwPress("k2", pressed: true)
+        _ = try hwPress("k2", pressed: false)
+        XCTAssertEqual(k2Dbl.count, 1)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "minigame_start")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["game_id": .string("crabby-jump")])
+
+        // K2 hold (600 ms) -> buddy.minigame_start(crabby-jump)
+        clock.advance(ms: 100)
+        _ = try hwPress("k2", pressed: true)
+        clock.advance(ms: 600)
+        let k2Hold = try dispatcher.tick()
+        _ = try hwPress("k2", pressed: false)
+        XCTAssertEqual(k2Hold.count, 1)
+        XCTAssertEqual(k2Hold[0].gesture.kind, .hold)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "minigame_start")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["game_id": .string("crabby-jump")])
+
+        // K3 single-tap -> buddy.care(pet)
+        clock.advance(ms: 100)
+        _ = try hwPress("k3", pressed: true)
+        clock.advance(ms: 10)
+        _ = try hwPress("k3", pressed: false)
+        clock.advance(ms: 281)
+        let k3Tap = try dispatcher.tick()
+        XCTAssertEqual(k3Tap.count, 1)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "care")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["action": .string("pet")])
+
+        // K3 double-tap -> buddy.care(feed)
+        clock.advance(ms: 100)
+        _ = try hwPress("k3", pressed: true)
+        clock.advance(ms: 10)
+        _ = try hwPress("k3", pressed: false)
+        clock.advance(ms: 80)
+        let k3Dbl = try hwPress("k3", pressed: true)
+        _ = try hwPress("k3", pressed: false)
+        XCTAssertEqual(k3Dbl.count, 1)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "care")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["action": .string("feed")])
+
+        // K1+K2+K3 chord (<= 60 ms) -> buddy.minigame_start(crabby-jump)
+        clock.advance(ms: 100)
+        _ = try hwPress("k1", pressed: true)
+        clock.advance(ms: 20)
+        _ = try hwPress("k2", pressed: true)
+        clock.advance(ms: 20)
+        let chordOut = try hwPress("k3", pressed: true)
+        _ = try hwPress("k1", pressed: false)
+        _ = try hwPress("k2", pressed: false)
+        _ = try hwPress("k3", pressed: false)
+        XCTAssertEqual(chordOut.count, 1)
+        XCTAssertEqual(chordOut[0].gesture.kind, .chord(keys: ["k1", "k2", "k3"]))
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "minigame_start")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["game_id": .string("crabby-jump")])
+
+        // Activate "minigame" layer via StateEntry snapshot (buddy.minigame == working)
+        clock.advance(ms: 100)
+        try layers.applyStateEntry(StateEntry(
+            serviceId: "buddy",
+            key: "buddy.minigame",
+            summaryState: .working,
+            payload: ["game_id": .string("crabby-jump")],
+            updatedAtUnixMs: 1_700_000_000_000
+        ))
+        XCTAssertEqual(layers.topActiveLayer()?.layerId, "minigame")
+        XCTAssertEqual(layers.topActiveLayer()?.priority, 2)
+        XCTAssertTrue(layers.topActiveLayer()?.zeroDownLag == true)
+
+        // K1 keyDown -> 0 ms jump
+        let mgJump = try hwPress("k1", pressed: true)
+        XCTAssertEqual(mgJump.count, 1)
+        XCTAssertEqual(mgJump[0].layerId, "minigame")
+        XCTAssertEqual(mgJump[0].gesture.kind, .keyDown)
+        XCTAssertEqual(mgJump[0].gesture.latencyMs, 0)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "minigame_input")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["input": .string("jump")])
+        XCTAssertTrue(try hwPress("k1", pressed: false).isEmpty)
+
+        // K2 keyDown -> 0 ms action
+        let mgAction = try hwPress("k2", pressed: true)
+        XCTAssertEqual(mgAction.count, 1)
+        XCTAssertEqual(mgAction[0].gesture.kind, .keyDown)
+        XCTAssertEqual(mgAction[0].gesture.latencyMs, 0)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "minigame_input")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["input": .string("action")])
+        XCTAssertTrue(try hwPress("k2", pressed: false).isEmpty)
+
+        // K3 keyDown -> 0 ms minigame_stop
+        let mgStop = try hwPress("k3", pressed: true)
+        XCTAssertEqual(mgStop.count, 1)
+        XCTAssertEqual(mgStop[0].gesture.kind, .keyDown)
+        XCTAssertEqual(mgStop[0].gesture.latencyMs, 0)
+        XCTAssertEqual(sink.serviceCalls.last?.serviceId, "buddy")
+        XCTAssertEqual(sink.serviceCalls.last?.action, "minigame_stop")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, [:])
+        XCTAssertTrue(try hwPress("k3", pressed: false).isEmpty)
+
+        // Deactivating buddy.minigame pops layer and restores base bindings
+        try layers.applyStateDelta(StateDeltaParams(
+            serviceId: "buddy",
+            key: "buddy.minigame",
+            removed: false,
+            summaryState: .idle,
+            payload: [:],
+            updatedAtUnixMs: 1_700_000_001_000
+        ))
+        XCTAssertTrue(layers.activeLayers().isEmpty)
+
+        clock.advance(ms: 50)
+        _ = try hwPress("k3", pressed: true)
+        clock.advance(ms: 10)
+        _ = try hwPress("k3", pressed: false)
+        clock.advance(ms: 281)
+        let restored = try dispatcher.tick()
+        XCTAssertEqual(restored.count, 1)
+        XCTAssertNil(restored[0].layerId)
+        XCTAssertEqual(sink.serviceCalls.last?.action, "care")
+        XCTAssertEqual(sink.serviceCalls.last?.arguments, ["action": .string("pet")])
+    }
+
+    func testPerGestureErrorIsolationContinuesWhenOptionalServiceOffline() throws {
+        final class SelectiveFailingSink: ControlPlaneSink {
+            let clientId: String? = "cli_isolated"
+            var succeededCalls: [ServiceCallParams] = []
+            var logs: [LogEmitParams] = []
+
+            func emitObservationLog(_ params: LogEmitParams) throws {
+                logs.append(params)
+            }
+
+            func invokeServiceCall(_ params: ServiceCallParams) throws -> [String: JSONValue] {
+                if params.serviceId == "speak" {
+                    throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "speak service offline"))
+                }
+                succeededCalls.append(params)
+                return ["ok": .bool(true)]
+            }
+        }
+
+        final class ErrorCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var recorded: [(String, String)] = []
+            func append(bindingId: String, message: String) {
+                lock.lock()
+                recorded.append((bindingId, message))
+                lock.unlock()
+            }
+            func snapshot() -> [(String, String)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return recorded
+            }
+        }
+
+        let clock = ManualClock(initialMs: 100)
+        let sink = SelectiveFailingSink()
+        let errors = ErrorCollector()
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            baseBindings: MacroDispatcher.defaultBaseBindings(),
+            sink: sink,
+            onDispatchError: { binding, err in
+                errors.append(bindingId: binding.id, message: "\(err)")
+            }
+        )
+
+        // Tap K1 (offline speak) and K3 (online buddy) back-to-back so both flush in one tick().
+        _ = try dispatcher.handleHwInputKeyEvent(EventEmitParams(
+            topic: HwInputKeyParser.topicName, sourceService: "hw",
+            payload: ["key_id": .string("k1"), "pressed": .bool(true)]
+        ))
+        clock.advance(ms: 10)
+        _ = try dispatcher.handleHwInputKeyEvent(EventEmitParams(
+            topic: HwInputKeyParser.topicName, sourceService: "hw",
+            payload: ["key_id": .string("k1"), "pressed": .bool(false)]
+        ))
+        clock.advance(ms: 5)
+        _ = try dispatcher.handleHwInputKeyEvent(EventEmitParams(
+            topic: HwInputKeyParser.topicName, sourceService: "hw",
+            payload: ["key_id": .string("k3"), "pressed": .bool(true)]
+        ))
+        clock.advance(ms: 10)
+        _ = try dispatcher.handleHwInputKeyEvent(EventEmitParams(
+            topic: HwInputKeyParser.topicName, sourceService: "hw",
+            payload: ["key_id": .string("k3"), "pressed": .bool(false)]
+        ))
+
+        clock.advance(ms: 300)
+        let outcomes = try dispatcher.tick()
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertEqual(outcomes[0].gesture.key, "k1")
+        XCTAssertFalse(outcomes[0].controlCallDispatched)
+        XCTAssertFalse(outcomes[0].observationEmitted)
+
+        XCTAssertEqual(outcomes[1].gesture.key, "k3")
+        XCTAssertTrue(outcomes[1].controlCallDispatched)
+        XCTAssertTrue(outcomes[1].observationEmitted)
+
+        XCTAssertEqual(sink.succeededCalls.count, 1)
+        XCTAssertEqual(sink.succeededCalls[0].serviceId, "buddy")
+        XCTAssertEqual(sink.succeededCalls[0].action, "care")
+        XCTAssertEqual(sink.succeededCalls[0].arguments, ["action": .string("pet")])
+
+        let recordedErrors = errors.snapshot()
+        XCTAssertEqual(recordedErrors.count, 1)
+        XCTAssertTrue(recordedErrors[0].1.contains("speak service offline"))
+    }
+
+    func testOwoMacrosdLiveLoop15msPollTickAndMinigameLayerOverUnixSocket() throws {
+        let baseDir = "/tmp/owo-cli-live-\(UUID().uuidString.prefix(8))"
+        let sockPath = "\(baseDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        final class LiveResults: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [(String, String, [String: JSONValue])] = []
+            var k1LatencyMs: Double = 0
+            var minigameLatencyMs: Double = 0
+            var err: Error?
+
+            func recordCall(_ svc: String, _ act: String, _ args: [String: JSONValue]) {
+                lock.lock(); calls.append((svc, act, args)); lock.unlock()
+            }
+            func setLatencies(k1: Double, mg: Double) {
+                lock.lock(); k1LatencyMs = k1; minigameLatencyMs = mg; lock.unlock()
+            }
+            func setErr(_ e: Error) { lock.lock(); err = e; lock.unlock() }
+            func snapshot() -> ([(String, String, [String: JSONValue])], Double, Double, Error?) {
+                lock.lock(); defer { lock.unlock() }
+                return (calls, k1LatencyMs, minigameLatencyMs, err)
+            }
+        }
+
+        let results = LiveResults()
+        let done = expectation(description: "live owo-macrosd handled K1 offline, K3 pet, and 0ms minigame jump")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let conn = try listener.acceptVerified(timeoutMs: 3_000)
+                defer { conn.close() }
+
+                func recv() throws -> WireEnvelope {
+                    let hdr = try conn.readExact(count: FRAME_HEADER_LEN)
+                    let len = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr))
+                    return try WireCodec.decodePayload(try conn.readExact(count: len))
+                }
+                func send(_ env: WireEnvelope) throws {
+                    try conn.writeAll(try WireCodec.encodeEnvelope(env))
+                }
+                func recvNextServiceCall() throws -> (UInt64, String, String, [String: JSONValue]) {
+                    while true {
+                        switch try recv() {
+                        case .req(let id, "service.call", let params):
+                            let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                            return (id, call.serviceId, call.action, call.arguments)
+                        case .notify("log.emit", _, _, _), .pong:
+                            continue
+                        default:
+                            continue
+                        }
+                    }
+                }
+
+                guard case .req(let hId, "hello", _) = try recv() else { throw OwoCtlError.invalidFrame("hello") }
+                try send(.resOk(id: hId, result: try encodeToJSONObject(HelloResult(
+                    daemonVersion: "2.0.0", sessionId: "ses_1111222233334444",
+                    pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_live", hubEpoch: 1
+                ))))
+                guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
+                guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key"], hubEpoch: 1, seq: 1))))
+                guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
+                try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
+
+                func emitHwKey(_ key: String, pressed: Bool, seq: UInt64) throws {
+                    try send(.notify(method: "event.emit", seq: seq, tsMs: 1_700_000_000_000, params: [
+                        "topic": .string("hw.input.key"),
+                        "source_service": .string("hw"),
+                        "payload": .object(["key_id": .string(key), "pressed": .bool(pressed)]),
+                    ]))
+                }
+
+                // 1. Tap K1: must fire speak.dictation_toggle via 15 ms tick loop well under 1,000 ms (not 2,000 ms SO_RCVTIMEO).
+                let k1Start = Date()
+                try emitHwKey("k1", pressed: true, seq: 2)
+                try emitHwKey("k1", pressed: false, seq: 3)
+                let (c1Id, c1Svc, c1Act, c1Args) = try recvNextServiceCall()
+                let k1ElapsedMs = Date().timeIntervalSince(k1Start) * 1_000
+                results.recordCall(c1Svc, c1Act, c1Args)
+                // Simulate offline speak service to prove error isolation + stderr logging.
+                try send(.resErr(id: c1Id, error: ErrorObject(code: .unavailable, message: "speak offline")))
+
+                // 2. Tap K3 immediately after: must still fire buddy.care(pet).
+                try emitHwKey("k3", pressed: true, seq: 4)
+                try emitHwKey("k3", pressed: false, seq: 5)
+                let (c2Id, c2Svc, c2Act, c2Args) = try recvNextServiceCall()
+                results.recordCall(c2Svc, c2Act, c2Args)
+                try send(.resOk(id: c2Id, result: ["ok": .bool(true)]))
+
+                // 3. Push buddy.minigame == working state.delta, then K1 down -> 0 ms jump!
+                try send(.notify(method: "state.delta", seq: 6, tsMs: 1_700_000_000_500, params: [
+                    "service_id": .string("buddy"),
+                    "key": .string("buddy.minigame"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object(["game_id": .string("crabby-jump")]),
+                    "updated_at_unix_ms": .int(1_700_000_000_500),
+                ]))
+                let mgStart = Date()
+                try emitHwKey("k1", pressed: true, seq: 7)
+                let (c3Id, c3Svc, c3Act, c3Args) = try recvNextServiceCall()
+                let mgElapsedMs = Date().timeIntervalSince(mgStart) * 1_000
+                results.recordCall(c3Svc, c3Act, c3Args)
+                try send(.resOk(id: c3Id, result: ["ok": .bool(true)]))
+
+                results.setLatencies(k1: k1ElapsedMs, mg: mgElapsedMs)
+            } catch {
+                results.setErr(error)
+            }
+            done.fulfill()
+        }
+
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let bundleDirBin = Bundle(for: type(of: self)).bundleURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("owo-macrosd")
+        let debugBin = packageRoot.appendingPathComponent(".build/debug/owo-macrosd")
+        let binURL = FileManager.default.isExecutableFile(atPath: bundleDirBin.path) ? bundleDirBin : debugBin
+        guard FileManager.default.isExecutableFile(atPath: binURL.path) else {
+            return XCTFail("Expected compiled owo-macrosd binary at \(binURL.path)")
+        }
+
+        let proc = Process()
+        proc.executableURL = binURL
+        proc.arguments = ["--socket", sockPath]
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        defer {
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
+        }
+
+        wait(for: [done], timeout: 5.0)
+        proc.waitUntilExit()
+
+        let (calls, k1Ms, mgMs, err) = results.snapshot()
+        let stderr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertNil(err, "Mock owod error: \(String(describing: err)); daemon stderr: \(stderr)")
+        guard calls.count == 3 else {
+            return XCTFail("Expected 3 service.call RPCs, got \(calls.count); stderr: \(stderr)")
+        }
+        XCTAssertEqual(calls[0].0, "speak")
+        XCTAssertEqual(calls[0].1, "dictation_toggle")
+        XCTAssertEqual(calls[1].0, "buddy")
+        XCTAssertEqual(calls[1].1, "care")
+        XCTAssertEqual(calls[1].2, ["action": .string("pet")])
+        XCTAssertEqual(calls[2].0, "buddy")
+        XCTAssertEqual(calls[2].1, "minigame_input")
+        XCTAssertEqual(calls[2].2, ["input": .string("jump")])
+        XCTAssertLessThan(k1Ms, 1_000, "K1 single-tap took \(k1Ms) ms (expected ~295 ms, not 2,000 ms SO_RCVTIMEO)")
+        XCTAssertLessThan(mgMs, 250, "Minigame K1 keyDown jump took \(mgMs) ms (expected 0 ms down-lag)")
+
+        XCTAssertTrue(stderr.contains("dispatch_error"), "Expected offline speak RPC error logged to stderr, got: \(stderr)")
+        XCTAssertTrue(stderr.contains("speak offline"), "Expected speak error message in stderr, got: \(stderr)")
     }
 }
