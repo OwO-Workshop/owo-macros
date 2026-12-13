@@ -832,6 +832,118 @@ public struct RegisterResult: Codable, Sendable, Equatable {
     }
 }
 
+/// Request params for `service.discover` (alias `abilities.get`).
+public struct ServiceDiscoverParams: Codable, Sendable, Equatable {
+    public let serviceId: String?
+    public let includeOffline: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case serviceId = "service_id"
+        case includeOffline = "include_offline"
+    }
+
+    public init(serviceId: String? = nil, includeOffline: Bool = false) {
+        self.serviceId = serviceId
+        self.includeOffline = includeOffline
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serviceId = try c.decodeIfPresent(String.self, forKey: .serviceId)
+        self.includeOffline = try c.decodeIfPresent(Bool.self, forKey: .includeOffline) ?? false
+    }
+
+    public func validate() throws {
+        if let serviceId, !isValidServiceId(serviceId) {
+            throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
+        }
+    }
+}
+
+/// Single product record returned inside `service.discover` responses.
+public struct ProductAbilitiesRecord: Codable, Sendable, Equatable {
+    public let serviceId: String
+    public let version: String
+    public let online: Bool
+    public let pid: UInt32?
+    public let capabilities: [String]
+    public let abilities: AbilityManifest
+
+    enum CodingKeys: String, CodingKey {
+        case serviceId = "service_id"
+        case version
+        case online
+        case pid
+        case capabilities
+        case abilities
+    }
+
+    public init(
+        serviceId: String,
+        version: String,
+        online: Bool = true,
+        pid: UInt32? = nil,
+        capabilities: [String] = [],
+        abilities: AbilityManifest = AbilityManifest()
+    ) {
+        self.serviceId = serviceId
+        self.version = version
+        self.online = online
+        self.pid = pid
+        self.capabilities = capabilities
+        self.abilities = abilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serviceId = try c.decode(String.self, forKey: .serviceId)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.online = try c.decode(Bool.self, forKey: .online)
+        self.pid = try c.decodeIfPresent(UInt32.self, forKey: .pid)
+        self.capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        self.abilities = try c.decodeIfPresent(AbilityManifest.self, forKey: .abilities) ?? AbilityManifest()
+    }
+
+    public func validate() throws {
+        guard isValidServiceId(serviceId) else {
+            throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
+        }
+        if version.isEmpty || version.count > 64 {
+            throw OwoCtlError.invalidParams("product '\(serviceId)' version length outside 1..=64")
+        }
+        if pid == 0 {
+            throw OwoCtlError.invalidParams("product '\(serviceId)' pid must be >= 1")
+        }
+        if capabilities.count > 64 {
+            throw OwoCtlError.invalidParams("product '\(serviceId)' capabilities exceeds maxItems 64")
+        }
+        try abilities.validate()
+    }
+}
+
+/// Response result for `service.discover`.
+public struct ServiceDiscoverResult: Codable, Sendable, Equatable {
+    public let products: [ProductAbilitiesRecord]
+
+    public init(products: [ProductAbilitiesRecord] = []) {
+        self.products = products
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.products = try c.decodeIfPresent([ProductAbilitiesRecord].self, forKey: .products) ?? []
+    }
+
+    public func validate() throws {
+        if products.count > 64 {
+            throw OwoCtlError.invalidParams("service.discover products exceeds maxItems 64")
+        }
+        for product in products {
+            try product.validate()
+        }
+    }
+}
+
 // MARK: - Service Call, Logging, State & Event DTOs
 
 public struct ServiceCallParams: Codable, Sendable, Equatable {

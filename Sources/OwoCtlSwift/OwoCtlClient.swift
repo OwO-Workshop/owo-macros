@@ -102,6 +102,18 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         return try decodeFromJSONObject(RegisterResult.self, from: resultObj)
     }
 
+    /// Discovers registered products and their `AbilityManifest`s (including `macro_layers[]`) via `service.discover`.
+    public func discoverServices(
+        _ params: ServiceDiscoverParams = ServiceDiscoverParams()
+    ) throws -> ServiceDiscoverResult {
+        try requireHandshaken()
+        try params.validate()
+        let resultObj = try callTypedUnchecked(method: "service.discover", params: params)
+        let res = try decodeFromJSONObject(ServiceDiscoverResult.self, from: resultObj)
+        try res.validate()
+        return res
+    }
+
     /// Invokes a target service action via `service.call` (zero-reflection JSON encode + `call_stack` guard).
     public func callService(_ params: ServiceCallParams) throws -> [String: JSONValue] {
         try requireHandshaken()

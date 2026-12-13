@@ -843,7 +843,7 @@ final class OwoMacrosTests: XCTestCase {
                 guard case .req(let sId, "event.subscribe", _) = try recv() else {
                     throw OwoCtlError.invalidFrame("expected event.subscribe")
                 }
-                let sRes = EventSubscribeResult(subscribed: ["hw.input.key"], hubEpoch: 1, seq: 1)
+                let sRes = EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1)
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: sId, result: try encodeToJSONObject(sRes))))
 
                 guard case .req(let wId, "state.watch", _) = try recv() else {
@@ -851,6 +851,12 @@ final class OwoMacrosTests: XCTestCase {
                 }
                 let wRes = StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1)
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: wId, result: try encodeToJSONObject(wRes))))
+
+                guard case .req(let dId, "service.discover", _) = try recv() else {
+                    throw OwoCtlError.invalidFrame("expected service.discover")
+                }
+                let dRes = ServiceDiscoverResult(products: [])
+                try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: dId, result: try encodeToJSONObject(dRes))))
             } catch {
                 errBox.set(error)
             }
@@ -1241,9 +1247,11 @@ final class OwoMacrosTests: XCTestCase {
                 guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
                 try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
                 guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
-                try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key"], hubEpoch: 1, seq: 1))))
+                try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                 guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
                 try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
+                guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover") }
+                try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
 
                 func emitHwKey(_ key: String, pressed: Bool, seq: UInt64) throws {
                     try send(.notify(method: "event.emit", seq: seq, tsMs: 1_700_000_000_000, params: [
@@ -1341,5 +1349,596 @@ final class OwoMacrosTests: XCTestCase {
 
         XCTAssertTrue(stderr.contains("dispatch_error"), "Expected offline speak RPC error logged to stderr, got: \(stderr)")
         XCTAssertTrue(stderr.contains("speak offline"), "Expected speak error message in stderr, got: \(stderr)")
+    }
+
+    // MARK: - Live Daemon Runner: Dynamic service.discover, config.changed & CGEventTap CFRunLoop
+
+    func testDaemonRunnerDiscoversDynamicMacroLayersAndRefreshesOnConfigChanged() throws {
+        final class NoOpHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+            func isAccessibilityTrusted() -> Bool { true }
+            func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {}
+            func stop() {}
+        }
+
+        final class ServerState: @unchecked Sendable {
+            private let lock = NSLock()
+            var subscribedTopics: [String] = []
+            var discoverCount: Int = 0
+            var initialLayers: [String] = []
+            var refreshedLayers: [String] = []
+            var baseKeyCall: (String, String)?
+            var err: Error?
+
+            func setTopics(_ topics: [String]) { lock.lock(); subscribedTopics = topics; lock.unlock() }
+            func incDiscover() -> Int { lock.lock(); defer { lock.unlock() }; discoverCount += 1; return discoverCount }
+            func setInitialLayers(_ layers: [String]) { lock.lock(); initialLayers = layers; lock.unlock() }
+            func setRefreshedLayers(_ layers: [String]) { lock.lock(); refreshedLayers = layers; lock.unlock() }
+            func setBaseKeyCall(_ svc: String, _ act: String) { lock.lock(); baseKeyCall = (svc, act); lock.unlock() }
+            func setErr(_ e: Error) { lock.lock(); err = e; lock.unlock() }
+            func snapshot() -> ([String], Int, [String], [String], (String, String)?, Error?) {
+                lock.lock(); defer { lock.unlock() }
+                return (subscribedTopics, discoverCount, initialLayers, refreshedLayers, baseKeyCall, err)
+            }
+        }
+
+        final class ErrorCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [String] = []
+            func append(_ ev: String) { lock.lock(); events.append(ev); lock.unlock() }
+            func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return events }
+        }
+
+        let baseDir = "/tmp/owo-dyn-layers-\(UUID().uuidString.prefix(8))"
+        let sockPath = "\(baseDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        let state = ServerState()
+        let errorEvents = ErrorCollector()
+        let serverDone = expectation(description: "mock owod verified service.discover + config.changed refresh")
+        let myPid = UInt32(Darwin.getpid())
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let conn = try listener.acceptVerified(timeoutMs: 3_000)
+                defer { conn.close() }
+
+                func recv() throws -> WireEnvelope {
+                    let hdr = try conn.readExact(count: FRAME_HEADER_LEN)
+                    let len = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr))
+                    return try WireCodec.decodePayload(try conn.readExact(count: len))
+                }
+                func send(_ env: WireEnvelope) throws {
+                    try conn.writeAll(try WireCodec.encodeEnvelope(env))
+                }
+                func listLayers(reqId: UInt64) throws -> [String] {
+                    try send(.req(id: reqId, method: "service.call", params: [
+                        "service_id": .string("macros"),
+                        "action": .string("list_layers"),
+                        "arguments": .object([:]),
+                    ]))
+                    while true {
+                        switch try recv() {
+                        case .resOk(let id, let result) where id == reqId:
+                            return result["layers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                        case .notify("log.emit", _, _, _), .pong:
+                            continue
+                        case .req(let dId, "service.discover", _):
+                            _ = state.incDiscover()
+                            try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+                        case let other:
+                            throw OwoCtlError.invalidFrame("unexpected frame while awaiting list_layers: \(other)")
+                        }
+                    }
+                }
+
+                guard case .req(let hId, "hello", _) = try recv() else { throw OwoCtlError.invalidFrame("hello") }
+                try send(.resOk(id: hId, result: try encodeToJSONObject(HelloResult(
+                    daemonVersion: "2.0.0", sessionId: "ses_aaaa000011112222",
+                    pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_dyn", hubEpoch: 1
+                ))))
+                guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
+
+                guard case .req(let sId, "event.subscribe", let subParams) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                let topics = subParams["topics"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                state.setTopics(topics)
+                try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: topics, hubEpoch: 1, seq: 1))))
+
+                guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
+                try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
+
+                guard case .req(let d1Id, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover 1") }
+                _ = state.incDiscover()
+                let djSpec = MacroLayerSpec(
+                    layerId: "dj_deck",
+                    whenState: MacroLayerTrigger(serviceId: "dj", key: "dj.deck", summaryState: .working),
+                    ttlMs: 60_000,
+                    priority: 5
+                )
+                let offlineSpec = MacroLayerSpec(
+                    layerId: "offline_layer",
+                    whenState: MacroLayerTrigger(serviceId: "offline-svc", key: "offline.mode", summaryState: .working),
+                    ttlMs: 60_000,
+                    priority: 9
+                )
+                try send(.resOk(id: d1Id, result: try encodeToJSONObject(ServiceDiscoverResult(products: [
+                    ProductAbilitiesRecord(
+                        serviceId: "dj",
+                        version: "1.0.0",
+                        online: true,
+                        pid: myPid,
+                        capabilities: ["state"],
+                        abilities: AbilityManifest(macroLayers: [djSpec])
+                    ),
+                    ProductAbilitiesRecord(
+                        serviceId: "offline-svc",
+                        version: "1.0.0",
+                        online: false,
+                        pid: nil,
+                        capabilities: ["state"],
+                        abilities: AbilityManifest(macroLayers: [offlineSpec])
+                    ),
+                ]))))
+
+                // Activate third-party discovered layer via state.delta (and confirm offline product stays ignored).
+                try send(.notify(method: "state.delta", seq: 2, tsMs: 1_700_000_001_000, params: [
+                    "service_id": .string("dj"),
+                    "key": .string("dj.deck"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object([:]),
+                    "updated_at_unix_ms": .int(1_700_000_001_000),
+                ]))
+                try send(.notify(method: "state.delta", seq: 3, tsMs: 1_700_000_001_010, params: [
+                    "service_id": .string("offline-svc"),
+                    "key": .string("offline.mode"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object([:]),
+                    "updated_at_unix_ms": .int(1_700_000_001_010),
+                ]))
+                state.setInitialLayers(try listLayers(reqId: 2))
+
+                // Active bindingless third-party layer MUST NOT break base K3 tap gesture (zeroDownLag == false).
+                try send(.notify(method: "event.emit", seq: 4, tsMs: 1_700_000_001_020, params: [
+                    "topic": .string("hw.input.key"),
+                    "source_service": .string("hw"),
+                    "payload": .object(["key_id": .string("k3"), "pressed": .bool(true)]),
+                ]))
+                try send(.notify(method: "event.emit", seq: 5, tsMs: 1_700_000_001_040, params: [
+                    "topic": .string("hw.input.key"),
+                    "source_service": .string("hw"),
+                    "payload": .object(["key_id": .string("k3"), "pressed": .bool(false)]),
+                ]))
+                while true {
+                    if case .req(let cId, "service.call", let params) = try recv() {
+                        let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                        state.setBaseKeyCall(call.serviceId, call.action)
+                        try send(.resOk(id: cId, result: ["ok": .bool(true)]))
+                        break
+                    }
+                }
+
+                // Self-originated config.changed echo MUST be suppressed (no service.discover sent).
+                try send(.notify(method: "event.emit", seq: 6, tsMs: 1_700_000_001_100, params: [
+                    "topic": .string("config.changed"),
+                    "source_service": .string("owod"),
+                    "payload": .object([
+                        "config_rev": .int(2),
+                        "changed_keys": .array([.string("macros.layers")]),
+                        "origin_client_id": .string("cli_dyn"),
+                    ]),
+                ]))
+                _ = try listLayers(reqId: 4)
+
+                // Pre-populate synth.pad state BEFORE config.changed so cachedState replay activates it on discovery.
+                try send(.notify(method: "state.delta", seq: 7, tsMs: 1_700_000_001_150, params: [
+                    "service_id": .string("synth"),
+                    "key": .string("synth.pad"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object([:]),
+                    "updated_at_unix_ms": .int(1_700_000_001_150),
+                ]))
+
+                // External config.changed MUST trigger re-discovery without dropping default layers.
+                try send(.notify(method: "event.emit", seq: 8, tsMs: 1_700_000_001_200, params: [
+                    "topic": .string("config.changed"),
+                    "source_service": .string("owod"),
+                    "payload": .object([
+                        "config_rev": .int(3),
+                        "changed_keys": .array([.string("plugins.enabled")]),
+                        "origin_client_id": .string("cli_other"),
+                    ]),
+                ]))
+                while true {
+                    switch try recv() {
+                    case .req(let d2Id, "service.discover", _):
+                        _ = state.incDiscover()
+                        let synthSpec = MacroLayerSpec(
+                            layerId: "synth_pad",
+                            whenState: MacroLayerTrigger(serviceId: "synth", key: "synth.pad", summaryState: .working),
+                            ttlMs: 60_000,
+                            priority: 6
+                        )
+                        try send(.resOk(id: d2Id, result: try encodeToJSONObject(ServiceDiscoverResult(products: [
+                            ProductAbilitiesRecord(
+                                serviceId: "synth",
+                                version: "1.0.0",
+                                online: true,
+                                pid: myPid,
+                                capabilities: ["state"],
+                                abilities: AbilityManifest(macroLayers: [synthSpec])
+                            )
+                        ]))))
+                    case .notify("log.emit", _, _, _), .pong:
+                        continue
+                    case let other:
+                        throw OwoCtlError.invalidFrame("expected discover 2, got \(other)")
+                    }
+                    break
+                }
+
+                // Trigger another config.changed where service.discover returns METHOD_NOT_FOUND -> must fail soft.
+                try send(.notify(method: "event.emit", seq: 9, tsMs: 1_700_000_001_300, params: [
+                    "topic": .string("config.changed"),
+                    "source_service": .string("owod"),
+                    "payload": .object([
+                        "config_rev": .int(4),
+                        "changed_keys": .array([.string("theme")]),
+                    ]),
+                ]))
+                guard case .req(let d3Id, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover 3") }
+                _ = state.incDiscover()
+                try send(.resErr(id: d3Id, error: ErrorObject(code: .methodNotFound, message: "service.discover unsupported")))
+
+                try send(.notify(method: "state.delta", seq: 10, tsMs: 1_700_000_001_400, params: [
+                    "service_id": .string("buddy"),
+                    "key": .string("buddy.minigame"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object([:]),
+                    "updated_at_unix_ms": .int(1_700_000_001_400),
+                ]))
+                state.setRefreshedLayers(try listLayers(reqId: 6))
+            } catch {
+                state.setErr(error)
+            }
+            serverDone.fulfill()
+        }
+
+        let exitCode = MacroDaemonRunner.run(
+            socketPath: sockPath,
+            once: false,
+            hotkeySource: NoOpHotkeySource(),
+            onError: { ev, _, _ in errorEvents.append(ev) }
+        )
+        wait(for: [serverDone], timeout: 5.0)
+
+        let (topics, discoverCount, initialLayers, refreshedLayers, baseKeyCall, err) = state.snapshot()
+        XCTAssertNil(err, "Mock owod error: \(String(describing: err))")
+        XCTAssertEqual(exitCode, 0)
+        XCTAssertTrue(topics.contains("hw.input.key"))
+        XCTAssertTrue(topics.contains("config.changed"))
+        XCTAssertEqual(discoverCount, 3, "Expected boot discover + 2 external config.changed discovers (self-echo suppressed)")
+        XCTAssertEqual(initialLayers, ["dj_deck"])
+        XCTAssertEqual(baseKeyCall?.0, "buddy")
+        XCTAssertEqual(baseKeyCall?.1, "care")
+        XCTAssertEqual(refreshedLayers, ["synth_pad", "minigame"])
+        XCTAssertTrue(errorEvents.snapshot().contains("config_changed_discover_error"))
+    }
+
+    func testDaemonRunnerDispatchesGlobalHotkeysFromCFRunLoopAndFailsClosedOnTCCDenied() throws {
+        final class FakeCFRunLoopHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+            private let lock = NSLock()
+            private var handler: (@Sendable (UnifiedInputEvent) -> Void)?
+            private var runLoop: CFRunLoop?
+            private(set) var startedThread: Thread?
+            private(set) var stopped = false
+            let startedSem = DispatchSemaphore(value: 0)
+
+            func isAccessibilityTrusted() -> Bool { true }
+
+            func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {
+                lock.lock()
+                self.handler = handler
+                self.runLoop = CFRunLoopGetCurrent()
+                self.startedThread = Thread.current
+                lock.unlock()
+                startedSem.signal()
+            }
+
+            func emitOnRunLoop(_ event: UnifiedInputEvent) {
+                lock.lock()
+                let rl = runLoop
+                let cb = handler
+                lock.unlock()
+                guard let rl, let cb else { return }
+                CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+                    cb(event)
+                }
+                CFRunLoopWakeUp(rl)
+            }
+
+            func stop() {
+                lock.lock()
+                stopped = true
+                handler = nil
+                runLoop = nil
+                lock.unlock()
+            }
+
+            func wasStopped() -> Bool {
+                lock.lock(); defer { lock.unlock() }; return stopped
+            }
+
+            func didStartOnBackgroundThread(mainThread: Thread) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                guard let t = startedThread else { return false }
+                return t !== mainThread
+            }
+        }
+
+        final class DeniedHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+            func isAccessibilityTrusted() -> Bool { false }
+            func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {
+                throw GlobalHotkeyError.accessibilityPermissionDenied
+            }
+            func stop() {}
+        }
+
+        final class LogCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [String] = []
+            func append(_ ev: String) { lock.lock(); events.append(ev); lock.unlock() }
+            func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return events }
+        }
+
+        final class CallBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [(String, String)] = []
+            var logSources: [String] = []
+            var err: Error?
+            func recordCall(_ svc: String, _ act: String) { lock.lock(); calls.append((svc, act)); lock.unlock() }
+            func recordLogSource(_ src: String) { lock.lock(); logSources.append(src); lock.unlock() }
+            func setErr(_ e: Error) { lock.lock(); err = e; lock.unlock() }
+            func snapshot() -> ([(String, String)], [String], Error?) {
+                lock.lock(); defer { lock.unlock() }
+                return (calls, logSources, err)
+            }
+        }
+
+        // Part A: Background CFRunLoop hotkey delivery dispatches expected service.call.
+        do {
+            let baseDir = "/tmp/owo-hk-live-\(UUID().uuidString.prefix(8))"
+            let sockPath = "\(baseDir)/owod.sock"
+            defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+            let listener = try UnixSocketListener.bind(path: sockPath)
+            defer { listener.close() }
+
+            let fakeHotkey = FakeCFRunLoopHotkeySource()
+            let callBox = CallBox()
+            let done = expectation(description: "global hotkey dispatched over owod")
+            let clock = UptimeClock()
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let conn = try listener.acceptVerified(timeoutMs: 3_000)
+                    defer { conn.close() }
+                    func recv() throws -> WireEnvelope {
+                        let hdr = try conn.readExact(count: FRAME_HEADER_LEN)
+                        let len = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr))
+                        return try WireCodec.decodePayload(try conn.readExact(count: len))
+                    }
+                    func send(_ env: WireEnvelope) throws {
+                        try conn.writeAll(try WireCodec.encodeEnvelope(env))
+                    }
+                    guard case .req(let hId, "hello", _) = try recv() else { throw OwoCtlError.invalidFrame("hello") }
+                    try send(.resOk(id: hId, result: try encodeToJSONObject(HelloResult(
+                        daemonVersion: "2.0.0", sessionId: "ses_bbbb000011112222",
+                        pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_hk", hubEpoch: 1
+                    ))))
+                    guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                    try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
+                    guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                    try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
+                    guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
+                    try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
+                    guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover") }
+                    try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+
+                    guard fakeHotkey.startedSem.wait(timeout: .now() + .seconds(3)) == .success else {
+                        throw OwoCtlError.invalidFrame("hotkey source did not start")
+                    }
+                    let t0 = clock.nowMs()
+                    fakeHotkey.emitOnRunLoop(UnifiedInputEvent(
+                        source: .globalHotkey,
+                        key: "vk_49",
+                        modifiers: ["cmd", "shift"],
+                        phase: .down,
+                        timestampMs: t0
+                    ))
+                    fakeHotkey.emitOnRunLoop(UnifiedInputEvent(
+                        source: .globalHotkey,
+                        key: "vk_49",
+                        modifiers: ["cmd", "shift"],
+                        phase: .up,
+                        timestampMs: t0 + 20
+                    ))
+
+                    var gotCall = false
+                    var gotLog = false
+                    while !(gotCall && gotLog) {
+                        switch try recv() {
+                        case .req(let cId, "service.call", let params):
+                            let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                            callBox.recordCall(call.serviceId, call.action)
+                            try send(.resOk(id: cId, result: ["ok": .bool(true)]))
+                            gotCall = true
+                        case .notify("log.emit", _, _, let params):
+                            if let src = params["payload"]?.objectValue?["source"]?.stringValue {
+                                callBox.recordLogSource(src)
+                                gotLog = true
+                            }
+                        default:
+                            continue
+                        }
+                    }
+                } catch {
+                    callBox.setErr(error)
+                }
+                done.fulfill()
+            }
+
+            let hotkeyBinding = MacroBinding(
+                id: "hk-space-dictate",
+                key: "vk_49",
+                modifiers: ["cmd", "shift"],
+                gesture: .singleTap,
+                action: .serviceCall(serviceId: "speak", action: "dictation_toggle", arguments: [:])
+            )
+            let runnerThread = Thread.current
+            let exitCode = MacroDaemonRunner.run(
+                socketPath: sockPath,
+                once: false,
+                hotkeySource: fakeHotkey,
+                baseBindings: [hotkeyBinding]
+            )
+            wait(for: [done], timeout: 5.0)
+
+            let (calls, logSources, err) = callBox.snapshot()
+            XCTAssertNil(err, "Mock owod error: \(String(describing: err))")
+            XCTAssertEqual(exitCode, 0)
+            XCTAssertTrue(fakeHotkey.didStartOnBackgroundThread(mainThread: runnerThread))
+            XCTAssertTrue(fakeHotkey.wasStopped())
+            guard calls.count == 1 else {
+                return XCTFail("Expected 1 service.call, got \(calls.count)")
+            }
+            XCTAssertEqual(calls[0].0, "speak")
+            XCTAssertEqual(calls[0].1, "dictation_toggle")
+            XCTAssertEqual(logSources, [InputSource.globalHotkey.rawValue])
+        }
+
+        // Part B: Accessibility permission denied fails closed while hw.input.key + macros.inject still work.
+        do {
+            let baseDir = "/tmp/owo-hk-denied-\(UUID().uuidString.prefix(8))"
+            let sockPath = "\(baseDir)/owod.sock"
+            defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+            let listener = try UnixSocketListener.bind(path: sockPath)
+            defer { listener.close() }
+
+            let logs = LogCollector()
+            let callBox = CallBox()
+            let done = expectation(description: "TCC denied degraded mode kept hw.input.key and macros.inject functional")
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let conn = try listener.acceptVerified(timeoutMs: 3_000)
+                    defer { conn.close() }
+                    func recv() throws -> WireEnvelope {
+                        let hdr = try conn.readExact(count: FRAME_HEADER_LEN)
+                        let len = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr))
+                        return try WireCodec.decodePayload(try conn.readExact(count: len))
+                    }
+                    func send(_ env: WireEnvelope) throws {
+                        try conn.writeAll(try WireCodec.encodeEnvelope(env))
+                    }
+                    guard case .req(let hId, "hello", _) = try recv() else { throw OwoCtlError.invalidFrame("hello") }
+                    try send(.resOk(id: hId, result: try encodeToJSONObject(HelloResult(
+                        daemonVersion: "2.0.0", sessionId: "ses_cccc000011112222",
+                        pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_den", hubEpoch: 1
+                    ))))
+                    guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                    try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
+                    guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                    try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
+                    guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
+                    try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
+                    guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover") }
+                    try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+
+                    // 1. hw.input.key K3 single tap -> buddy.care(pet)
+                    try send(.notify(method: "event.emit", seq: 2, tsMs: 1_700_000_002_000, params: [
+                        "topic": .string("hw.input.key"),
+                        "source_service": .string("hw"),
+                        "payload": .object(["key_id": .string("k3"), "pressed": .bool(true)]),
+                    ]))
+                    try send(.notify(method: "event.emit", seq: 3, tsMs: 1_700_000_002_020, params: [
+                        "topic": .string("hw.input.key"),
+                        "source_service": .string("hw"),
+                        "payload": .object(["key_id": .string("k3"), "pressed": .bool(false)]),
+                    ]))
+
+                    while true {
+                        if case .req(let cId, "service.call", let params) = try recv() {
+                            let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                            callBox.recordCall(call.serviceId, call.action)
+                            try send(.resOk(id: cId, result: ["ok": .bool(true)]))
+                            break
+                        }
+                    }
+
+                    // 2. macros.inject K1+K2+K3 chord -> buddy.minigame_start
+                    let injectBatch = InjectBatchParams(events: [
+                        .hardwareKey(keyId: "k1", pressed: true),
+                        .advanceMs(ms: 20),
+                        .hardwareKey(keyId: "k2", pressed: true),
+                        .advanceMs(ms: 20),
+                        .hardwareKey(keyId: "k3", pressed: true),
+                    ])
+                    try send(.req(id: 2, method: "service.call", params: [
+                        "service_id": .string("macros"),
+                        "action": .string("inject"),
+                        "arguments": .object(try encodeToJSONObject(injectBatch)),
+                    ]))
+
+                    var gotChordCall = false
+                    var gotInjectRes = false
+                    while !(gotChordCall && gotInjectRes) {
+                        switch try recv() {
+                        case .req(let cId, "service.call", let params):
+                            let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                            callBox.recordCall(call.serviceId, call.action)
+                            try send(.resOk(id: cId, result: ["ok": .bool(true)]))
+                            gotChordCall = true
+                        case .resOk(2, let res):
+                            if res["dispatched"]?.intValue == 1 {
+                                gotInjectRes = true
+                            }
+                        default:
+                            continue
+                        }
+                    }
+                } catch {
+                    callBox.setErr(error)
+                }
+                done.fulfill()
+            }
+
+            let exitCode = MacroDaemonRunner.run(
+                socketPath: sockPath,
+                once: false,
+                hotkeySource: DeniedHotkeySource(),
+                onError: { event, _, _ in logs.append(event) }
+            )
+            wait(for: [done], timeout: 5.0)
+
+            let (calls, _, err) = callBox.snapshot()
+            XCTAssertNil(err, "Mock owod error: \(String(describing: err))")
+            XCTAssertEqual(exitCode, 0)
+            XCTAssertTrue(logs.snapshot().contains("accessibility_denied"))
+            guard calls.count == 2 else {
+                return XCTFail("Expected 2 service.call RPCs, got \(calls.count)")
+            }
+            XCTAssertEqual(calls[0].0, "buddy")
+            XCTAssertEqual(calls[0].1, "care")
+            XCTAssertEqual(calls[1].0, "buddy")
+            XCTAssertEqual(calls[1].1, "minigame_start")
+        }
     }
 }

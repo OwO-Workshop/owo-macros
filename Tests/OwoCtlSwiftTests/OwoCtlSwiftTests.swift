@@ -645,4 +645,75 @@ final class OwoCtlSwiftTests: XCTestCase {
             XCTAssertEqual(code, EBADF)
         }
     }
+
+    // MARK: - service.discover DTOs & Client RPC
+
+    func testServiceDiscoverEncodesRequestAndDecodesMacroLayersAndPid() throws {
+        let helloResult = HelloResult(
+            daemonVersion: "2.0.0",
+            sessionId: "ses_1234567890abcdef",
+            pingIntervalMs: 0,
+            idleTimeoutMs: 45_000,
+            clientId: "cli_discover_1",
+            hubEpoch: 2
+        )
+        let helloResFrame = try WireCodec.encodeEnvelope(.resOk(id: 1, result: try encodeToJSONObject(helloResult)))
+
+        let djLayer = MacroLayerSpec(
+            layerId: "dj_deck",
+            whenState: MacroLayerTrigger(serviceId: "dj", key: "dj.deck", summaryState: .working),
+            ttlMs: 120_000,
+            priority: 4
+        )
+        let discoverResult = ServiceDiscoverResult(products: [
+            ProductAbilitiesRecord(
+                serviceId: "dj",
+                version: "1.2.3",
+                online: true,
+                pid: 4242,
+                capabilities: ["commands", "state"],
+                abilities: AbilityManifest(macroLayers: [djLayer])
+            )
+        ])
+        let discoverResFrame = try WireCodec.encodeEnvelope(.resOk(id: 3, result: try encodeToJSONObject(discoverResult)))
+
+        let token = try AuditToken(words: [0, 501, 20, 501, 20, 999, 0, 1])
+        let peer = VerifiedPeer(euid: 501, egid: 20, pid: 999, pidversion: 1, auditToken: token)
+        let transport = InMemoryTransport(incomingFrames: [helloResFrame, discoverResFrame])
+        let client = OwoCtlClient(transport: transport, peer: peer)
+
+        _ = try client.handshake(HelloParams(
+            role: .product,
+            client: ClientIdentity(serviceId: "macros", version: "2.0.0", pid: 100, instanceId: "macros-100")
+        ))
+
+        let res = try client.discoverServices(ServiceDiscoverParams(serviceId: "dj", includeOffline: true))
+        XCTAssertEqual(res.products.count, 1)
+        XCTAssertEqual(res.products[0].serviceId, "dj")
+        XCTAssertEqual(res.products[0].pid, 4242)
+        XCTAssertEqual(res.products[0].abilities.macroLayers, [djLayer])
+
+        // Decode the second written frame from transport to verify exact wire method & params.
+        let written = transport.writtenBytes
+        let firstLen = Int(WireCodec.readBigEndianUInt32(written, offset: 0))
+        let secondOffset = FRAME_HEADER_LEN + firstLen
+        let secondLen = Int(WireCodec.readBigEndianUInt32(written, offset: secondOffset))
+        let secondPayload = written.subdata(in: (secondOffset + FRAME_HEADER_LEN)..<(secondOffset + FRAME_HEADER_LEN + secondLen))
+        let secondEnv = try WireCodec.decodePayload(secondPayload)
+        guard case .req(3, "service.discover", let reqParams) = secondEnv else {
+            return XCTFail("Expected req(3, service.discover), got \(secondEnv)")
+        }
+        XCTAssertEqual(reqParams["service_id"]?.stringValue, "dj")
+        XCTAssertEqual(reqParams["include_offline"]?.boolValue, true)
+
+        // Validation rejects invalid service_id and pid == 0.
+        XCTAssertThrowsError(try ServiceDiscoverParams(serviceId: "Bad_Service").validate())
+        XCTAssertThrowsError(try ProductAbilitiesRecord(
+            serviceId: "dj",
+            version: "1.0.0",
+            online: true,
+            pid: 0,
+            abilities: AbilityManifest()
+        ).validate())
+    }
 }
