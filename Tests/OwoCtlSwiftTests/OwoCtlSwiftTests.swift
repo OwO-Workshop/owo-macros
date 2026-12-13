@@ -543,7 +543,9 @@ final class OwoCtlSwiftTests: XCTestCase {
         let manifest = try ComponentManifest.loadAndValidate(data: data)
         XCTAssertEqual(manifest.schemaVersion, 2)
         XCTAssertEqual(manifest.serviceId, "macros")
-        XCTAssertEqual(manifest.launch.binRel, "bin/owo-macrosd")
+        XCTAssertEqual(manifest.launch.bundleName, "OwO Macros.app")
+        XCTAssertEqual(manifest.launch.executableRel, "Contents/MacOS/owo-macrosd")
+        XCTAssertNil(manifest.launch.binRel)
 
         let badPath = "/" + "Users/example/bin/owo-macrosd"
         let adrViolation = Data("""

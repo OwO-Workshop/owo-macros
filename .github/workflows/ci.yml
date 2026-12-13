@@ -45,7 +45,8 @@ jobs:
       - name: Test (release — enforces strict < 150 us p99 budget)
         run: swift test -c release -Xswiftc -warnings-as-errors
 
-      - name: Self-check and manifest validation
+      - name: Assemble OwO Macros.app bundle, validate manifest, and self-check
         run: |
-          .build/release/owo-macrosd --validate-manifest owo-component.json
-          .build/release/owo-macrosd --self-check
+          bash scripts/bundle-app.sh .build/release/owo-macrosd .build/release
+          ".build/release/OwO Macros.app/Contents/MacOS/owo-macrosd" --validate-manifest ".build/release/OwO Macros.app/Contents/Resources/owo-component.json"
+          ".build/release/OwO Macros.app/Contents/MacOS/owo-macrosd" --self-check
