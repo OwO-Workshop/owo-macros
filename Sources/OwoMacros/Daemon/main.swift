@@ -33,6 +33,18 @@ private func printJSON(_ value: [String: JSONValue], toStderr: Bool = false) {
     }
 }
 
+private func logDaemonError(
+    _ event: String,
+    _ error: Error,
+    extra: [String: JSONValue] = [:]
+) {
+    var payload = extra
+    payload["ok"] = .bool(false)
+    payload["event"] = .string(event)
+    payload["error"] = .string("\(error)")
+    printJSON(payload, toStderr: true)
+}
+
 private func redactHomePath(_ path: String) -> String {
     if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, path.hasPrefix(home) {
         return "~" + path.dropFirst(home.count)
@@ -201,12 +213,7 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
             baseBindings: MacroDispatcher.defaultBaseBindings(),
             sink: sink,
             onDispatchError: { binding, error in
-                printJSON([
-                    "ok": .bool(false),
-                    "event": .string("dispatch_error"),
-                    "binding_id": .string(binding.id),
-                    "error": .string("\(error)"),
-                ], toStderr: true)
+                logDaemonError("dispatch_error", error, extra: ["binding_id": .string(binding.id)])
             }
         )
 
@@ -214,13 +221,11 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
             do {
                 try layerManager.applyStateEntry(entry)
             } catch {
-                printJSON([
-                    "ok": .bool(false),
-                    "event": .string("state_snapshot_error"),
-                    "service_id": .string(entry.serviceId),
-                    "key": .string(entry.key),
-                    "error": .string("\(error)"),
-                ], toStderr: true)
+                logDaemonError(
+                    "state_snapshot_error",
+                    error,
+                    extra: ["service_id": .string(entry.serviceId), "key": .string(entry.key)]
+                )
             }
         }
 
@@ -242,24 +247,15 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
             do {
                 _ = try dispatcher.tick()
             } catch {
-                printJSON([
-                    "ok": .bool(false),
-                    "event": .string("tick_error"),
-                    "error": .string("\(error)"),
-                ], toStderr: true)
+                logDaemonError("tick_error", error)
             }
 
             let maybeFrame: WireFrame?
             do {
                 maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
-            } catch OwoCtlError.timeout {
-                continue
             } catch {
-                printJSON([
-                    "ok": .bool(false),
-                    "event": .string("transport_closed"),
-                    "error": .string("\(error)"),
-                ], toStderr: true)
+                // Fail closed on EOF, I/O error, or mid-frame SO_RCVTIMEO so we never read a desynced stream.
+                logDaemonError("transport_closed", error)
                 return 0
             }
 
@@ -272,11 +268,7 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                 do {
                     try client.sendEnvelope(.pong(tsMs: tsMs))
                 } catch {
-                    printJSON([
-                        "ok": .bool(false),
-                        "event": .string("pong_error"),
-                        "error": .string("\(error)"),
-                    ], toStderr: true)
+                    logDaemonError("pong_error", error)
                     return 0
                 }
 
@@ -287,11 +279,7 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                         _ = try dispatcher.handleHwInputKeyEvent(ev)
                     }
                 } catch {
-                    printJSON([
-                        "ok": .bool(false),
-                        "event": .string("hw_input_error"),
-                        "error": .string("\(error)"),
-                    ], toStderr: true)
+                    logDaemonError("hw_input_error", error)
                 }
 
             case .control(.notify("state.delta", _, _, let params)):
@@ -299,11 +287,7 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                     let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
                     try layerManager.applyStateDelta(delta)
                 } catch {
-                    printJSON([
-                        "ok": .bool(false),
-                        "event": .string("state_delta_error"),
-                        "error": .string("\(error)"),
-                    ], toStderr: true)
+                    logDaemonError("state_delta_error", error)
                 }
 
             case .control(.req(let id, "service.call", let params)):
@@ -337,11 +321,7 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                             error: ErrorObject(code: err.errorCode, message: err.description)
                         ))
                     } catch {
-                        printJSON([
-                            "ok": .bool(false),
-                            "event": .string("service_call_reply_error"),
-                            "error": .string("\(error)"),
-                        ], toStderr: true)
+                        logDaemonError("service_call_reply_error", error)
                         return 0
                     }
                 } catch {
@@ -351,11 +331,7 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                             error: ErrorObject(code: .internalError, message: "\(error)")
                         ))
                     } catch {
-                        printJSON([
-                            "ok": .bool(false),
-                            "event": .string("service_call_reply_error"),
-                            "error": .string("\(error)"),
-                        ], toStderr: true)
+                        logDaemonError("service_call_reply_error", error)
                         return 0
                     }
                 }

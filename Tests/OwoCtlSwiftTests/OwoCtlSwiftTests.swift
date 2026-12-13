@@ -270,11 +270,12 @@ final class OwoCtlSwiftTests: XCTestCase {
         ))
         XCTAssertEqual(callResult["ok"]?.boolValue, true)
 
-        // Verify interleaved notify was preserved (not dropped!) and pong was replied.
-        let buffered = okClient.drainPendingIncoming()
-        XCTAssertEqual(buffered.count, 1)
-        guard case .control(.notify("state.delta", 9, _, _)) = buffered[0] else {
-            return XCTFail("Expected buffered state.delta notify, got \(buffered)")
+        // Verify interleaved notify was preserved (not dropped!) and surfaced immediately via waitForNextFrame(0).
+        XCTAssertTrue(okClient.hasBufferedIncoming)
+        let bufferedFrame = try okClient.waitForNextFrame(timeoutMs: 0)
+        XCTAssertFalse(okClient.hasBufferedIncoming)
+        guard case .some(.control(.notify("state.delta", 9, _, _))) = bufferedFrame else {
+            return XCTFail("Expected buffered state.delta notify, got \(String(describing: bufferedFrame))")
         }
 
         // 2. Fails closed if peer stays at launchd or reverifyPeer is nil.

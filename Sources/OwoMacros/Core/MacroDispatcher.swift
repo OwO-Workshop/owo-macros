@@ -518,6 +518,14 @@ public final class MacroDispatcher: @unchecked Sendable {
         reactionDepth: Int = 0
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
+        var dispatchErrors: [(MacroBinding, Error)] = []
+        defer {
+            if let onDispatchError {
+                for (binding, err) in dispatchErrors {
+                    onDispatchError(binding, err)
+                }
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
         let zeroDownLag = layerManager.requiresZeroDownLag(
@@ -526,7 +534,7 @@ public final class MacroDispatcher: @unchecked Sendable {
             nowMs: event.timestampMs
         )
         let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag)
-        return try dispatchResolvedLocked(resolved, callStack: callStack)
+        return try dispatchResolvedLocked(resolved, callStack: callStack, errors: &dispatchErrors)
     }
 
     /// Advances time-based gesture timers and lease expirations at `atMs` (or `clock.nowMs()`).
@@ -536,12 +544,20 @@ public final class MacroDispatcher: @unchecked Sendable {
         reactionDepth: Int = 0
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
+        var dispatchErrors: [(MacroBinding, Error)] = []
+        defer {
+            if let onDispatchError {
+                for (binding, err) in dispatchErrors {
+                    onDispatchError(binding, err)
+                }
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
         let nowMs = atMs ?? clock.nowMs()
         _ = layerManager.expireLeases(nowMs: nowMs)
         let resolved = gestureEngine.tick(nowMs: nowMs)
-        return try dispatchResolvedLocked(resolved, callStack: callStack)
+        return try dispatchResolvedLocked(resolved, callStack: callStack, errors: &dispatchErrors)
     }
 
     // MARK: - Loop Guardrail #2: Self-Log Suppression
@@ -588,7 +604,8 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     private func dispatchResolvedLocked(
         _ gestures: [ResolvedGesture],
-        callStack: [String]
+        callStack: [String],
+        errors: inout [(MacroBinding, Error)]
     ) throws -> [DispatchOutcome] {
         var outcomes: [DispatchOutcome] = []
         outcomes.reserveCapacity(gestures.count)
@@ -640,7 +657,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                     // Isolate per-gesture RPC errors so an offline optional service never stalls
                     // remaining gestures in the same tick or subsequent key presses.
                     rpcFailed = true
-                    onDispatchError?(binding, error)
+                    errors.append((binding, error))
                 }
 
             case .observeOnly:
@@ -694,7 +711,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 try sink.emitObservationLog(logParams)
                 observationEmitted = true
             } catch {
-                onDispatchError?(binding, error)
+                errors.append((binding, error))
             }
 
             let elapsedNs = clock.nowNs() &- startNs
