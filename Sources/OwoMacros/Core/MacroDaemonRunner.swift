@@ -103,13 +103,16 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
         let rl = state.runLoop
         state.lock.unlock()
 
-        state.source.stop()
+        // Teardown `state.source` exclusively on the CFRunLoop thread after CFRunLoopRun exits so
+        // an in-flight CGEventTap callback can never race against CallbackBox release.
         if let rl {
             CFRunLoopStop(rl)
             CFRunLoopWakeUp(rl)
         }
         if shouldWait {
             state.exitedSem.wait()
+        } else {
+            state.source.stop()
         }
     }
 
@@ -185,7 +188,13 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
 
         // Signal `startedSem` from inside `CFRunLoopRun()` so `stop()` can never race ahead of run entry.
         CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+            state.lock.lock()
+            let stoppedEarly = state.stopped
+            state.lock.unlock()
             signalStartOnce()
+            if stoppedEarly {
+                CFRunLoopStop(rl)
+            }
         }
         CFRunLoopWakeUp(rl)
         CFRunLoopRun()
@@ -277,7 +286,9 @@ public enum MacroDaemonRunner {
             defer { procWatcher.stop() }
             let layerManager = MacroLayerManager(clock: clock, processWatcher: procWatcher)
             let defaultLayers = MacroDispatcher.defaultRegisteredLayers()
-            let defaultLayerIds = Set(defaultLayers.map { $0.spec.layerId })
+            let defaultLayersById = Dictionary(
+                uniqueKeysWithValues: defaultLayers.map { ($0.spec.layerId, $0) }
+            )
             for layer in defaultLayers {
                 try layerManager.registerLayer(layer)
             }
@@ -285,10 +296,10 @@ public enum MacroDaemonRunner {
             var discoveredLayerIds = Set<String>()
             var cachedState: [String: StateEntry] = [:]
 
-            discoverAndSyncLayers(
+            try discoverAndSyncLayers(
                 client: client,
                 layerManager: layerManager,
-                defaultLayerIds: defaultLayerIds,
+                defaultLayersById: defaultLayersById,
                 discoveredLayerIds: &discoveredLayerIds,
                 cachedState: cachedState,
                 replayCachedState: false,
@@ -381,35 +392,51 @@ public enum MacroDaemonRunner {
                     }
 
                 case .control(.notify("event.emit", _, _, let params)):
+                    let ev: EventEmitParams
                     do {
-                        let ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
-                        if ev.topic == HwInputKeyParser.topicName {
+                        ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
+                    } catch {
+                        logError("event_emit_error", error, [:])
+                        continue
+                    }
+                    if ev.topic == HwInputKeyParser.topicName {
+                        do {
                             _ = try dispatcher.handleHwInputKeyEvent(ev)
-                        } else if ev.topic == configChangedTopic {
-                            handleConfigChanged(
+                        } catch {
+                            logError("hw_input_error", error, [:])
+                        }
+                    } else if ev.topic == configChangedTopic {
+                        do {
+                            try handleConfigChanged(
                                 originClientId: ev.payload["origin_client_id"]?.stringValue,
                                 client: client,
                                 layerManager: layerManager,
-                                defaultLayerIds: defaultLayerIds,
+                                defaultLayersById: defaultLayersById,
                                 discoveredLayerIds: &discoveredLayerIds,
                                 cachedState: cachedState,
                                 logError: logError
                             )
+                        } catch {
+                            logError("transport_closed", error, [:])
+                            return 0
                         }
-                    } catch {
-                        logError("hw_input_error", error, [:])
                     }
 
                 case .control(.notify(configChangedTopic, _, _, let params)):
-                    handleConfigChanged(
-                        originClientId: params["origin_client_id"]?.stringValue,
-                        client: client,
-                        layerManager: layerManager,
-                        defaultLayerIds: defaultLayerIds,
-                        discoveredLayerIds: &discoveredLayerIds,
-                        cachedState: cachedState,
-                        logError: logError
-                    )
+                    do {
+                        try handleConfigChanged(
+                            originClientId: params["origin_client_id"]?.stringValue,
+                            client: client,
+                            layerManager: layerManager,
+                            defaultLayersById: defaultLayersById,
+                            discoveredLayerIds: &discoveredLayerIds,
+                            cachedState: cachedState,
+                            logError: logError
+                        )
+                    } catch {
+                        logError("transport_closed", error, [:])
+                        return 0
+                    }
 
                 case .control(.notify("state.delta", _, _, let params)):
                     do {
@@ -507,18 +534,18 @@ public enum MacroDaemonRunner {
         originClientId: String?,
         client: OwoCtlClient<Transport>,
         layerManager: MacroLayerManager,
-        defaultLayerIds: Set<String>,
+        defaultLayersById: [String: RegisteredMacroLayer],
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
         logError: ErrorLogger
-    ) {
+    ) throws {
         if let originClientId, let mine = client.clientId, originClientId == mine {
             return
         }
-        discoverAndSyncLayers(
+        try discoverAndSyncLayers(
             client: client,
             layerManager: layerManager,
-            defaultLayerIds: defaultLayerIds,
+            defaultLayersById: defaultLayersById,
             discoveredLayerIds: &discoveredLayerIds,
             cachedState: cachedState,
             replayCachedState: true,
@@ -530,23 +557,30 @@ public enum MacroDaemonRunner {
     private static func discoverAndSyncLayers<Transport: OwoCtlTransport>(
         client: OwoCtlClient<Transport>,
         layerManager: MacroLayerManager,
-        defaultLayerIds: Set<String>,
+        defaultLayersById: [String: RegisteredMacroLayer],
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
         replayCachedState: Bool,
         errorEvent: String,
         logError: ErrorLogger
-    ) {
+    ) throws {
         let discovered: ServiceDiscoverResult
         do {
             discovered = try client.discoverServices()
-        } catch {
-            logError(errorEvent, error, [:])
-            return
+        } catch let err as OwoCtlError {
+            switch err {
+            case .remoteError, .invalidParams:
+                logError(errorEvent, err, [:])
+                return
+            default:
+                // Propagate transport/framing errors so the daemon fails closed on a broken stream.
+                throw err
+            }
         }
 
         var nextDiscovered = Set<String>()
-        var registeredTriggerKeys = Set<String>()
+        var seenDefaultOverrides = Set<String>()
+        var changedTriggerKeys = Set<String>()
 
         for product in discovered.products where product.online {
             let ownerPid = product.pid
@@ -554,20 +588,32 @@ public enum MacroDaemonRunner {
                 .flatMap { $0 > 0 ? $0 : nil }
             for spec in product.abilities.macroLayers {
                 let existing = layerManager.registeredLayer(id: spec.layerId)
+                let defaultLayer = defaultLayersById[spec.layerId]
+                let triggerChanged = existing.map { $0.spec.whenState != spec.whenState } ?? false
+                // Only layers with explicit `.keyDown` bindings (e.g. default `minigame`) enable
+                // zeroDownLag; bindingless discovered layers stay false so base gestures keep working.
                 let definition = RegisteredMacroLayer(
                     spec: spec,
                     ownerPid: ownerPid,
-                    bindings: existing?.bindings ?? [],
-                    zeroDownLag: existing?.zeroDownLag ?? true
+                    bindings: existing?.bindings ?? defaultLayer?.bindings ?? [],
+                    zeroDownLag: existing?.zeroDownLag ?? defaultLayer?.zeroDownLag ?? false
                 )
                 do {
+                    try spec.validate()
+                    if triggerChanged {
+                        layerManager.unregisterLayer(id: spec.layerId)
+                    }
                     try layerManager.registerLayer(definition)
-                    if !defaultLayerIds.contains(spec.layerId) {
+                    if defaultLayer != nil {
+                        seenDefaultOverrides.insert(spec.layerId)
+                    } else {
                         nextDiscovered.insert(spec.layerId)
                     }
-                    registeredTriggerKeys.insert(
-                        stateCacheKey(serviceId: spec.whenState.serviceId, key: spec.whenState.key)
-                    )
+                    if existing == nil || triggerChanged {
+                        changedTriggerKeys.insert(
+                            stateCacheKey(serviceId: spec.whenState.serviceId, key: spec.whenState.key)
+                        )
+                    }
                 } catch {
                     logError(
                         "layer_register_error",
@@ -583,8 +629,28 @@ public enum MacroDaemonRunner {
         }
         discoveredLayerIds = nextDiscovered
 
+        // Restore any default layer whose overriding product went offline or stopped advertising it.
+        for (layerId, defaultDef) in defaultLayersById where !seenDefaultOverrides.contains(layerId) {
+            if let current = layerManager.registeredLayer(id: layerId), current != defaultDef {
+                let triggerChanged = current.spec.whenState != defaultDef.spec.whenState
+                if triggerChanged {
+                    layerManager.unregisterLayer(id: layerId)
+                }
+                do {
+                    try layerManager.registerLayer(defaultDef)
+                    if triggerChanged {
+                        changedTriggerKeys.insert(
+                            stateCacheKey(serviceId: defaultDef.spec.whenState.serviceId, key: defaultDef.spec.whenState.key)
+                        )
+                    }
+                } catch {
+                    logError("layer_register_error", error, ["layer_id": .string(layerId)])
+                }
+            }
+        }
+
         if replayCachedState {
-            for key in registeredTriggerKeys {
+            for key in changedTriggerKeys {
                 guard let entry = cachedState[key] else { continue }
                 do {
                     try layerManager.applyStateEntry(entry)

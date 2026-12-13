@@ -1366,17 +1366,26 @@ final class OwoMacrosTests: XCTestCase {
             var discoverCount: Int = 0
             var initialLayers: [String] = []
             var refreshedLayers: [String] = []
+            var baseKeyCall: (String, String)?
             var err: Error?
 
             func setTopics(_ topics: [String]) { lock.lock(); subscribedTopics = topics; lock.unlock() }
             func incDiscover() -> Int { lock.lock(); defer { lock.unlock() }; discoverCount += 1; return discoverCount }
             func setInitialLayers(_ layers: [String]) { lock.lock(); initialLayers = layers; lock.unlock() }
             func setRefreshedLayers(_ layers: [String]) { lock.lock(); refreshedLayers = layers; lock.unlock() }
+            func setBaseKeyCall(_ svc: String, _ act: String) { lock.lock(); baseKeyCall = (svc, act); lock.unlock() }
             func setErr(_ e: Error) { lock.lock(); err = e; lock.unlock() }
-            func snapshot() -> ([String], Int, [String], [String], Error?) {
+            func snapshot() -> ([String], Int, [String], [String], (String, String)?, Error?) {
                 lock.lock(); defer { lock.unlock() }
-                return (subscribedTopics, discoverCount, initialLayers, refreshedLayers, err)
+                return (subscribedTopics, discoverCount, initialLayers, refreshedLayers, baseKeyCall, err)
             }
+        }
+
+        final class ErrorCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [String] = []
+            func append(_ ev: String) { lock.lock(); events.append(ev); lock.unlock() }
+            func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return events }
         }
 
         let baseDir = "/tmp/owo-dyn-layers-\(UUID().uuidString.prefix(8))"
@@ -1387,6 +1396,7 @@ final class OwoMacrosTests: XCTestCase {
         defer { listener.close() }
 
         let state = ServerState()
+        let errorEvents = ErrorCollector()
         let serverDone = expectation(description: "mock owod verified service.discover + config.changed refresh")
         let myPid = UInt32(Darwin.getpid())
 
@@ -1448,6 +1458,12 @@ final class OwoMacrosTests: XCTestCase {
                     ttlMs: 60_000,
                     priority: 5
                 )
+                let offlineSpec = MacroLayerSpec(
+                    layerId: "offline_layer",
+                    whenState: MacroLayerTrigger(serviceId: "offline-svc", key: "offline.mode", summaryState: .working),
+                    ttlMs: 60_000,
+                    priority: 9
+                )
                 try send(.resOk(id: d1Id, result: try encodeToJSONObject(ServiceDiscoverResult(products: [
                     ProductAbilitiesRecord(
                         serviceId: "dj",
@@ -1456,10 +1472,18 @@ final class OwoMacrosTests: XCTestCase {
                         pid: myPid,
                         capabilities: ["state"],
                         abilities: AbilityManifest(macroLayers: [djSpec])
-                    )
+                    ),
+                    ProductAbilitiesRecord(
+                        serviceId: "offline-svc",
+                        version: "1.0.0",
+                        online: false,
+                        pid: nil,
+                        capabilities: ["state"],
+                        abilities: AbilityManifest(macroLayers: [offlineSpec])
+                    ),
                 ]))))
 
-                // Activate third-party discovered layer via state.delta.
+                // Activate third-party discovered layer via state.delta (and confirm offline product stays ignored).
                 try send(.notify(method: "state.delta", seq: 2, tsMs: 1_700_000_001_000, params: [
                     "service_id": .string("dj"),
                     "key": .string("dj.deck"),
@@ -1468,10 +1492,38 @@ final class OwoMacrosTests: XCTestCase {
                     "payload": .object([:]),
                     "updated_at_unix_ms": .int(1_700_000_001_000),
                 ]))
+                try send(.notify(method: "state.delta", seq: 3, tsMs: 1_700_000_001_010, params: [
+                    "service_id": .string("offline-svc"),
+                    "key": .string("offline.mode"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object([:]),
+                    "updated_at_unix_ms": .int(1_700_000_001_010),
+                ]))
                 state.setInitialLayers(try listLayers(reqId: 2))
 
+                // Active bindingless third-party layer MUST NOT break base K3 tap gesture (zeroDownLag == false).
+                try send(.notify(method: "event.emit", seq: 4, tsMs: 1_700_000_001_020, params: [
+                    "topic": .string("hw.input.key"),
+                    "source_service": .string("hw"),
+                    "payload": .object(["key_id": .string("k3"), "pressed": .bool(true)]),
+                ]))
+                try send(.notify(method: "event.emit", seq: 5, tsMs: 1_700_000_001_040, params: [
+                    "topic": .string("hw.input.key"),
+                    "source_service": .string("hw"),
+                    "payload": .object(["key_id": .string("k3"), "pressed": .bool(false)]),
+                ]))
+                while true {
+                    if case .req(let cId, "service.call", let params) = try recv() {
+                        let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                        state.setBaseKeyCall(call.serviceId, call.action)
+                        try send(.resOk(id: cId, result: ["ok": .bool(true)]))
+                        break
+                    }
+                }
+
                 // Self-originated config.changed echo MUST be suppressed (no service.discover sent).
-                try send(.notify(method: "event.emit", seq: 3, tsMs: 1_700_000_001_100, params: [
+                try send(.notify(method: "event.emit", seq: 6, tsMs: 1_700_000_001_100, params: [
                     "topic": .string("config.changed"),
                     "source_service": .string("owod"),
                     "payload": .object([
@@ -1482,8 +1534,18 @@ final class OwoMacrosTests: XCTestCase {
                 ]))
                 _ = try listLayers(reqId: 4)
 
+                // Pre-populate synth.pad state BEFORE config.changed so cachedState replay activates it on discovery.
+                try send(.notify(method: "state.delta", seq: 7, tsMs: 1_700_000_001_150, params: [
+                    "service_id": .string("synth"),
+                    "key": .string("synth.pad"),
+                    "removed": .bool(false),
+                    "summary_state": .string("working"),
+                    "payload": .object([:]),
+                    "updated_at_unix_ms": .int(1_700_000_001_150),
+                ]))
+
                 // External config.changed MUST trigger re-discovery without dropping default layers.
-                try send(.notify(method: "event.emit", seq: 4, tsMs: 1_700_000_001_200, params: [
+                try send(.notify(method: "event.emit", seq: 8, tsMs: 1_700_000_001_200, params: [
                     "topic": .string("config.changed"),
                     "source_service": .string("owod"),
                     "payload": .object([
@@ -1492,34 +1554,48 @@ final class OwoMacrosTests: XCTestCase {
                         "origin_client_id": .string("cli_other"),
                     ]),
                 ]))
-                guard case .req(let d2Id, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover 2") }
-                _ = state.incDiscover()
-                let synthSpec = MacroLayerSpec(
-                    layerId: "synth_pad",
-                    whenState: MacroLayerTrigger(serviceId: "synth", key: "synth.pad", summaryState: .working),
-                    ttlMs: 60_000,
-                    priority: 6
-                )
-                try send(.resOk(id: d2Id, result: try encodeToJSONObject(ServiceDiscoverResult(products: [
-                    ProductAbilitiesRecord(
-                        serviceId: "synth",
-                        version: "1.0.0",
-                        online: true,
-                        pid: myPid,
-                        capabilities: ["state"],
-                        abilities: AbilityManifest(macroLayers: [synthSpec])
-                    )
-                ]))))
+                while true {
+                    switch try recv() {
+                    case .req(let d2Id, "service.discover", _):
+                        _ = state.incDiscover()
+                        let synthSpec = MacroLayerSpec(
+                            layerId: "synth_pad",
+                            whenState: MacroLayerTrigger(serviceId: "synth", key: "synth.pad", summaryState: .working),
+                            ttlMs: 60_000,
+                            priority: 6
+                        )
+                        try send(.resOk(id: d2Id, result: try encodeToJSONObject(ServiceDiscoverResult(products: [
+                            ProductAbilitiesRecord(
+                                serviceId: "synth",
+                                version: "1.0.0",
+                                online: true,
+                                pid: myPid,
+                                capabilities: ["state"],
+                                abilities: AbilityManifest(macroLayers: [synthSpec])
+                            )
+                        ]))))
+                    case .notify("log.emit", _, _, _), .pong:
+                        continue
+                    case let other:
+                        throw OwoCtlError.invalidFrame("expected discover 2, got \(other)")
+                    }
+                    break
+                }
 
-                try send(.notify(method: "state.delta", seq: 5, tsMs: 1_700_000_001_300, params: [
-                    "service_id": .string("synth"),
-                    "key": .string("synth.pad"),
-                    "removed": .bool(false),
-                    "summary_state": .string("working"),
-                    "payload": .object([:]),
-                    "updated_at_unix_ms": .int(1_700_000_001_300),
+                // Trigger another config.changed where service.discover returns METHOD_NOT_FOUND -> must fail soft.
+                try send(.notify(method: "event.emit", seq: 9, tsMs: 1_700_000_001_300, params: [
+                    "topic": .string("config.changed"),
+                    "source_service": .string("owod"),
+                    "payload": .object([
+                        "config_rev": .int(4),
+                        "changed_keys": .array([.string("theme")]),
+                    ]),
                 ]))
-                try send(.notify(method: "state.delta", seq: 6, tsMs: 1_700_000_001_400, params: [
+                guard case .req(let d3Id, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover 3") }
+                _ = state.incDiscover()
+                try send(.resErr(id: d3Id, error: ErrorObject(code: .methodNotFound, message: "service.discover unsupported")))
+
+                try send(.notify(method: "state.delta", seq: 10, tsMs: 1_700_000_001_400, params: [
                     "service_id": .string("buddy"),
                     "key": .string("buddy.minigame"),
                     "removed": .bool(false),
@@ -1537,18 +1613,22 @@ final class OwoMacrosTests: XCTestCase {
         let exitCode = MacroDaemonRunner.run(
             socketPath: sockPath,
             once: false,
-            hotkeySource: NoOpHotkeySource()
+            hotkeySource: NoOpHotkeySource(),
+            onError: { ev, _, _ in errorEvents.append(ev) }
         )
         wait(for: [serverDone], timeout: 5.0)
 
-        let (topics, discoverCount, initialLayers, refreshedLayers, err) = state.snapshot()
+        let (topics, discoverCount, initialLayers, refreshedLayers, baseKeyCall, err) = state.snapshot()
         XCTAssertNil(err, "Mock owod error: \(String(describing: err))")
         XCTAssertEqual(exitCode, 0)
         XCTAssertTrue(topics.contains("hw.input.key"))
         XCTAssertTrue(topics.contains("config.changed"))
-        XCTAssertEqual(discoverCount, 2, "Expected boot discover + 1 external config.changed discover (self-echo suppressed)")
+        XCTAssertEqual(discoverCount, 3, "Expected boot discover + 2 external config.changed discovers (self-echo suppressed)")
         XCTAssertEqual(initialLayers, ["dj_deck"])
+        XCTAssertEqual(baseKeyCall?.0, "buddy")
+        XCTAssertEqual(baseKeyCall?.1, "care")
         XCTAssertEqual(refreshedLayers, ["synth_pad", "minigame"])
+        XCTAssertTrue(errorEvents.snapshot().contains("config_changed_discover_error"))
     }
 
     func testDaemonRunnerDispatchesGlobalHotkeysFromCFRunLoopAndFailsClosedOnTCCDenied() throws {

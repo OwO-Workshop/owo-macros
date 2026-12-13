@@ -866,8 +866,6 @@ public struct ProductAbilitiesRecord: Codable, Sendable, Equatable {
     public let version: String
     public let online: Bool
     public let pid: UInt32?
-    public let protocolVersion: String?
-    public let negotiatedProtocolVersion: String?
     public let capabilities: [String]
     public let abilities: AbilityManifest
 
@@ -876,8 +874,6 @@ public struct ProductAbilitiesRecord: Codable, Sendable, Equatable {
         case version
         case online
         case pid
-        case protocolVersion = "protocol_version"
-        case negotiatedProtocolVersion = "negotiated_protocol_version"
         case capabilities
         case abilities
     }
@@ -887,8 +883,6 @@ public struct ProductAbilitiesRecord: Codable, Sendable, Equatable {
         version: String,
         online: Bool = true,
         pid: UInt32? = nil,
-        protocolVersion: String? = nil,
-        negotiatedProtocolVersion: String? = nil,
         capabilities: [String] = [],
         abilities: AbilityManifest = AbilityManifest()
     ) {
@@ -896,8 +890,6 @@ public struct ProductAbilitiesRecord: Codable, Sendable, Equatable {
         self.version = version
         self.online = online
         self.pid = pid
-        self.protocolVersion = protocolVersion
-        self.negotiatedProtocolVersion = negotiatedProtocolVersion
         self.capabilities = capabilities
         self.abilities = abilities
     }
@@ -906,10 +898,8 @@ public struct ProductAbilitiesRecord: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.serviceId = try c.decode(String.self, forKey: .serviceId)
         self.version = try c.decode(String.self, forKey: .version)
-        self.online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? true
+        self.online = try c.decode(Bool.self, forKey: .online)
         self.pid = try c.decodeIfPresent(UInt32.self, forKey: .pid)
-        self.protocolVersion = try c.decodeIfPresent(String.self, forKey: .protocolVersion)
-        self.negotiatedProtocolVersion = try c.decodeIfPresent(String.self, forKey: .negotiatedProtocolVersion)
         self.capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
         self.abilities = try c.decodeIfPresent(AbilityManifest.self, forKey: .abilities) ?? AbilityManifest()
     }
