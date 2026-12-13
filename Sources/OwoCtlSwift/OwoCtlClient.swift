@@ -83,6 +83,30 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
                     "cold launchd peer did not transition to user-UID daemon after hello handshake"
                 )
             }
+            if authPolicy.verifyCodeSigning {
+                guard let peerSig = refreshed.codeSigning else {
+                    throw OwoCtlError.peerAuth(
+                        "cold launchd post-handshake re-verification did not verify peer code signing"
+                    )
+                }
+                guard peerSig.isValid else {
+                    throw OwoCtlError.peerAuth(
+                        "cold launchd post-handshake peer has invalid code signature"
+                    )
+                }
+                guard let signingId = peerSig.signingIdentifier, !signingId.isEmpty else {
+                    throw OwoCtlError.peerAuth(
+                        "cold launchd post-handshake peer lacks kSecCodeInfoIdentifier"
+                    )
+                }
+                if let requiredTeam = authPolicy.requiredTeamId, !requiredTeam.isEmpty {
+                    if peerSig.isAdhoc || peerSig.teamIdentifier != requiredTeam {
+                        throw OwoCtlError.peerAuth(
+                            "cold launchd post-handshake peer failed Team-ID check (expected \(requiredTeam))"
+                        )
+                    }
+                }
+            }
             self.peer = refreshed
         }
 

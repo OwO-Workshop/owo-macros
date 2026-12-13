@@ -67,9 +67,9 @@ public enum JSONValue: Sendable, Equatable, Hashable {
         case .bool(false):
             out.append(contentsOf: [0x66, 0x61, 0x6C, 0x73, 0x65]) // false
         case .int(let v):
-            out.append(contentsOf: String(v).utf8)
+            Self.appendInt64(v, to: &out)
         case .uint(let v):
-            out.append(contentsOf: String(v).utf8)
+            Self.appendUInt64(v, to: &out)
         case .double(let v):
             guard v.isFinite else {
                 throw OwoCtlError.invalidFrame("Non-finite floating point JSON number is disallowed")
@@ -85,22 +85,68 @@ public enum JSONValue: Sendable, Equatable, Hashable {
             }
             out.append(0x5D) // ]
         case .object(let dict):
-            out.append(0x7B) // {
-            var first = true
-            for (k, v) in dict {
-                if !first { out.append(0x2C) }
-                first = false
-                Self.appendEscapedString(k, to: &out)
-                out.append(0x3A) // :
-                try v.appendJSON(to: &out)
-            }
-            out.append(0x7D) // }
+            try Self.appendObject(dict, to: &out)
+        }
+    }
+
+    static func appendObject(_ dict: [String: JSONValue], to out: inout [UInt8]) throws {
+        out.append(0x7B) // {
+        var first = true
+        for (k, v) in dict {
+            if !first { out.append(0x2C) }
+            first = false
+            Self.appendEscapedString(k, to: &out)
+            out.append(0x3A) // :
+            try v.appendJSON(to: &out)
+        }
+        out.append(0x7D) // }
+    }
+
+    static func appendUInt64(_ value: UInt64, to out: inout [UInt8]) {
+        if value == 0 {
+            out.append(0x30)
+            return
+        }
+        var n = value
+        let startIdx = out.count
+        while n > 0 {
+            out.append(0x30 &+ UInt8(n % 10))
+            n /= 10
+        }
+        var lo = startIdx
+        var hi = out.count - 1
+        while lo < hi {
+            out.swapAt(lo, hi)
+            lo += 1
+            hi -= 1
+        }
+    }
+
+    static func appendInt64(_ value: Int64, to out: inout [UInt8]) {
+        if value < 0 {
+            out.append(0x2D) // -
+            appendUInt64(value.magnitude, to: &out)
+        } else {
+            appendUInt64(UInt64(value), to: &out)
         }
     }
 
     static func appendEscapedString(_ s: String, to out: inout [UInt8]) {
         out.append(0x22) // "
-        for b in s.utf8 {
+        let utf8 = s.utf8
+        var needsEscape = false
+        for b in utf8 {
+            if b == 0x22 || b == 0x5C || b < 0x20 {
+                needsEscape = true
+                break
+            }
+        }
+        if !needsEscape {
+            out.append(contentsOf: utf8)
+            out.append(0x22) // "
+            return
+        }
+        for b in utf8 {
             switch b {
             case 0x22: out.append(contentsOf: [0x5C, 0x22]) // \"
             case 0x5C: out.append(contentsOf: [0x5C, 0x5C]) // \\

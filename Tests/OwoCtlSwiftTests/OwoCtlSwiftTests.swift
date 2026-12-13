@@ -255,10 +255,12 @@ final class OwoCtlSwiftTests: XCTestCase {
         )
 
         // 1. Transitions cleanly from cold launchd to user-UID daemon AND survives interleaved ping + notify during RPC.
+        let unsignedPolicy = PeerAuthPolicy(allowLaunchdActivation: true, verifyCodeSigning: false)
         let okTransport = InMemoryTransport(incomingFrames: [resFrame, pingFrame, notifyFrame, callResFrame])
         let okClient = OwoCtlClient(
             transport: okTransport,
             peer: launchdPeer,
+            authPolicy: unsignedPolicy,
             reverifyPeer: { _, _ in daemonPeer }
         )
         let negotiated = try okClient.handshake(helloParams)
@@ -717,5 +719,364 @@ final class OwoCtlSwiftTests: XCTestCase {
             pid: 0,
             abilities: AbilityManifest()
         ).validate())
+    }
+
+    // MARK: - Golden Peer Auth Vectors & Security.framework Team-ID Verification
+
+    private struct PeerAuthFixtureDocument: Decodable {
+        let auditTokenVectors: [AuditTokenVector]
+        let launchdActivationVectors: [LaunchdActivationVector]
+        let codeSigningVectors: [CodeSigningVector]
+
+        private enum CodingKeys: String, CodingKey {
+            case auditTokenVectors = "audit_token_vectors"
+            case launchdActivationVectors = "launchd_activation_vectors"
+            case codeSigningVectors = "code_signing_vectors"
+        }
+    }
+
+    private struct AuditTokenVector: Decodable {
+        let id: String
+        let auditToken: [UInt32]
+        let expectedEuid: UInt32
+        let expectedEgid: UInt32?
+        let expectedPid: Int32?
+        let expectedOk: Bool
+        let expectedError: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id
+            case auditToken = "audit_token"
+            case expectedEuid = "expected_euid"
+            case expectedEgid = "expected_egid"
+            case expectedPid = "expected_pid"
+            case expectedOk = "expected_ok"
+            case expectedError = "expected_error"
+        }
+    }
+
+    private struct LaunchdActivationVector: Decodable {
+        let id: String
+        let peerUid: UInt32
+        let peerGid: UInt32
+        let peerPid: Int32
+        let expectedUid: UInt32
+        let auditToken: [UInt32]
+        let allowLaunchdActivation: Bool
+        let verifyCodeSigning: Bool
+        let expectedOk: Bool
+        let expectedOutcome: String?
+        let expectedVerifyCodeSigning: Bool?
+        let expectedError: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id
+            case peerUid = "peer_uid"
+            case peerGid = "peer_gid"
+            case peerPid = "peer_pid"
+            case expectedUid = "expected_uid"
+            case auditToken = "audit_token"
+            case allowLaunchdActivation = "allow_launchd_activation"
+            case verifyCodeSigning = "verify_code_signing"
+            case expectedOk = "expected_ok"
+            case expectedOutcome = "expected_outcome"
+            case expectedVerifyCodeSigning = "expected_verify_code_signing"
+            case expectedError = "expected_error"
+        }
+    }
+
+    private struct CodeSigningVector: Decodable {
+        let id: String
+        let selfIdentity: PeerCodeSigningIdentity
+        let peerIdentity: PeerCodeSigningIdentity
+        let requiredTeamId: String?
+        let expectedOk: Bool
+        let expectedError: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id
+            case selfIdentity = "self_identity"
+            case peerIdentity = "peer_identity"
+            case requiredTeamId = "required_team_id"
+            case expectedOk = "expected_ok"
+            case expectedError = "expected_error"
+        }
+    }
+
+    private func classifyPeerAuthError(_ error: Error) -> String {
+        guard let ctlErr = error as? OwoCtlError else { return "other" }
+        switch ctlErr {
+        case .peerUidMismatch:
+            return "peer_uid_mismatch"
+        case .peerAuth:
+            return "peer_auth"
+        default:
+            return "other"
+        }
+    }
+
+    func testGoldenPeerAuthVectorsParity() throws {
+        guard let fixtureURL = Bundle.module.url(
+            forResource: "peer-auth-vectors",
+            withExtension: "json",
+            subdirectory: "Fixtures"
+        ) else {
+            return XCTFail("Missing Fixtures/peer-auth-vectors.json in OwoCtlSwiftTests bundle")
+        }
+        let data = try Data(contentsOf: fixtureURL)
+        let doc = try JSONDecoder().decode(PeerAuthFixtureDocument.self, from: data)
+
+        XCTAssertGreaterThanOrEqual(doc.auditTokenVectors.count, 10)
+        XCTAssertGreaterThanOrEqual(doc.launchdActivationVectors.count, 10)
+        XCTAssertGreaterThanOrEqual(doc.codeSigningVectors.count, 12)
+
+        for vec in doc.auditTokenVectors {
+            let token = try AuditToken(words: vec.auditToken)
+            do {
+                try validateAuditTokenFields(
+                    token,
+                    expectedEuid: vec.expectedEuid,
+                    expectedEgid: vec.expectedEgid,
+                    expectedPid: vec.expectedPid
+                )
+                XCTAssertTrue(vec.expectedOk, "audit_token vector '\(vec.id)' unexpectedly passed")
+            } catch {
+                XCTAssertFalse(vec.expectedOk, "audit_token vector '\(vec.id)' unexpectedly failed: \(error)")
+                XCTAssertEqual(
+                    classifyPeerAuthError(error),
+                    vec.expectedError,
+                    "audit_token vector '\(vec.id)' error mismatch: \(error)"
+                )
+            }
+        }
+
+        for vec in doc.launchdActivationVectors {
+            let token = try AuditToken(words: vec.auditToken)
+            do {
+                let outcome = try validateLaunchdActivationPeer(
+                    peerUid: vec.peerUid,
+                    peerGid: vec.peerGid,
+                    peerPid: vec.peerPid,
+                    expectedUid: vec.expectedUid,
+                    auditToken: token,
+                    allowLaunchdActivation: vec.allowLaunchdActivation
+                )
+                XCTAssertTrue(vec.expectedOk, "launchd vector '\(vec.id)' unexpectedly passed: \(outcome)")
+                let outcomeName: String
+                let shouldVerifySigning: Bool
+                switch outcome {
+                case .directSameUid:
+                    outcomeName = "direct_same_uid"
+                    shouldVerifySigning = vec.verifyCodeSigning
+                case .coldLaunchd:
+                    outcomeName = "cold_launchd"
+                    shouldVerifySigning = false
+                case .warmHandoff:
+                    outcomeName = "warm_handoff"
+                    shouldVerifySigning = vec.verifyCodeSigning
+                }
+                XCTAssertEqual(outcomeName, vec.expectedOutcome, "launchd vector '\(vec.id)' outcome mismatch")
+                XCTAssertEqual(
+                    shouldVerifySigning,
+                    vec.expectedVerifyCodeSigning,
+                    "launchd vector '\(vec.id)' verify_code_signing mismatch"
+                )
+            } catch {
+                XCTAssertFalse(vec.expectedOk, "launchd vector '\(vec.id)' unexpectedly failed: \(error)")
+                XCTAssertEqual(
+                    classifyPeerAuthError(error),
+                    vec.expectedError,
+                    "launchd vector '\(vec.id)' error mismatch: \(error)"
+                )
+            }
+        }
+
+        for vec in doc.codeSigningVectors {
+            do {
+                try validatePeerCodeSigning(
+                    selfIdentity: vec.selfIdentity,
+                    peerIdentity: vec.peerIdentity,
+                    requiredTeamId: vec.requiredTeamId
+                )
+                XCTAssertTrue(vec.expectedOk, "code_signing vector '\(vec.id)' unexpectedly passed")
+            } catch {
+                XCTAssertFalse(vec.expectedOk, "code_signing vector '\(vec.id)' unexpectedly failed: \(error)")
+                XCTAssertEqual(
+                    classifyPeerAuthError(error),
+                    vec.expectedError,
+                    "code_signing vector '\(vec.id)' error mismatch: \(error)"
+                )
+            }
+        }
+    }
+
+    func testLiveSecCodeCopySelfAndUnixSocketCodeSigningEnforcement() throws {
+        let selfIdentity = try PeerAuthenticator.querySelfCodeSigning()
+        XCTAssertTrue(selfIdentity.isValid, "Live test binary SecCodeCopySelf must be valid offline")
+        XCTAssertFalse(
+            (selfIdentity.signingIdentifier ?? "").isEmpty,
+            "Live test binary must report non-empty kSecCodeInfoIdentifier"
+        )
+
+        let baseDir = "/tmp/owo-cs-\(UUID().uuidString.prefix(8))"
+        let sockPath = "\(baseDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        let signedPolicy = PeerAuthPolicy(
+            allowLaunchdActivation: true,
+            verifyCodeSigning: true,
+            requiredTeamId: nil
+        )
+        let serverDone = expectation(description: "server verified peer code signing")
+        final class ServerPeerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var peer: VerifiedPeer?
+            var err: Error?
+            func set(_ peer: VerifiedPeer?, _ err: Error?) {
+                lock.lock()
+                self.peer = peer
+                self.err = err
+                lock.unlock()
+            }
+            func get() -> (VerifiedPeer?, Error?) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (peer, err)
+            }
+        }
+        let box = ServerPeerBox()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let conn = try listener.acceptVerified(timeoutMs: 3_000, policy: signedPolicy)
+                box.set(conn.peer, nil)
+                conn.close()
+            } catch {
+                box.set(nil, error)
+            }
+            serverDone.fulfill()
+        }
+
+        let stream = try UnixSocketStream.connect(path: sockPath, timeoutMs: 3_000, policy: signedPolicy)
+        defer { stream.close() }
+        XCTAssertEqual(stream.peer.codeSigning?.isValid, true)
+        XCTAssertEqual(stream.peer.codeSigning?.signingIdentifier, selfIdentity.signingIdentifier)
+
+        wait(for: [serverDone], timeout: 5.0)
+        let (serverPeer, serverErr) = box.get()
+        XCTAssertNil(serverErr)
+        XCTAssertEqual(serverPeer?.codeSigning?.isValid, true)
+
+        // Mismatched requiredTeamId MUST fail closed over real AF_UNIX socket.
+        let wrongTeamPolicy = PeerAuthPolicy(
+            allowLaunchdActivation: true,
+            verifyCodeSigning: true,
+            requiredTeamId: "WRONGTEAM0"
+        )
+        let rejectServerDone = expectation(description: "accept finishes for mismatch client")
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let conn = try? listener.acceptVerified(timeoutMs: 2_000, policy: signedPolicy) {
+                conn.close()
+            }
+            rejectServerDone.fulfill()
+        }
+        XCTAssertThrowsError(
+            try UnixSocketStream.connect(path: sockPath, timeoutMs: 2_000, policy: wrongTeamPolicy)
+        ) { err in
+            guard case OwoCtlError.peerAuth = err else {
+                return XCTFail("Expected OwoCtlError.peerAuth for wrong Team ID, got \(err)")
+            }
+        }
+        wait(for: [rejectServerDone], timeout: 5.0)
+    }
+
+    func testColdLaunchdHandshakeEnforcesCodeSigningOnReverify() throws {
+        let helloResult = HelloResult(
+            daemonVersion: "2.0.0",
+            sessionId: "ses_1122334455667788",
+            maxFrameBytes: UInt32(MAX_FRAME_BYTES),
+            pingIntervalMs: 0,
+            idleTimeoutMs: 45_000,
+            capabilities: ["registry"],
+            snapshot: HelloSnapshot(themePreset: "owo_brass", configRev: 1),
+            features: [],
+            clientId: "cli_cs_test",
+            hubEpoch: 4
+        )
+        let resFrame = try WireCodec.encodeEnvelope(.resOk(id: 1, result: try encodeToJSONObject(helloResult)))
+        let helloParams = HelloParams(
+            role: .product,
+            client: ClientIdentity(serviceId: "macros", version: "2.0.0", pid: 999, instanceId: "inst-cs")
+        )
+        let launchdToken = try AuditToken(words: [0, 0, 0, 0, 0, 1, 0, 1])
+        let launchdPeer = VerifiedPeer(euid: 0, egid: 0, pid: 1, pidversion: 1, auditToken: launchdToken)
+        let daemonToken = try AuditToken(words: [0, 501, 20, 501, 20, 5150, 0, 12])
+
+        let strictPolicy = PeerAuthPolicy(
+            allowLaunchdActivation: true,
+            verifyCodeSigning: true,
+            requiredTeamId: "TEAM123456"
+        )
+
+        // 1. Fails closed if reverify returns peer without codeSigning identity.
+        let unsignedDaemon = VerifiedPeer(euid: 501, egid: 20, pid: 5150, pidversion: 12, auditToken: daemonToken, codeSigning: nil)
+        let noSigClient = OwoCtlClient(
+            transport: InMemoryTransport(incomingFrames: [resFrame]),
+            peer: launchdPeer,
+            authPolicy: strictPolicy,
+            reverifyPeer: { _, policy in
+                XCTAssertEqual(policy, strictPolicy)
+                return unsignedDaemon
+            }
+        )
+        XCTAssertThrowsError(try noSigClient.handshake(helloParams)) { err in
+            guard case OwoCtlError.peerAuth = err else {
+                return XCTFail("Expected peerAuth when codeSigning missing, got \(err)")
+            }
+        }
+        XCTAssertFalse(noSigClient.isHandshaken)
+
+        // 2. Fails closed if reverify returns ad-hoc or wrong Team ID peer.
+        let wrongTeamSig = PeerCodeSigningIdentity(
+            signingIdentifier: "com.other.owod",
+            teamIdentifier: "OTHER99999",
+            isAdhoc: false,
+            isValid: true
+        )
+        let wrongTeamDaemon = VerifiedPeer(
+            euid: 501, egid: 20, pid: 5150, pidversion: 12, auditToken: daemonToken, codeSigning: wrongTeamSig
+        )
+        let wrongTeamClient = OwoCtlClient(
+            transport: InMemoryTransport(incomingFrames: [resFrame]),
+            peer: launchdPeer,
+            authPolicy: strictPolicy,
+            reverifyPeer: { _, _ in wrongTeamDaemon }
+        )
+        XCTAssertThrowsError(try wrongTeamClient.handshake(helloParams))
+
+        // 3. Succeeds when reverify returns valid matching Developer ID Team-ID peer.
+        let validTeamSig = PeerCodeSigningIdentity(
+            signingIdentifier: "dev.owo.owod",
+            teamIdentifier: "TEAM123456",
+            isAdhoc: false,
+            isValid: true
+        )
+        let validDaemon = VerifiedPeer(
+            euid: 501, egid: 20, pid: 5150, pidversion: 12, auditToken: daemonToken, codeSigning: validTeamSig
+        )
+        let validClient = OwoCtlClient(
+            transport: InMemoryTransport(incomingFrames: [resFrame]),
+            peer: launchdPeer,
+            authPolicy: strictPolicy,
+            reverifyPeer: { _, policy in
+                XCTAssertEqual(policy, strictPolicy)
+                return validDaemon
+            }
+        )
+        _ = try validClient.handshake(helloParams)
+        XCTAssertTrue(validClient.isHandshaken)
+        XCTAssertEqual(validClient.peer.codeSigning, validTeamSig)
     }
 }

@@ -322,62 +322,101 @@ public enum WireCodec {
         }
     }
 
+    private static func makeFramedBuffer(capacity: Int) -> [UInt8] {
+        var buf: [UInt8] = []
+        buf.reserveCapacity(FRAME_HEADER_LEN + capacity)
+        buf.append(0)
+        buf.append(0)
+        buf.append(0)
+        buf.append(0)
+        return buf
+    }
+
+    private static func finishFramedBuffer(_ buf: inout [UInt8], maxFrameBytes: Int) throws -> Data {
+        let payloadLen = buf.count - FRAME_HEADER_LEN
+        let cap = min(maxFrameBytes, MAX_FRAME_BYTES)
+        if payloadLen <= 0 {
+            throw OwoCtlError.invalidFrame("serialized envelope cannot be empty")
+        }
+        if payloadLen > cap {
+            throw OwoCtlError.frameTooLarge(len: payloadLen, max: cap)
+        }
+        let len = UInt32(payloadLen)
+        buf[0] = UInt8((len >> 24) & 0xFF)
+        buf[1] = UInt8((len >> 16) & 0xFF)
+        buf[2] = UInt8((len >> 8) & 0xFF)
+        buf[3] = UInt8(len & 0xFF)
+        return Data(buf)
+    }
+
     /// Encodes a `WireEnvelope` into a compact `u32 BE` length-prefixed UTF-8 JSON frame
-    /// using the zero-reflection `JSONValue` UTF-8 writer.
+    /// directly into a single framed byte buffer (zero intermediate wrapper dictionaries).
     public static func encodeEnvelope(
         _ envelope: WireEnvelope,
         maxFrameBytes: Int = MAX_FRAME_BYTES
     ) throws -> Data {
         try envelope.validate()
-        let obj: [String: JSONValue]
+        var buf = makeFramedBuffer(capacity: 192)
         switch envelope {
         case .req(let id, let method, let params):
-            obj = [
-                "type": .string("req"),
-                "id": .uint(id),
-                "method": .string(method),
-                "params": .object(params),
-            ]
+            buf.append(contentsOf: #"{"type":"req","id":"#.utf8)
+            JSONValue.appendUInt64(id, to: &buf)
+            buf.append(contentsOf: #","method":"#.utf8)
+            JSONValue.appendEscapedString(method, to: &buf)
+            buf.append(contentsOf: #","params":"#.utf8)
+            try JSONValue.appendObject(params, to: &buf)
+            buf.append(0x7D)
         case .resOk(let id, let result):
-            obj = [
-                "type": .string("res"),
-                "id": .uint(id),
-                "ok": .bool(true),
-                "result": .object(result),
-            ]
+            buf.append(contentsOf: #"{"type":"res","id":"#.utf8)
+            JSONValue.appendUInt64(id, to: &buf)
+            buf.append(contentsOf: #","ok":true,"result":"#.utf8)
+            try JSONValue.appendObject(result, to: &buf)
+            buf.append(0x7D)
         case .resErr(let id, let error):
-            var errObj: [String: JSONValue] = [
-                "code": .string(error.code.rawValue),
-                "message": .string(error.message),
-                "retryable": .bool(error.retryable),
-            ]
-            if let approvalId = error.approvalId { errObj["approval_id"] = .string(approvalId) }
-            if let data = error.data { errObj["data"] = .object(data) }
-            obj = [
-                "type": .string("res"),
-                "id": .uint(id),
-                "ok": .bool(false),
-                "error": .object(errObj),
-            ]
+            buf.append(contentsOf: #"{"type":"res","id":"#.utf8)
+            JSONValue.appendUInt64(id, to: &buf)
+            buf.append(contentsOf: #","ok":false,"error":{"code":"#.utf8)
+            JSONValue.appendEscapedString(error.code.rawValue, to: &buf)
+            buf.append(contentsOf: #","message":"#.utf8)
+            JSONValue.appendEscapedString(error.message, to: &buf)
+            buf.append(contentsOf: error.retryable ? #","retryable":true"#.utf8 : #","retryable":false"#.utf8)
+            if let approvalId = error.approvalId {
+                buf.append(contentsOf: #","approval_id":"#.utf8)
+                JSONValue.appendEscapedString(approvalId, to: &buf)
+            }
+            if let data = error.data {
+                buf.append(contentsOf: #","data":"#.utf8)
+                try JSONValue.appendObject(data, to: &buf)
+            }
+            buf.append(0x7D)
+            buf.append(0x7D)
         case .notify(let method, let seq, let tsMs, let params):
-            var map: [String: JSONValue] = [
-                "type": .string("notify"),
-                "method": .string(method),
-                "params": .object(params),
-            ]
-            if let seq { map["seq"] = .uint(seq) }
-            if let tsMs { map["ts_ms"] = .uint(tsMs) }
-            obj = map
+            buf.append(contentsOf: #"{"type":"notify","method":"#.utf8)
+            JSONValue.appendEscapedString(method, to: &buf)
+            if let seq {
+                buf.append(contentsOf: #","seq":"#.utf8)
+                JSONValue.appendUInt64(seq, to: &buf)
+            }
+            if let tsMs {
+                buf.append(contentsOf: #","ts_ms":"#.utf8)
+                JSONValue.appendUInt64(tsMs, to: &buf)
+            }
+            buf.append(contentsOf: #","params":"#.utf8)
+            try JSONValue.appendObject(params, to: &buf)
+            buf.append(0x7D)
         case .ping(let tsMs):
-            obj = ["type": .string("ping"), "ts_ms": .uint(tsMs)]
+            buf.append(contentsOf: #"{"type":"ping","ts_ms":"#.utf8)
+            JSONValue.appendUInt64(tsMs, to: &buf)
+            buf.append(0x7D)
         case .pong(let tsMs):
-            obj = ["type": .string("pong"), "ts_ms": .uint(tsMs)]
+            buf.append(contentsOf: #"{"type":"pong","ts_ms":"#.utf8)
+            JSONValue.appendUInt64(tsMs, to: &buf)
+            buf.append(0x7D)
         }
-        let payload = try JSONValue.object(obj).encodeUTF8()
-        return try frameJsonPayload(payload, maxFrameBytes: maxFrameBytes)
+        return try finishFramedBuffer(&buf, maxFrameBytes: maxFrameBytes)
     }
 
-    /// Zero-reflection hot-path encoder for `service.call` requests.
+    /// Zero-reflection hot-path encoder for `service.call` requests (single framed buffer).
     public static func encodeServiceCallRequest(
         id: UInt64,
         params: ServiceCallParams,
@@ -386,36 +425,84 @@ public enum WireCodec {
         guard id > 0 else {
             throw OwoCtlError.invalidParams("req.id must be >= 1")
         }
-        var pObj: [String: JSONValue] = [
-            "service_id": .string(params.serviceId),
-            "action": .string(params.action),
-            "arguments": .object(params.arguments),
-        ]
-        if let timeoutMs = params.timeoutMs { pObj["timeout_ms"] = .uint(timeoutMs) }
-        if !params.callStack.isEmpty { pObj["call_stack"] = .array(params.callStack.map { .string($0) }) }
-        if let deadline = params.deadlineUnixMs { pObj["deadline_unix_ms"] = .uint(deadline) }
-        if let idem = params.idempotencyKey { pObj["idempotency_key"] = .string(idem) }
-        if let targetHost = params.targetHost { pObj["target_host"] = .string(targetHost) }
-        return try encodeEnvelope(.req(id: id, method: "service.call", params: pObj), maxFrameBytes: maxFrameBytes)
+        var buf = makeFramedBuffer(capacity: 224)
+        buf.append(contentsOf: #"{"type":"req","id":"#.utf8)
+        JSONValue.appendUInt64(id, to: &buf)
+        buf.append(contentsOf: #","method":"service.call","params":{"service_id":"#.utf8)
+        JSONValue.appendEscapedString(params.serviceId, to: &buf)
+        buf.append(contentsOf: #","action":"#.utf8)
+        JSONValue.appendEscapedString(params.action, to: &buf)
+        buf.append(contentsOf: #","arguments":"#.utf8)
+        try JSONValue.appendObject(params.arguments, to: &buf)
+        if let timeoutMs = params.timeoutMs {
+            buf.append(contentsOf: #","timeout_ms":"#.utf8)
+            JSONValue.appendUInt64(timeoutMs, to: &buf)
+        }
+        if !params.callStack.isEmpty {
+            buf.append(contentsOf: #","call_stack":["#.utf8)
+            for (idx, item) in params.callStack.enumerated() {
+                if idx > 0 { buf.append(0x2C) }
+                JSONValue.appendEscapedString(item, to: &buf)
+            }
+            buf.append(0x5D)
+        }
+        if let deadline = params.deadlineUnixMs {
+            buf.append(contentsOf: #","deadline_unix_ms":"#.utf8)
+            JSONValue.appendUInt64(deadline, to: &buf)
+        }
+        if let idem = params.idempotencyKey {
+            buf.append(contentsOf: #","idempotency_key":"#.utf8)
+            JSONValue.appendEscapedString(idem, to: &buf)
+        }
+        if let targetHost = params.targetHost {
+            buf.append(contentsOf: #","target_host":"#.utf8)
+            JSONValue.appendEscapedString(targetHost, to: &buf)
+        }
+        buf.append(0x7D)
+        buf.append(0x7D)
+        return try finishFramedBuffer(&buf, maxFrameBytes: maxFrameBytes)
     }
 
-    /// Zero-reflection hot-path encoder for `log.emit` notifications.
+    /// Zero-reflection hot-path encoder for `log.emit` notifications (single framed buffer).
     public static func encodeLogEmitNotify(
         params: LogEmitParams,
         maxFrameBytes: Int = MAX_FRAME_BYTES
     ) throws -> Data {
-        var pObj: [String: JSONValue] = [
-            "level": .string(params.level.rawValue),
-            "service": .string(params.service),
-            "kind": .string(params.kind.rawValue),
-            "message": .string(params.message),
-            "payload": params.payload,
-        ]
-        if let tsMs = params.tsMs { pObj["ts_ms"] = .uint(tsMs) }
-        if let tsMonoNs = params.tsMonoNs { pObj["ts_mono_ns"] = .uint(tsMonoNs) }
-        if let sessionId = params.sessionId { pObj["session_id"] = .string(sessionId) }
-        if let opId = params.opId { pObj["op_id"] = .string(opId) }
-        return try encodeEnvelope(.notify(method: "log.emit", seq: nil, tsMs: params.tsMs, params: pObj), maxFrameBytes: maxFrameBytes)
+        var buf = makeFramedBuffer(capacity: 256)
+        buf.append(contentsOf: #"{"type":"notify","method":"log.emit""#.utf8)
+        if let tsMs = params.tsMs {
+            buf.append(contentsOf: #","ts_ms":"#.utf8)
+            JSONValue.appendUInt64(tsMs, to: &buf)
+        }
+        buf.append(contentsOf: #","params":{"level":"#.utf8)
+        JSONValue.appendEscapedString(params.level.rawValue, to: &buf)
+        buf.append(contentsOf: #","service":"#.utf8)
+        JSONValue.appendEscapedString(params.service, to: &buf)
+        buf.append(contentsOf: #","kind":"#.utf8)
+        JSONValue.appendEscapedString(params.kind.rawValue, to: &buf)
+        buf.append(contentsOf: #","message":"#.utf8)
+        JSONValue.appendEscapedString(params.message, to: &buf)
+        buf.append(contentsOf: #","payload":"#.utf8)
+        try params.payload.appendJSON(to: &buf)
+        if let tsMs = params.tsMs {
+            buf.append(contentsOf: #","ts_ms":"#.utf8)
+            JSONValue.appendUInt64(tsMs, to: &buf)
+        }
+        if let tsMonoNs = params.tsMonoNs {
+            buf.append(contentsOf: #","ts_mono_ns":"#.utf8)
+            JSONValue.appendUInt64(tsMonoNs, to: &buf)
+        }
+        if let sessionId = params.sessionId {
+            buf.append(contentsOf: #","session_id":"#.utf8)
+            JSONValue.appendEscapedString(sessionId, to: &buf)
+        }
+        if let opId = params.opId {
+            buf.append(contentsOf: #","op_id":"#.utf8)
+            JSONValue.appendEscapedString(opId, to: &buf)
+        }
+        buf.append(0x7D)
+        buf.append(0x7D)
+        return try finishFramedBuffer(&buf, maxFrameBytes: maxFrameBytes)
     }
 
     /// Single-pass typed `req` frame encoder for low-latency RPC hot paths.
@@ -482,6 +569,24 @@ public enum WireCodec {
         return out
     }
 
+    private static let allowedEnvelopeKeys: Set<String> = [
+        "type", "id", "ok", "method", "seq", "ts_ms", "params", "result", "error",
+    ]
+
+    private static func isValidUTF8(_ data: Data) -> Bool {
+        let allASCII = data.withUnsafeBytes { rawBuf -> Bool in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            for b in bytes where b >= 0x80 {
+                return false
+            }
+            return true
+        }
+        if allASCII {
+            return true
+        }
+        return String(data: data, encoding: .utf8) != nil
+    }
+
     /// Decodes a validated JSON payload (without the 4-byte length prefix) into a `WireEnvelope`
     /// using the zero-throw `JSONValue.parseUTF8` parser for `< 150 us` p99 control dispatch.
     public static func decodePayload(_ payload: Data) throws -> WireEnvelope {
@@ -491,10 +596,9 @@ public enum WireCodec {
         if let last = payload.last, last == UInt8(ascii: "\n") || last == UInt8(ascii: "\r") {
             throw OwoCtlError.invalidFrame("trailing CR/LF is forbidden on wire frames")
         }
-        guard String(data: payload, encoding: .utf8) != nil else {
+        guard isValidUTF8(payload) else {
             throw OwoCtlError.invalidUtf8("wire payload is not valid UTF-8")
         }
-        try checkJsonDepth(payload, maxDepth: MAX_JSON_DEPTH)
         let parsed = try JSONValue.parseUTF8(payload, maxDepth: MAX_JSON_DEPTH)
         guard case .object(let map) = parsed else {
             throw OwoCtlError.invalidFrame("wire envelope must be a JSON object")
@@ -503,8 +607,7 @@ public enum WireCodec {
     }
 
     private static func buildEnvelope(from map: [String: JSONValue]) throws -> WireEnvelope {
-        let allowedKeys: Set<String> = ["type", "id", "ok", "method", "seq", "ts_ms", "params", "result", "error"]
-        for key in map.keys where !allowedKeys.contains(key) {
+        for key in map.keys where !allowedEnvelopeKeys.contains(key) {
             throw OwoCtlError.invalidFrame("unknown field '\(key)' in wire envelope")
         }
         guard case .string(let kind) = map["type"] else {
@@ -629,7 +732,7 @@ public enum WireCodec {
                     "declared length \(payloadLen) does not match payload length \(body.count)"
                 )
             }
-            return .control(try decodePayload(Data(body)))
+            return .control(try decodePayload(body))
         case .inband(let payloadLen):
             guard body.count == payloadLen else {
                 throw OwoCtlError.invalidFrame(

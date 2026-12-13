@@ -41,7 +41,8 @@ let package = Package(
         .testTarget(
             name: "OwoCtlSwiftTests",
             dependencies: ["OwoCtlSwift"],
-            path: "Tests/OwoCtlSwiftTests"
+            path: "Tests/OwoCtlSwiftTests",
+            resources: [.copy("Fixtures")]
         ),
         .testTarget(
             name: "OwoMacrosTests",
