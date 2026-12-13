@@ -304,7 +304,21 @@ public func validateLaunchdActivationPeer(
 
 private final class PeerSigningCache: @unchecked Sendable {
     private let lock = NSLock()
+    private var selfIdentity: PeerCodeSigningIdentity?
     private var entries: [AuditToken: (timestamp: TimeInterval, identity: PeerCodeSigningIdentity)] = [:]
+
+    func lookupSelf() -> PeerCodeSigningIdentity? {
+        lock.lock()
+        defer { lock.unlock() }
+        return selfIdentity
+    }
+
+    func storeSelf(_ identity: PeerCodeSigningIdentity) {
+        guard identity.isValid else { return }
+        lock.lock()
+        selfIdentity = identity
+        lock.unlock()
+    }
 
     func lookup(_ token: AuditToken, now: TimeInterval) -> PeerCodeSigningIdentity? {
         lock.lock()
@@ -332,13 +346,20 @@ public enum PeerAuthenticator {
     private static let signingCache = PeerSigningCache()
 
     /// Inspects the current process's offline code-signing identity via `SecCodeCopySelf`.
+    /// Valid self identities are cached for the lifetime of the process to avoid repeated
+    /// `Security.framework` XPC checks on every connection.
     public static func querySelfCodeSigning() throws -> PeerCodeSigningIdentity {
+        if let cached = signingCache.lookupSelf() {
+            return cached
+        }
         var selfCode: SecCode?
         let status = SecCodeCopySelf(SecCSFlags(), &selfCode)
         guard status == errSecSuccess, let code = selfCode else {
             throw OwoCtlError.peerAuth("SecCodeCopySelf failed with OSStatus \(status)")
         }
-        return try inspectSecCode(code)
+        let identity = try inspectSecCode(code)
+        signingCache.storeSelf(identity)
+        return identity
     }
 
     /// Inspects a connected peer's offline code-signing identity via `SecCodeCopyGuestWithAttributes`

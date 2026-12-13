@@ -482,6 +482,24 @@ public enum WireCodec {
         return out
     }
 
+    private static let allowedEnvelopeKeys: Set<String> = [
+        "type", "id", "ok", "method", "seq", "ts_ms", "params", "result", "error",
+    ]
+
+    private static func isValidUTF8(_ data: Data) -> Bool {
+        let allASCII = data.withUnsafeBytes { rawBuf -> Bool in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            for b in bytes where b >= 0x80 {
+                return false
+            }
+            return true
+        }
+        if allASCII {
+            return true
+        }
+        return String(data: data, encoding: .utf8) != nil
+    }
+
     /// Decodes a validated JSON payload (without the 4-byte length prefix) into a `WireEnvelope`
     /// using the zero-throw `JSONValue.parseUTF8` parser for `< 150 us` p99 control dispatch.
     public static func decodePayload(_ payload: Data) throws -> WireEnvelope {
@@ -491,10 +509,9 @@ public enum WireCodec {
         if let last = payload.last, last == UInt8(ascii: "\n") || last == UInt8(ascii: "\r") {
             throw OwoCtlError.invalidFrame("trailing CR/LF is forbidden on wire frames")
         }
-        guard String(data: payload, encoding: .utf8) != nil else {
+        guard isValidUTF8(payload) else {
             throw OwoCtlError.invalidUtf8("wire payload is not valid UTF-8")
         }
-        try checkJsonDepth(payload, maxDepth: MAX_JSON_DEPTH)
         let parsed = try JSONValue.parseUTF8(payload, maxDepth: MAX_JSON_DEPTH)
         guard case .object(let map) = parsed else {
             throw OwoCtlError.invalidFrame("wire envelope must be a JSON object")
@@ -503,8 +520,7 @@ public enum WireCodec {
     }
 
     private static func buildEnvelope(from map: [String: JSONValue]) throws -> WireEnvelope {
-        let allowedKeys: Set<String> = ["type", "id", "ok", "method", "seq", "ts_ms", "params", "result", "error"]
-        for key in map.keys where !allowedKeys.contains(key) {
+        for key in map.keys where !allowedEnvelopeKeys.contains(key) {
             throw OwoCtlError.invalidFrame("unknown field '\(key)' in wire envelope")
         }
         guard case .string(let kind) = map["type"] else {
