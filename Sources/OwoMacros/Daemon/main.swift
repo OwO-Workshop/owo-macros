@@ -33,6 +33,18 @@ private func printJSON(_ value: [String: JSONValue], toStderr: Bool = false) {
     }
 }
 
+private func logDaemonError(
+    _ event: String,
+    _ error: Error,
+    extra: [String: JSONValue] = [:]
+) {
+    var payload = extra
+    payload["ok"] = .bool(false)
+    payload["event"] = .string(event)
+    payload["error"] = .string("\(error)")
+    printJSON(payload, toStderr: true)
+}
+
 private func redactHomePath(_ path: String) -> String {
     if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, path.hasPrefix(home) {
         return "~" + path.dropFirst(home.count)
@@ -191,11 +203,30 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
         let procWatcher = try KqueueProcessWatcher()
         defer { procWatcher.stop() }
         let layerManager = MacroLayerManager(clock: clock, processWatcher: procWatcher)
+        for layer in MacroDispatcher.defaultRegisteredLayers() {
+            try layerManager.registerLayer(layer)
+        }
         let sink = OwoCtlControlPlaneSink(client: client)
-        let dispatcher = MacroDispatcher(clock: clock, layerManager: layerManager, sink: sink)
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            layerManager: layerManager,
+            baseBindings: MacroDispatcher.defaultBaseBindings(),
+            sink: sink,
+            onDispatchError: { binding, error in
+                logDaemonError("dispatch_error", error, extra: ["binding_id": .string(binding.id)])
+            }
+        )
 
         for entry in watchRes.snapshot {
-            try layerManager.applyStateEntry(entry)
+            do {
+                try layerManager.applyStateEntry(entry)
+            } catch {
+                logDaemonError(
+                    "state_snapshot_error",
+                    error,
+                    extra: ["service_id": .string(entry.serviceId), "key": .string(entry.key)]
+                )
+            }
         }
 
         if once {
@@ -209,31 +240,54 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
         }
 
         // Main event loop servicing `owod` notifications and forwarded `service.call` RPCs.
+        // Polls at 15 ms so GestureEngine.tick() drives 280 ms tap and 600 ms hold timers without
+        // blocking on the 2,000 ms SO_RCVTIMEO read timeout.
+        let pollIntervalMs: Int32 = 15
         while true {
-            let frame: WireFrame
             do {
-                frame = try client.nextWireFrame()
-            } catch OwoCtlError.timeout {
-                _ = try? dispatcher.tick()
-                continue
+                _ = try dispatcher.tick()
             } catch {
+                logDaemonError("tick_error", error)
+            }
+
+            let maybeFrame: WireFrame?
+            do {
+                maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
+            } catch {
+                // Fail closed on EOF, I/O error, or mid-frame SO_RCVTIMEO so we never read a desynced stream.
+                logDaemonError("transport_closed", error)
                 return 0
+            }
+
+            guard let frame = maybeFrame else {
+                continue
             }
 
             switch frame {
             case .control(.ping(let tsMs)):
-                try client.sendEnvelope(.pong(tsMs: tsMs))
+                do {
+                    try client.sendEnvelope(.pong(tsMs: tsMs))
+                } catch {
+                    logDaemonError("pong_error", error)
+                    return 0
+                }
 
             case .control(.notify("event.emit", _, _, let params)):
-                if let ev = try? decodeFromJSONObject(EventEmitParams.self, from: params),
-                    ev.topic == HwInputKeyParser.topicName
-                {
-                    _ = try? dispatcher.handleHwInputKeyEvent(ev)
+                do {
+                    let ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
+                    if ev.topic == HwInputKeyParser.topicName {
+                        _ = try dispatcher.handleHwInputKeyEvent(ev)
+                    }
+                } catch {
+                    logDaemonError("hw_input_error", error)
                 }
 
             case .control(.notify("state.delta", _, _, let params)):
-                if let delta = try? decodeFromJSONObject(StateDeltaParams.self, from: params) {
-                    try? layerManager.applyStateDelta(delta)
+                do {
+                    let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
+                    try layerManager.applyStateDelta(delta)
+                } catch {
+                    logDaemonError("state_delta_error", error)
                 }
 
             case .control(.req(let id, "service.call", let params)):
@@ -261,10 +315,25 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
                         ))
                     }
                 } catch let err as OwoCtlError {
-                    try? client.sendEnvelope(.resErr(
-                        id: id,
-                        error: ErrorObject(code: err.errorCode, message: err.description)
-                    ))
+                    do {
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: err.errorCode, message: err.description)
+                        ))
+                    } catch {
+                        logDaemonError("service_call_reply_error", error)
+                        return 0
+                    }
+                } catch {
+                    do {
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: .internalError, message: "\(error)")
+                        ))
+                    } catch {
+                        logDaemonError("service_call_reply_error", error)
+                        return 0
+                    }
                 }
 
             default:
