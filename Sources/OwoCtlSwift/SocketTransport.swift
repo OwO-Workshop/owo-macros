@@ -635,7 +635,10 @@ public final class UnixSocketListener: @unchecked Sendable {
         }
     }
 
-    public func acceptVerified(timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS) throws -> UnixSocketStream {
+    public func acceptVerified(
+        timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS,
+        policy: PeerAuthPolicy = .serverDefault
+    ) throws -> UnixSocketStream {
         lock.lock()
         let currentFd = fd
         guard currentFd >= 0 else {
@@ -689,7 +692,7 @@ public final class UnixSocketListener: @unchecked Sendable {
             try setCloexec(clientFd)
             try setNoSigPipe(clientFd)
             try setSocketTimeouts(clientFd, timeoutMs: timeoutMs)
-            let peer = try PeerAuthenticator.verifyServerPeer(fd: clientFd)
+            let peer = try PeerAuthenticator.verifyServerPeer(fd: clientFd, policy: policy)
             return UnixSocketStream(fd: clientFd, peer: peer)
         } catch {
             Darwin.close(clientFd)
