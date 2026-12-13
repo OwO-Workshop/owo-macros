@@ -14,13 +14,18 @@ public protocol ProcessExitWatcher: AnyObject {
 /// cycles (safe to drop without calling `stop()`), serialized `kevent64` registration/deletion,
 /// and deterministic shutdown (safe even when `stop()` is called re-entrantly from `onExit`).
 public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable {
+    private struct WatchedEntry: Sendable {
+        let pidVersion: UInt64
+        let callback: @Sendable (Int32) -> Void
+    }
+
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         let exitSemaphore = DispatchSemaphore(value: 0)
         var kqFd: Int32
         var wakeReadFd: Int32
         var wakeWriteFd: Int32
-        var callbacks: [Int32: @Sendable (Int32) -> Void] = [:]
+        var callbacks: [Int32: WatchedEntry] = [:]
         var stopped = false
         weak var workerThread: Thread?
 
@@ -114,7 +119,7 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
             state.lock.unlock()
             return
         }
-        state.callbacks[pid] = onExit
+        state.callbacks[pid] = WatchedEntry(pidVersion: pidVersion, callback: onExit)
 
         var procEvent = kevent64_s(
             ident: UInt64(pid),
@@ -130,7 +135,7 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
         if rc < 0 {
             let code = errno
             if code == ESRCH {
-                fireImmediately = state.callbacks.removeValue(forKey: pid)
+                fireImmediately = state.callbacks.removeValue(forKey: pid)?.callback
                 state.lock.unlock()
                 fireImmediately?(pid)
                 return
@@ -229,13 +234,57 @@ public final class KqueueProcessWatcher: ProcessExitWatcher, @unchecked Sendable
                 }
                 if ev.filter == Int16(EVFILT_PROC) && (ev.fflags & UInt32(NOTE_EXIT)) != 0 {
                     let exitedPid = Int32(ev.ident)
-                    state.lock.lock()
-                    let cb = state.callbacks.removeValue(forKey: exitedPid)
-                    state.lock.unlock()
+                    let cb = Self.takeMatchingCallback(
+                        state: state,
+                        pid: exitedPid,
+                        eventPidVersion: ev.udata
+                    )
                     cb?(exitedPid)
                 }
             }
         }
+    }
+
+    /// Removes and returns the registered callback for `pid` iff `ev.udata` matches the stored
+    /// `pidVersion`, ignoring stale `NOTE_EXIT` events after PID reuse.
+    private static func takeMatchingCallback(
+        state: State,
+        pid: Int32,
+        eventPidVersion: UInt64
+    ) -> (@Sendable (Int32) -> Void)? {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        guard let entry = state.callbacks[pid], entry.pidVersion == eventPidVersion else {
+            return nil
+        }
+        state.callbacks.removeValue(forKey: pid)
+        return entry.callback
+    }
+
+    /// Test seam: inserts a watched `(pid, pidVersion)` entry without touching kernel `kevent64`.
+    internal func registerWatchedEntryForTesting(
+        pid: Int32,
+        pidVersion: UInt64,
+        onExit: @escaping @Sendable (Int32) -> Void
+    ) {
+        state.lock.lock()
+        state.callbacks[pid] = WatchedEntry(pidVersion: pidVersion, callback: onExit)
+        state.lock.unlock()
+    }
+
+    /// Test seam: dispatches a synthetic `NOTE_EXIT` `(pid, udata)` pair through the exact
+    /// `pidVersion` verification path used by `runLoop(state:)`.
+    @discardableResult
+    internal func handleNoteExitForTesting(pid: Int32, eventPidVersion: UInt64) -> Bool {
+        guard let cb = Self.takeMatchingCallback(
+            state: state,
+            pid: pid,
+            eventPidVersion: eventPidVersion
+        ) else {
+            return false
+        }
+        cb(pid)
+        return true
     }
 
     /// Queries Darwin `PROC_PIDTBSDINFO` to stamp process start timestamp into kqueue `udata`.
