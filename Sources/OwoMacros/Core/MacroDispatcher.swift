@@ -123,6 +123,7 @@ public struct DispatchOutcome: Sendable, Equatable {
 public final class MacroDispatcher: @unchecked Sendable {
     public typealias DispatchErrorHandler = @Sendable (MacroBinding, Error) -> Void
     public typealias PanelHook = @Sendable () -> Bool
+    public typealias PanelOpenTabHook = @Sendable (String?) -> Bool
     public typealias DevicesProvider = @Sendable () -> [HidDeviceInfo]
     public typealias TrustStatusProvider = @Sendable () -> (accessibility: Bool, inputMonitoring: Bool)
     public typealias BindingsChangedHandler = @Sendable ([MacroBinding]) -> Void
@@ -144,13 +145,24 @@ public final class MacroDispatcher: @unchecked Sendable {
     private let mutationLock = NSLock()
 
     private var _baseBindings: [MacroBinding]
+    private var _isPaused: Bool = false
     private var _suppressedSelfLogCount: UInt64 = 0
     private var _observedExternalLogCount: UInt64 = 0
     private var _onPanelOpen: PanelHook?
+    private var _onPanelOpenTab: PanelOpenTabHook?
     private var _onPanelClose: PanelHook?
     private var _devicesProvider: DevicesProvider?
     private var _trustStatusProvider: TrustStatusProvider?
     private var _onBindingsChanged: BindingsChangedHandler?
+
+    public var isPaused: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _isPaused }
+        set { lock.lock(); _isPaused = newValue; lock.unlock() }
+    }
+
+    public func setPaused(_ paused: Bool) {
+        isPaused = paused
+    }
 
     public var suppressedSelfLogCount: UInt64 {
         lock.lock()
@@ -167,6 +179,11 @@ public final class MacroDispatcher: @unchecked Sendable {
     public var onPanelOpen: PanelHook? {
         get { lock.lock(); defer { lock.unlock() }; return _onPanelOpen }
         set { lock.lock(); _onPanelOpen = newValue; lock.unlock() }
+    }
+
+    public var onPanelOpenTab: PanelOpenTabHook? {
+        get { lock.lock(); defer { lock.unlock() }; return _onPanelOpenTab }
+        set { lock.lock(); _onPanelOpenTab = newValue; lock.unlock() }
     }
 
     public var onPanelClose: PanelHook? {
@@ -232,6 +249,19 @@ public final class MacroDispatcher: @unchecked Sendable {
         let cb = _onBindingsChanged
         lock.unlock()
         cb?(bindings)
+    }
+
+    /// Replaces the active base bindings table and atomically persists to `MacroVault` when configured.
+    @discardableResult
+    public func resetBindings(_ bindings: [MacroBinding]) throws -> [MacroBinding] {
+        mutationLock.lock()
+        defer { mutationLock.unlock() }
+
+        if let vault {
+            try vault.saveBindings(bindings)
+        }
+        replaceBaseBindings(bindings)
+        return bindings
     }
 
     /// Hot-swaps `GestureTimingConfig` on `gestureEngine` safely under lock.
@@ -386,6 +416,89 @@ public final class MacroDispatcher: @unchecked Sendable {
     }
 
     // MARK: - Default Hardware Bindings & Layers
+
+    /// Pre-seeded 5-binding Wooting UwU (`VID 0x31E3`) keypad layout seeded on first run when
+    /// `~/.owo/products/macros/macros.json` does not exist yet (leaving all other buttons blank).
+    public static func defaultWootingUwUBindings() -> [MacroBinding] {
+        let uwuVid = HidDeviceInfo.wootingVendorId
+        return [
+            MacroBinding(
+                id: "uwu_left_speak_tap",
+                name: "OwO Speak (Tap)",
+                enabled: true,
+                trigger: KeybindTrigger(
+                    scope: .device,
+                    deviceVid: uwuVid,
+                    devicePid: nil,
+                    deviceName: "Wooting UwU",
+                    key: "z",
+                    modifiers: [],
+                    gesture: .singleTap
+                ),
+                action: .serviceCall(serviceId: "speak", action: "dictation_toggle", arguments: [:])
+            ),
+            MacroBinding(
+                id: "uwu_left_speak_double",
+                name: "OwO Speak (Dictate)",
+                enabled: true,
+                trigger: KeybindTrigger(
+                    scope: .device,
+                    deviceVid: uwuVid,
+                    devicePid: nil,
+                    deviceName: "Wooting UwU",
+                    key: "z",
+                    modifiers: [],
+                    gesture: .doubleTap
+                ),
+                action: .serviceCall(serviceId: "speak", action: "dictation_start", arguments: [:])
+            ),
+            MacroBinding(
+                id: "uwu_middle_session_next",
+                name: "Next Mux Session",
+                enabled: true,
+                trigger: KeybindTrigger(
+                    scope: .device,
+                    deviceVid: uwuVid,
+                    devicePid: nil,
+                    deviceName: "Wooting UwU",
+                    key: "x",
+                    modifiers: [],
+                    gesture: .singleTap
+                ),
+                action: .serviceCall(serviceId: "mux", action: "session_next", arguments: [:])
+            ),
+            MacroBinding(
+                id: "uwu_right_enter",
+                name: "Enter",
+                enabled: true,
+                trigger: KeybindTrigger(
+                    scope: .device,
+                    deviceVid: uwuVid,
+                    devicePid: nil,
+                    deviceName: "Wooting UwU",
+                    key: "c",
+                    modifiers: [],
+                    gesture: .singleTap
+                ),
+                action: .sendKeystroke(key: "return", modifiers: [])
+            ),
+            MacroBinding(
+                id: "uwu_bottom_left_ticket",
+                name: "ticket",
+                enabled: true,
+                trigger: KeybindTrigger(
+                    scope: .device,
+                    deviceVid: uwuVid,
+                    devicePid: nil,
+                    deviceName: "Wooting UwU",
+                    key: "f13",
+                    modifiers: [],
+                    gesture: .singleTap
+                ),
+                action: .observeOnly(label: "ticket")
+            ),
+        ]
+    }
 
     /// Default hardware `K1`/`K2`/`K3` macro bindings routed over `owod` `service.call`.
     public static func defaultBaseBindings() -> [MacroBinding] {
@@ -773,7 +886,12 @@ public final class MacroDispatcher: @unchecked Sendable {
                     inputSchema: [
                         "type": .string("object"),
                         "additionalProperties": .bool(false),
-                        "properties": .object([:]),
+                        "properties": .object([
+                            "tab": .object([
+                                "type": .string("string"),
+                                "enum": .array([.string("macros"), .string("keypad"), .string("settings")]),
+                            ])
+                        ]),
                     ],
                     outputSchema: [
                         "type": .string("object"),
@@ -937,7 +1055,13 @@ public final class MacroDispatcher: @unchecked Sendable {
             ]
 
         case "panel_open":
-            let opened = onPanelOpen?() ?? false
+            let requestedTab = arguments["tab"]?.stringValue
+            let opened: Bool
+            if let tabHook = onPanelOpenTab {
+                opened = tabHook(requestedTab)
+            } else {
+                opened = onPanelOpen?() ?? false
+            }
             return ["opened": .bool(opened)]
 
         case "panel_close":
@@ -1137,6 +1261,11 @@ public final class MacroDispatcher: @unchecked Sendable {
             return []
         }
 
+        // Paused state suppresses normal macro dispatch while leaving capture usable.
+        if isPaused {
+            return []
+        }
+
         var dispatchErrors: [(MacroBinding, Error)] = []
         var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
         defer {
@@ -1321,8 +1450,8 @@ public final class MacroDispatcher: @unchecked Sendable {
                 errors.append((binding, error))
             }
 
-        case .shellCommand, .clipboardText:
-            // Defer shell/clipboard work until after lock release so hot dispatch stays < 150 us.
+        case .shellCommand, .clipboardText, .sendKeystroke:
+            // Defer shell/clipboard/keystroke work until after lock release so hot dispatch stays < 150 us.
             asyncActions.append((binding, binding.action))
             controlDispatched = true
 
@@ -1401,6 +1530,12 @@ public final class MacroDispatcher: @unchecked Sendable {
                 }
             case .clipboardText(let text, let autoPaste):
                 actionExecutor.executeClipboardText(text: text, autoPaste: autoPaste) { result in
+                    if case .failure(let err) = result {
+                        errHandler?(binding, err)
+                    }
+                }
+            case .sendKeystroke(let key, let modifiers):
+                actionExecutor.executeKeystroke(key: key, modifiers: modifiers) { result in
                     if case .failure(let err) = result {
                         errHandler?(binding, err)
                     }

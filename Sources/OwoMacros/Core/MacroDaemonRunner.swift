@@ -3,6 +3,198 @@ import Darwin
 import Foundation
 import OwoCtlSwift
 
+/// Parse errors raised by `MacrosCLIOptions.parse(_:)`.
+public enum MacrosCLIParseError: Error, Sendable, Equatable, CustomStringConvertible {
+    case missingValue(String)
+    case unknownArguments([String])
+
+    public var description: String {
+        switch self {
+        case .missingValue(let flag):
+            return "\(flag) requires a value"
+        case .unknownArguments(let args):
+            return "unknown arguments: \(args.joined(separator: " "))"
+        }
+    }
+}
+
+/// Parsed CLI mode for `owo-macrosd` supporting `.app/Contents/MacOS/` auto-`--window`
+/// and macOS LaunchServices `-psn_*` filtering while staying 100% backwards-compatible.
+public enum MacrosCLIOptions: Sendable, Equatable {
+    case help
+    case validateManifest(path: String)
+    case doctor
+    case selfCheck
+    case headless(socketArg: String?, once: Bool)
+    case window(socketArg: String?)
+
+    public static func parse(_ arguments: [String]) throws -> MacrosCLIOptions {
+        let executablePath = arguments.first ?? ""
+        let launchedFromAppBundle = executablePath.contains(".app/Contents/MacOS/")
+        let args = arguments.dropFirst().filter { !$0.hasPrefix("-psn_") }
+
+        if args.contains("--help") || args.contains("-h") {
+            return .help
+        }
+
+        if let idx = args.firstIndex(of: "--validate-manifest") {
+            guard idx + 1 < args.count else {
+                throw MacrosCLIParseError.missingValue("--validate-manifest")
+            }
+            return .validateManifest(path: args[idx + 1])
+        }
+        if args.contains("--doctor") {
+            return .doctor
+        }
+        if args.contains("--self-check") {
+            return .selfCheck
+        }
+
+        var socketArg: String?
+        var explicitWindow = false
+        var explicitHeadless = false
+        var once = false
+        var unknown: [String] = []
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--window":
+                explicitWindow = true
+                i += 1
+            case "--headless":
+                explicitHeadless = true
+                i += 1
+            case "--once":
+                once = true
+                i += 1
+            case "--socket":
+                guard i + 1 < args.count else {
+                    throw MacrosCLIParseError.missingValue("--socket")
+                }
+                socketArg = args[i + 1]
+                i += 2
+            default:
+                unknown.append(arg)
+                i += 1
+            }
+        }
+
+        if !unknown.isEmpty {
+            throw MacrosCLIParseError.unknownArguments(unknown)
+        }
+
+        if explicitWindow {
+            return .window(socketArg: socketArg)
+        }
+        if explicitHeadless || once {
+            return .headless(socketArg: socketArg, once: once)
+        }
+        if launchedFromAppBundle {
+            return .window(socketArg: socketArg)
+        }
+        if let socketArg {
+            return .headless(socketArg: socketArg, once: false)
+        }
+        return .help
+    }
+}
+
+/// Thread-safe bridge connecting the background `MacroDaemonRunner` poll loop to an optional UI host
+/// without ever touching `OwoCtlClient` off the daemon thread or calling `MainActor.assumeIsolated`
+/// from background threads.
+public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingConfigUpdates: [String: JSONValue] = [:]
+    private var _latestConfig: MacroLKGConfig = .default
+    private var _isSyncedToOwod: Bool = false
+
+    public var onBindingsChanged: (@Sendable ([MacroBinding]) -> Void)?
+    public var onDevicesChanged: (@Sendable ([HidDeviceInfo]) -> Void)?
+    public var onInputObserved: (@Sendable (UnifiedInputEvent) -> Void)?
+    public var onConnectionChanged: (@Sendable (Bool) -> Void)?
+    public var onConfigUpdated: (@Sendable (MacroLKGConfig) -> Void)?
+
+    public init() {}
+
+    public var latestConfig: MacroLKGConfig {
+        lock.lock()
+        defer { lock.unlock() }
+        return _latestConfig
+    }
+
+    public var isSyncedToOwod: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isSyncedToOwod
+    }
+
+    /// Applies a local setting change immediately to `dispatcher`, `hidSource`, and `vault` (`0600` LKG),
+    /// and queues `config.set` for the daemon loop to push to `owod` when connected.
+    public func applyLocalSetting(
+        key: String,
+        value: JSONValue,
+        vault: MacroVault?,
+        dispatcher: MacroDispatcher?,
+        hidSource: HidKeypadSource?
+    ) throws -> MacroLKGConfig {
+        lock.lock()
+        let base = _latestConfig
+        lock.unlock()
+
+        let updated = try base.updating(key: key, value: value, markStandaloneDirty: true)
+        if let vault {
+            try vault.saveLKGConfig(updated)
+        }
+        dispatcher?.updateTimingConfig(updated.timingConfig)
+        hidSource?.setSeizeWootingUwU(updated.seizeWootingUwU)
+
+        lock.lock()
+        _latestConfig = updated
+        pendingConfigUpdates[key] = value
+        let cb = onConfigUpdated
+        lock.unlock()
+        cb?(updated)
+        return updated
+    }
+
+    func recordConfigFromDaemon(_ config: MacroLKGConfig) {
+        lock.lock()
+        _latestConfig = config
+        let cb = onConfigUpdated
+        lock.unlock()
+        cb?(config)
+    }
+
+    func recordConnectionChanged(_ connected: Bool) {
+        lock.lock()
+        _isSyncedToOwod = connected
+        let cb = onConnectionChanged
+        lock.unlock()
+        cb?(connected)
+    }
+
+    func drainPendingConfigEntries() -> [ConfigSetEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pendingConfigUpdates.isEmpty else { return [] }
+        let entries = pendingConfigUpdates.keys.sorted().compactMap { key in
+            pendingConfigUpdates[key].map { ConfigSetEntry(key: key, value: $0) }
+        }
+        pendingConfigUpdates.removeAll()
+        return entries
+    }
+
+    func requeuePendingConfigEntries(_ entries: [ConfigSetEntry]) {
+        lock.lock()
+        for entry in entries where pendingConfigUpdates[entry.key] == nil {
+            pendingConfigUpdates[entry.key] = entry.value
+        }
+        lock.unlock()
+    }
+}
+
 private struct HotkeySourceBox: @unchecked Sendable {
     let source: GlobalHotkeySource
     init(_ source: GlobalHotkeySource) { self.source = source }
@@ -400,8 +592,11 @@ public enum MacroDaemonRunner {
         standaloneFallback: Bool = false,
         reconnectOnDisconnect: Bool = false,
         syncConfigOnConnect: Bool = false,
+        seedWootingDefaultsIfMissing: Bool = false,
         onPanelOpen: MacroDispatcher.PanelHook? = nil,
+        onPanelOpenTab: MacroDispatcher.PanelOpenTabHook? = nil,
         onPanelClose: MacroDispatcher.PanelHook? = nil,
+        runtimeBridge: MacroDaemonRuntimeBridge? = nil,
         shouldContinue: (@Sendable () -> Bool)? = nil,
         onDispatcherReady: (@Sendable (MacroDispatcher) -> Void)? = nil,
         onError: ErrorLogger? = nil
@@ -411,12 +606,17 @@ public enum MacroDaemonRunner {
         }
 
         // Load persisted vault state (fail closed on symlink / permission tampering).
+        // When `macros.json` does not exist yet in a vault-backed run, seed the default 5-binding Wooting UwU layout.
         let initialLKG: MacroLKGConfig
         let initialBindings: [MacroBinding]
         do {
             if let vault {
                 initialLKG = try vault.loadLKGConfig() ?? .default
-                initialBindings = try vault.loadBindings() ?? baseBindings
+                if seedWootingDefaultsIfMissing {
+                    initialBindings = try vault.loadOrSeedDefaultBindings()
+                } else {
+                    initialBindings = try vault.loadBindings() ?? baseBindings
+                }
             } else {
                 initialLKG = .default
                 initialBindings = baseBindings
@@ -485,6 +685,7 @@ public enum MacroDaemonRunner {
                 logError("dispatch_error", error, ["binding_id": .string(binding.id)])
             }
         )
+        dispatcher.onPanelOpenTab = onPanelOpenTab
 
         let hotkeyBox = HotkeySourceBox(hotkeySource)
         dispatcher.devicesProvider = { [hidSource] in
@@ -496,13 +697,15 @@ public enum MacroDaemonRunner {
                 inputMonitoring: hidSource?.isInputMonitoringTrusted() ?? hotkeyBox.source.isInputMonitoringTrusted()
             )
         }
-        dispatcher.onBindingsChanged = { [hotkeyBox, weak dispatcher] _ in
+        dispatcher.onBindingsChanged = { [hotkeyBox, weak dispatcher, runtimeBridge] updated in
             if let shortcuts = dispatcher?.globalSwallowedShortcuts() {
                 hotkeyBox.source.updateSwallowedShortcuts(shortcuts)
             }
+            runtimeBridge?.onBindingsChanged?(updated)
         }
         hotkeySource.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
         hidSource?.setSeizeWootingUwU(initialLKG.seizeWootingUwU)
+        runtimeBridge?.recordConfigFromDaemon(initialLKG)
 
         // Attempt initial connection to `owod.sock`.
         do {
@@ -537,14 +740,16 @@ public enum MacroDaemonRunner {
             }
 
             if syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty {
-                _ = try syncConfigWithOwod(
+                let synced = try syncConfigWithOwod(
                     client: session.client,
                     vault: vault,
                     dispatcher: dispatcher,
                     hidSource: hidSource,
                     logError: logError
                 )
+                runtimeBridge?.recordConfigFromDaemon(synced)
             }
+            runtimeBridge?.recordConnectionChanged(true)
 
             if once {
                 printJSON([
@@ -559,6 +764,7 @@ public enum MacroDaemonRunner {
         } catch let err as OwoCtlError {
             if !once && standaloneFallback && !isSecurityError(err) {
                 startedInStandalone = true
+                runtimeBridge?.recordConnectionChanged(false)
                 logError("standalone_fallback", err, [:])
                 let delayMs = reconnectMachine.onError(err) ?? 0
                 nextReconnectAtMs = clock.nowMs() &+ delayMs
@@ -588,17 +794,23 @@ public enum MacroDaemonRunner {
             hotkeySource: hotkeySource,
             hidSource: hidSource,
             onEvent: { event in inputQueue.push(event) },
-            onDevicesChanged: { _ in },
+            onDevicesChanged: { devices in
+                runtimeBridge?.onDevicesChanged?(devices)
+            },
             onError: logError
         )
         inputLoop.start()
         defer { inputLoop.stop() }
+        if let hidSource {
+            runtimeBridge?.onDevicesChanged?(hidSource.connectedDevices())
+        }
 
         onDispatcherReady?(dispatcher)
 
         let pollIntervalMs: Int32 = 15
         while shouldContinue?() ?? true {
             for inputEvent in inputQueue.drain() {
+                runtimeBridge?.onInputObserved?(inputEvent)
                 do {
                     if inputEvent.source == .hidKeypad {
                         _ = try dispatcher.handleHidKeypadEvent(inputEvent)
@@ -614,6 +826,24 @@ public enum MacroDaemonRunner {
                 _ = try dispatcher.tick()
             } catch {
                 logError("tick_error", error, [:])
+            }
+
+            // Flush any queued UI settings changes to `owod` on the daemon loop thread.
+            if let client = activeClient, let bridge = runtimeBridge {
+                let entries = bridge.drainPendingConfigEntries()
+                if !entries.isEmpty {
+                    do {
+                        _ = try client.setConfig(ConfigSetParams(entries: entries, clientId: client.clientId))
+                        let cleaned = bridge.latestConfig.clearingStandaloneDirtyKeys()
+                        if let vault {
+                            try? vault.saveLKGConfig(cleaned)
+                        }
+                        bridge.recordConfigFromDaemon(cleaned)
+                    } catch {
+                        bridge.requeuePendingConfigEntries(entries)
+                        logError("config_push_error", error, [:])
+                    }
+                }
             }
 
             // Standalone mode: sleep 15 ms and attempt background `ReconnectMachine` promotion.
@@ -642,13 +872,15 @@ public enum MacroDaemonRunner {
                             try? layerManager.applyStateEntry(entry)
                         }
 
-                        _ = try syncConfigWithOwod(
+                        let synced = try syncConfigWithOwod(
                             client: session.client,
                             vault: vault,
                             dispatcher: dispatcher,
                             hidSource: hidSource,
                             logError: logError
                         )
+                        runtimeBridge?.recordConfigFromDaemon(synced)
+                        runtimeBridge?.recordConnectionChanged(true)
                         continue
                     } catch let err as OwoCtlError {
                         if let delayMs = reconnectMachine.onError(err) {
@@ -674,6 +906,7 @@ public enum MacroDaemonRunner {
                     client.close()
                     activeClient = nil
                     switchableSink.replace(with: StandaloneControlPlaneSink())
+                    runtimeBridge?.recordConnectionChanged(false)
                     let delayMs = reconnectMachine.onFailure()
                     nextReconnectAtMs = clock.nowMs() &+ delayMs
                     continue
@@ -695,6 +928,7 @@ public enum MacroDaemonRunner {
                         client.close()
                         activeClient = nil
                         switchableSink.replace(with: StandaloneControlPlaneSink())
+                        runtimeBridge?.recordConnectionChanged(false)
                         let delayMs = reconnectMachine.onFailure()
                         nextReconnectAtMs = clock.nowMs() &+ delayMs
                         continue
@@ -730,6 +964,7 @@ public enum MacroDaemonRunner {
                             defaultLayersById: defaultLayersById,
                             discoveredLayerIds: &discoveredLayerIds,
                             cachedState: cachedState,
+                            runtimeBridge: runtimeBridge,
                             logError: logError
                         )
                     } catch {
@@ -738,6 +973,7 @@ public enum MacroDaemonRunner {
                             client.close()
                             activeClient = nil
                             switchableSink.replace(with: StandaloneControlPlaneSink())
+                            runtimeBridge?.recordConnectionChanged(false)
                             let delayMs = reconnectMachine.onFailure()
                             nextReconnectAtMs = clock.nowMs() &+ delayMs
                             continue
@@ -760,6 +996,7 @@ public enum MacroDaemonRunner {
                         defaultLayersById: defaultLayersById,
                         discoveredLayerIds: &discoveredLayerIds,
                         cachedState: cachedState,
+                        runtimeBridge: runtimeBridge,
                         logError: logError
                     )
                 } catch {
@@ -768,6 +1005,7 @@ public enum MacroDaemonRunner {
                         client.close()
                         activeClient = nil
                         switchableSink.replace(with: StandaloneControlPlaneSink())
+                        runtimeBridge?.recordConnectionChanged(false)
                         let delayMs = reconnectMachine.onFailure()
                         nextReconnectAtMs = clock.nowMs() &+ delayMs
                         continue
@@ -852,6 +1090,7 @@ public enum MacroDaemonRunner {
         defaultLayersById: [String: RegisteredMacroLayer],
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
+        runtimeBridge: MacroDaemonRuntimeBridge?,
         logError: ErrorLogger
     ) throws {
         if let originClientId, let mine = client.clientId, originClientId == mine {
@@ -874,13 +1113,14 @@ public enum MacroDaemonRunner {
                 || key == MacroLKGConfig.seizeWootingUwUKey
         }
         if hasMacrosTimingChange {
-            _ = try syncConfigWithOwod(
+            let synced = try syncConfigWithOwod(
                 client: client,
                 vault: vault,
                 dispatcher: dispatcher,
                 hidSource: hidSource,
                 logError: logError
             )
+            runtimeBridge?.recordConfigFromDaemon(synced)
         }
     }
 

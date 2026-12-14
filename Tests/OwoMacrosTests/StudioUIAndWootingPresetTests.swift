@@ -1,0 +1,512 @@
+import AppKit
+import Darwin
+import Foundation
+import XCTest
+@testable import OwoCtlSwift
+@testable import OwoMacros
+@testable import OwoMacrosUI
+
+private final class PresetSpySink: ControlPlaneSink, @unchecked Sendable {
+    let clientId: String? = "cli_studio_test"
+    private let lock = NSLock()
+    var calls: [ServiceCallParams] = []
+    var logs: [LogEmitParams] = []
+
+    func emitObservationLog(_ params: LogEmitParams) throws {
+        lock.lock()
+        logs.append(params)
+        lock.unlock()
+    }
+
+    func invokeServiceCall(_ params: ServiceCallParams) throws -> [String: JSONValue] {
+        lock.lock()
+        calls.append(params)
+        lock.unlock()
+        return ["ok": .bool(true)]
+    }
+
+    func snapshot() -> ([ServiceCallParams], [LogEmitParams]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (calls, logs)
+    }
+}
+
+private final class MockKeystrokeActionExecutor: MacroActionExecutor, @unchecked Sendable {
+    private let lock = NSLock()
+    var keystrokes: [(key: String, modifiers: [String])] = []
+    var shells: [(command: String, args: [String], cwd: String?)] = []
+    var clipboards: [(text: String, autoPaste: Bool)] = []
+    var onKeystroke: (@Sendable () -> Void)?
+
+    func executeShellCommand(
+        command: String,
+        args: [String],
+        cwd: String?,
+        completion: @escaping @Sendable (Result<Int32, Error>) -> Void
+    ) {
+        lock.lock()
+        shells.append((command, args, cwd))
+        lock.unlock()
+        completion(.success(0))
+    }
+
+    func executeClipboardText(
+        text: String,
+        autoPaste: Bool,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        lock.lock()
+        clipboards.append((text, autoPaste))
+        lock.unlock()
+        completion(.success(()))
+    }
+
+    func executeKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        lock.lock()
+        keystrokes.append((key, modifiers))
+        let cb = onKeystroke
+        lock.unlock()
+        cb?()
+        completion(.success(()))
+    }
+
+    func snapshotKeystrokes() -> [(key: String, modifiers: [String])] {
+        lock.lock()
+        defer { lock.unlock() }
+        return keystrokes
+    }
+}
+
+final class StudioUIAndWootingPresetTests: XCTestCase {
+    private func makeTempDir(prefix: String) throws -> URL {
+        let dir = URL(fileURLWithPath: "/private/tmp/\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    // MARK: - 1. Default Wooting UwU Preset Seeding & Non-Overwrite
+
+    func testDefaultWootingUwUPresetSeedingAndNonOverwrite() throws {
+        let root = try makeTempDir(prefix: "owo-uwu-preset")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
+        XCTAssertNil(try vault.loadBindings())
+
+        let seeded = try vault.loadOrSeedDefaultBindings()
+        XCTAssertEqual(seeded.count, 5, "Default Wooting UwU preset must seed exactly 5 bindings")
+        XCTAssertEqual(
+            seeded.map(\.id),
+            [
+                "uwu_left_speak_tap",
+                "uwu_left_speak_double",
+                "uwu_middle_session_next",
+                "uwu_right_enter",
+                "uwu_bottom_left_ticket",
+            ]
+        )
+
+        // 1. OwO Speak (Tap)
+        XCTAssertEqual(seeded[0].name, "OwO Speak (Tap)")
+        XCTAssertEqual(seeded[0].trigger?.scope, .device)
+        XCTAssertEqual(seeded[0].trigger?.deviceVid, HidDeviceInfo.wootingVendorId)
+        XCTAssertEqual(seeded[0].key, "z")
+        XCTAssertEqual(seeded[0].gesture, .singleTap)
+        XCTAssertEqual(seeded[0].action, .serviceCall(serviceId: "speak", action: "dictation_toggle", arguments: [:]))
+
+        // 2. OwO Speak (Dictate)
+        XCTAssertEqual(seeded[1].name, "OwO Speak (Dictate)")
+        XCTAssertEqual(seeded[1].trigger?.scope, .device)
+        XCTAssertEqual(seeded[1].trigger?.deviceVid, HidDeviceInfo.wootingVendorId)
+        XCTAssertEqual(seeded[1].key, "z")
+        XCTAssertEqual(seeded[1].gesture, .doubleTap)
+        XCTAssertEqual(seeded[1].action, .serviceCall(serviceId: "speak", action: "dictation_start", arguments: [:]))
+
+        // 3. Next Mux Session
+        XCTAssertEqual(seeded[2].name, "Next Mux Session")
+        XCTAssertEqual(seeded[2].trigger?.scope, .device)
+        XCTAssertEqual(seeded[2].trigger?.deviceVid, HidDeviceInfo.wootingVendorId)
+        XCTAssertEqual(seeded[2].key, "x")
+        XCTAssertEqual(seeded[2].gesture, .singleTap)
+        XCTAssertEqual(seeded[2].action, .serviceCall(serviceId: "mux", action: "session_next", arguments: [:]))
+
+        // 4. Enter
+        XCTAssertEqual(seeded[3].name, "Enter")
+        XCTAssertEqual(seeded[3].trigger?.scope, .device)
+        XCTAssertEqual(seeded[3].trigger?.deviceVid, HidDeviceInfo.wootingVendorId)
+        XCTAssertEqual(seeded[3].key, "c")
+        XCTAssertEqual(seeded[3].gesture, .singleTap)
+        XCTAssertEqual(seeded[3].action, .sendKeystroke(key: "return", modifiers: []))
+
+        // 5. ticket placeholder
+        XCTAssertEqual(seeded[4].name, "ticket")
+        XCTAssertEqual(seeded[4].trigger?.scope, .device)
+        XCTAssertEqual(seeded[4].trigger?.deviceVid, HidDeviceInfo.wootingVendorId)
+        XCTAssertEqual(seeded[4].key, "f13")
+        XCTAssertEqual(seeded[4].gesture, .singleTap)
+        XCTAssertEqual(seeded[4].action, .observeOnly(label: "ticket"))
+
+        // Persisted to macros.json with 0600 permissions.
+        var st = stat()
+        XCTAssertEqual(Darwin.lstat(vault.macrosFileURL.path, &st), 0)
+        XCTAssertEqual(UInt32(st.st_mode) & 0o777, 0o600)
+
+        // When user already has saved macros (even a single custom binding), seeding MUST NOT overwrite.
+        let custom = MacroBinding(
+            id: "user_custom",
+            name: "Custom",
+            enabled: true,
+            trigger: KeybindTrigger(scope: .global, key: "f14", modifiers: ["cmd"], gesture: .singleTap),
+            action: .observeOnly(label: "custom")
+        )
+        try vault.saveBindings([custom])
+        let reloaded = try vault.loadOrSeedDefaultBindings()
+        XCTAssertEqual(reloaded, [custom])
+
+        // Even an explicitly empty user list must not be overwritten.
+        try vault.saveBindings([])
+        XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), [])
+    }
+
+    // MARK: - 2. .sendKeystroke Action Codable & Dispatch via Mock Executor
+
+    func testSendKeystrokeActionCodableAndDispatch() throws {
+        let action = MacroAction.sendKeystroke(key: "return", modifiers: ["cmd", "shift"])
+        let encoded = try JSONEncoder().encode(action)
+        let decoded = try JSONDecoder().decode(MacroAction.self, from: encoded)
+        XCTAssertEqual(decoded, action)
+
+        let clock = ManualClock(initialMs: 1_000)
+        let sink = PresetSpySink()
+        let executor = MockKeystrokeActionExecutor()
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            baseBindings: MacroDispatcher.defaultWootingUwUBindings(),
+            sink: sink,
+            actionExecutor: executor
+        )
+
+        // Main keyboard "c" MUST NOT fire device-scoped Wooting UwU Enter binding.
+        _ = try dispatcher.handleGlobalHotkey(UnifiedInputEvent(
+            source: .globalHotkey,
+            key: "c",
+            phase: .down,
+            timestampMs: 1_000
+        ))
+        _ = try dispatcher.handleGlobalHotkey(UnifiedInputEvent(
+            source: .globalHotkey,
+            key: "c",
+            phase: .up,
+            timestampMs: 1_020
+        ))
+        clock.advance(ms: 400)
+        _ = try dispatcher.tick()
+        XCTAssertTrue(executor.snapshotKeystrokes().isEmpty)
+
+        // Wooting UwU "c" singleTap fires .sendKeystroke(key: "return", modifiers: []).
+        let keystrokeExpectation = expectation(description: "sendKeystroke executed via mock executor")
+        executor.onKeystroke = { keystrokeExpectation.fulfill() }
+
+        let t0 = clock.nowMs()
+        _ = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
+            source: .hidKeypad,
+            key: "c",
+            phase: .down,
+            timestampMs: t0,
+            deviceVid: HidDeviceInfo.wootingVendorId,
+            devicePid: 0x1510,
+            deviceName: "UwU"
+        ))
+        _ = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
+            source: .hidKeypad,
+            key: "c",
+            phase: .up,
+            timestampMs: t0 + 20,
+            deviceVid: HidDeviceInfo.wootingVendorId,
+            devicePid: 0x1510,
+            deviceName: "UwU"
+        ))
+        clock.advance(ms: 400)
+        let outcomes = try dispatcher.tick()
+        wait(for: [keystrokeExpectation], timeout: 2.0)
+
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertEqual(outcomes[0].bindingId, "uwu_right_enter")
+        XCTAssertTrue(outcomes[0].controlCallDispatched)
+        XCTAssertTrue(outcomes[0].observationEmitted)
+
+        let strokes = executor.snapshotKeystrokes()
+        XCTAssertEqual(strokes.count, 1)
+        XCTAssertEqual(strokes[0].key, "return")
+        XCTAssertEqual(strokes[0].modifiers, [])
+
+        // SystemMacroActionExecutor fails closed when Accessibility is denied.
+        let deniedExecutor = SystemMacroActionExecutor(accessibilityChecker: { false })
+        let deniedExp = expectation(description: "fail closed without accessibility")
+        deniedExecutor.executeKeystroke(key: "return", modifiers: []) { result in
+            if case .failure(let err) = result {
+                XCTAssertEqual(err as? GlobalHotkeyError, .accessibilityPermissionDenied)
+            } else {
+                XCTFail("Expected accessibilityPermissionDenied")
+            }
+            deniedExp.fulfill()
+        }
+        wait(for: [deniedExp], timeout: 2.0)
+    }
+
+    // MARK: - 3. Studio ViewModel, WindowController & RPC panel_open/panel_close
+
+    @MainActor
+    func testStudioViewModelTabOrderPinCrudPauseAndPanelRpc() async throws {
+        let root = try makeTempDir(prefix: "owo-studio-vm")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
+        let seeded = try vault.loadOrSeedDefaultBindings()
+        let clock = ManualClock(initialMs: 5_000)
+        let sink = PresetSpySink()
+        let executor = MockKeystrokeActionExecutor()
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            baseBindings: seeded,
+            sink: sink,
+            actionExecutor: executor,
+            vault: vault
+        )
+
+        var copiedStrings: [String] = []
+        var updatedSettings: [(String, JSONValue)] = []
+        let vm = MacrosStudioViewModel(
+            dispatcher: dispatcher,
+            vault: vault,
+            initialConfig: .default,
+            copyToClipboard: { text in
+                copiedStrings.append(text)
+                return true
+            },
+            onUpdateSetting: { key, value in
+                updatedSettings.append((key, value))
+                return try MacroLKGConfig.default.updating(key: key, value: value, markStandaloneDirty: true)
+            },
+            onOpenSystemSettings: { _ in },
+            onRevealVault: { _ in }
+        )
+
+        // Exact 3-tab navigation order.
+        XCTAssertEqual(MacrosStudioViewModel.navigationOrder.map(\.rawValue), ["macros", "keypad", "settings"])
+
+        // Pin toggle flips .normal <-> .floating on both VM and WindowController.
+        let windowController = MacrosStudioWindowController(viewModel: vm)
+        XCTAssertEqual(windowController.windowFrame.size, NSSize(width: 660, height: 462))
+        XCTAssertEqual(windowController.layout.leftRail.width, 172)
+        XCTAssertEqual(vm.windowLevel, .normal)
+        XCTAssertEqual(windowController.togglePin(), .floating)
+        XCTAssertEqual(windowController.windowLevel, .floating)
+        XCTAssertEqual(windowController.togglePin(), .normal)
+        XCTAssertEqual(windowController.windowLevel, .normal)
+
+        // Add Macro.
+        let added = vm.addMacro(
+            name: "Quick Tab",
+            trigger: KeybindTrigger(scope: .global, key: "f15", modifiers: ["cmd"], gesture: .singleTap),
+            gesture: .singleTap,
+            actionKind: .keystroke,
+            actionTarget: "tab"
+        )
+        XCTAssertNotNil(added)
+        XCTAssertEqual(vm.bindings.count, 6)
+        XCTAssertEqual(try vault.loadBindings()?.count, 6)
+
+        // Record Keybind onto an existing macro.
+        vm.beginRecording(forBindingId: "uwu_bottom_left_ticket")
+        XCTAssertTrue(vm.isRecording)
+        XCTAssertTrue(dispatcher.captureController.isCapturing)
+        _ = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
+            source: .hidKeypad,
+            key: "f16",
+            phase: .down,
+            timestampMs: 5_100,
+            deviceVid: HidDeviceInfo.wootingVendorId,
+            devicePid: 0x1510,
+            deviceName: "Wooting UwU"
+        ))
+        vm.syncCaptureCompletionIfNeeded()
+        XCTAssertFalse(vm.isRecording)
+        XCTAssertEqual(vm.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f16")
+
+        // Run Macro.
+        XCTAssertTrue(vm.runMacro(id: "uwu_right_enter"))
+        XCTAssertEqual(executor.snapshotKeystrokes().last?.key, "return")
+
+        // Copy Macro.
+        XCTAssertTrue(vm.copyMacro(id: "uwu_right_enter"))
+        XCTAssertEqual(copiedStrings.count, 1)
+        XCTAssertTrue(copiedStrings[0].contains("Enter"))
+
+        // Delete Macro.
+        if let addedId = added?.id {
+            XCTAssertTrue(vm.deleteMacro(id: addedId))
+            XCTAssertEqual(vm.bindings.count, 5)
+        }
+
+        // Pause / Resume suppresses normal input dispatch while leaving capture usable.
+        vm.togglePaused()
+        XCTAssertTrue(vm.isPaused)
+        XCTAssertTrue(dispatcher.isPaused)
+        let pausedOutcomes = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
+            source: .hidKeypad,
+            key: "z",
+            phase: .down,
+            timestampMs: 5_200,
+            deviceVid: HidDeviceInfo.wootingVendorId,
+            devicePid: 0x1510,
+            deviceName: "UwU"
+        ))
+        XCTAssertTrue(pausedOutcomes.isEmpty)
+        vm.togglePaused()
+        XCTAssertFalse(vm.isPaused)
+        XCTAssertFalse(dispatcher.isPaused)
+
+        // Reset Wooting UwU Defaults restores exact 5 defaults (including f13 on ticket).
+        XCTAssertTrue(vm.resetWootingUwUDefaults())
+        XCTAssertEqual(vm.bindings.count, 5)
+        XCTAssertEqual(vm.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f13")
+
+        // Settings update syncs through callback.
+        XCTAssertTrue(vm.updateSetting(key: MacroLKGConfig.seizeWootingUwUKey, value: .bool(true)))
+        XCTAssertEqual(updatedSettings.last?.0, MacroLKGConfig.seizeWootingUwUKey)
+        XCTAssertTrue(vm.config.seizeWootingUwU)
+
+        // Wire macros.panel_open / macros.panel_close RPCs via Task { @MainActor in ... } (never assumeIsolated).
+        final class PanelRpcSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            var openedTabs: [MacrosPanelTab?] = []
+            var closeCount = 0
+            func recordOpen(_ tab: MacrosPanelTab?) { lock.lock(); openedTabs.append(tab); lock.unlock() }
+            func recordClose() { lock.lock(); closeCount += 1; lock.unlock() }
+            func snapshot() -> ([MacrosPanelTab?], Int) { lock.lock(); defer { lock.unlock() }; return (openedTabs, closeCount) }
+        }
+        let spy = PanelRpcSpy()
+        dispatcher.onPanelOpenTab = { rawTab in
+            let parsed = MacrosPanelTab.parse(rawTab)
+            spy.recordOpen(parsed)
+            Task { @MainActor in
+                windowController.open(tab: parsed, activateApp: false)
+            }
+            return true
+        }
+        dispatcher.onPanelClose = {
+            spy.recordClose()
+            Task { @MainActor in
+                windowController.close()
+            }
+            return true
+        }
+
+        let openKeypad = try dispatcher.handleServiceCall(action: "panel_open", arguments: ["tab": .string("keypad")])
+        await Task.yield()
+        XCTAssertEqual(openKeypad["opened"], .bool(true))
+        XCTAssertEqual(vm.selectedTab, .keypad)
+        XCTAssertTrue(windowController.isVisible)
+
+        let openSettings = try dispatcher.handleServiceCall(action: "panel_open", arguments: ["tab": .string("settings")])
+        await Task.yield()
+        XCTAssertEqual(openSettings["opened"], .bool(true))
+        XCTAssertEqual(vm.selectedTab, .settings)
+        XCTAssertEqual(spy.snapshot().0, [.keypad, .settings])
+
+        let closeRes = try dispatcher.handleServiceCall(action: "panel_close", arguments: [:])
+        await Task.yield()
+        XCTAssertEqual(closeRes["closed"], .bool(true))
+        XCTAssertEqual(spy.snapshot().1, 1)
+        XCTAssertFalse(windowController.isVisible)
+    }
+
+    // MARK: - 4. StatusItemController Glyph & Minimal 3-Item Menu
+
+    @MainActor
+    func testStatusItemControllerGlyphAndThreeItemMenu() {
+        var toggleCalls = 0
+        let controller = MacrosStatusItemController(
+            installStatusItem: false,
+            onToggleStudioWindow: { toggleCalls += 1 }
+        )
+
+        XCTAssertEqual(controller.currentGlyphImage.size, NSSize(width: 16, height: 16))
+        XCTAssertTrue(controller.currentGlyphImage.isTemplate, "Idle status item glyph must be monochrome template")
+
+        // Left-click toggles Studio Window.
+        controller.triggerLeftClick()
+        XCTAssertEqual(toggleCalls, 1)
+
+        // Right-click menu has strictly 3 items.
+        let menu = controller.buildMenu()
+        XCTAssertEqual(menu.items.map(\.title), ["Open OwO Macros", "Pause Macros", "Quit"])
+
+        // Paused state updates item title to Resume Macros.
+        controller.apply(isPaused: true, isRecording: false, wootingConnected: false)
+        XCTAssertEqual(controller.buildMenu().items.map(\.title), ["Open OwO Macros", "Resume Macros", "Quit"])
+
+        // Recording or Wooting connected shows status indicator dot (non-template 16x16 glyph).
+        controller.apply(isPaused: false, isRecording: true, wootingConnected: false)
+        XCTAssertEqual(controller.currentGlyphImage.size, NSSize(width: 16, height: 16))
+        XCTAssertFalse(controller.currentGlyphImage.isTemplate)
+
+        controller.apply(isPaused: false, isRecording: false, wootingConnected: true)
+        XCTAssertEqual(controller.currentGlyphImage.size, NSSize(width: 16, height: 16))
+        XCTAssertFalse(controller.currentGlyphImage.isTemplate)
+    }
+
+    // MARK: - 5. CLI Parsing (.app Auto-Window, -psn_*, Backwards Compatibility)
+
+    func testCLIOptionsAppBundleAutoWindowAndPsnFiltering() throws {
+        let appExe = "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd"
+        let cliExe = ".build/release/owo-macrosd"
+
+        // Launched from .app bundle with no args or LaunchServices -psn_* -> auto --window.
+        XCTAssertEqual(try MacrosCLIOptions.parse([appExe]), .window(socketArg: nil))
+        XCTAssertEqual(try MacrosCLIOptions.parse([appExe, "-psn_0_987654"]), .window(socketArg: nil))
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([appExe, "-psn_0_12345", "--socket", "/tmp/owod.sock"]),
+            .window(socketArg: "/tmp/owod.sock")
+        )
+
+        // Explicit --headless / --once / --self-check / --doctor / --validate-manifest inside .app still work.
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([appExe, "--headless", "--socket", "/tmp/owod.sock"]),
+            .headless(socketArg: "/tmp/owod.sock", once: false)
+        )
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([appExe, "--socket", "/tmp/owod.sock", "--once"]),
+            .headless(socketArg: "/tmp/owod.sock", once: true)
+        )
+        XCTAssertEqual(try MacrosCLIOptions.parse([appExe, "--self-check"]), .selfCheck)
+        XCTAssertEqual(try MacrosCLIOptions.parse([appExe, "--doctor"]), .doctor)
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([appExe, "--validate-manifest", "owo-component.json"]),
+            .validateManifest(path: "owo-component.json")
+        )
+
+        // Non-.app CLI invocations stay 100% backwards-compatible.
+        XCTAssertEqual(try MacrosCLIOptions.parse([cliExe]), .help)
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([cliExe, "--socket", "/tmp/owod.sock"]),
+            .headless(socketArg: "/tmp/owod.sock", once: false)
+        )
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([cliExe, "--socket", "/tmp/owod.sock", "--once"]),
+            .headless(socketArg: "/tmp/owod.sock", once: true)
+        )
+        XCTAssertEqual(try MacrosCLIOptions.parse([cliExe, "--window"]), .window(socketArg: nil))
+        XCTAssertEqual(
+            try MacrosCLIOptions.parse([cliExe, "--window", "--socket", "/tmp/owod.sock"]),
+            .window(socketArg: "/tmp/owod.sock")
+        )
+        XCTAssertEqual(try MacrosCLIOptions.parse([cliExe, "--headless"]), .headless(socketArg: nil, once: false))
+    }
+}

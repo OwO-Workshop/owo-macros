@@ -5,6 +5,8 @@ import OwoCtlSwift
 public enum MacroAction: Sendable, Equatable {
     /// Active low-latency Control path (`service.call`, `< 150 us` p99 target).
     case serviceCall(serviceId: String, action: String, arguments: [String: JSONValue])
+    /// Async synthetic keystroke synthesized via `CGEvent` when Accessibility is granted.
+    case sendKeystroke(key: String, modifiers: [String] = [])
     /// Async shell command executed off the hot dispatch path via `MacroActionExecutor`.
     case shellCommand(command: String, args: [String] = [], cwd: String? = nil)
     /// Async clipboard text write (with optional `Cmd+V` auto-paste when Accessibility trusted).
@@ -19,6 +21,8 @@ extension MacroAction: Codable {
         case serviceId = "service_id"
         case action
         case arguments
+        case key
+        case modifiers
         case command
         case args
         case cwd
@@ -36,6 +40,11 @@ extension MacroAction: Codable {
                 serviceId: try c.decode(String.self, forKey: .serviceId),
                 action: try c.decode(String.self, forKey: .action),
                 arguments: try c.decodeIfPresent([String: JSONValue].self, forKey: .arguments) ?? [:]
+            )
+        case "send_keystroke":
+            self = .sendKeystroke(
+                key: try c.decode(String.self, forKey: .key),
+                modifiers: try c.decodeIfPresent([String].self, forKey: .modifiers) ?? []
             )
         case "shell_command":
             self = .shellCommand(
@@ -63,6 +72,10 @@ extension MacroAction: Codable {
             try c.encode(serviceId, forKey: .serviceId)
             try c.encode(action, forKey: .action)
             try c.encode(arguments, forKey: .arguments)
+        case .sendKeystroke(let key, let modifiers):
+            try c.encode("send_keystroke", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(modifiers, forKey: .modifiers)
         case .shellCommand(let command, let args, let cwd):
             try c.encode("shell_command", forKey: .kind)
             try c.encode(command, forKey: .command)

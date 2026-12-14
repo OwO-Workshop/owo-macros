@@ -1317,6 +1317,9 @@ final class OwoMacrosTests: XCTestCase {
         let proc = Process()
         proc.executableURL = binURL
         proc.arguments = ["--socket", sockPath]
+        var env = ProcessInfo.processInfo.environment
+        env["OWO_HOME"] = baseDir
+        proc.environment = env
         let errPipe = Pipe()
         proc.standardError = errPipe
         try proc.run()
