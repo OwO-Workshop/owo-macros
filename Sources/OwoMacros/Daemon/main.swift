@@ -197,6 +197,7 @@ private final class ShutdownFlag: @unchecked Sendable {
 @MainActor
 private final class MacrosWindowSession {
     let vault: MacroVault
+    let socketPath: String
     let bridge: MacroDaemonRuntimeBridge
     let hidSource: IOHIDManagerKeypadSource
     let shutdownFlag: ShutdownFlag
@@ -210,11 +211,13 @@ private final class MacrosWindowSession {
 
     init(
         vault: MacroVault,
+        socketPath: String,
         bridge: MacroDaemonRuntimeBridge,
         hidSource: IOHIDManagerKeypadSource,
         shutdownFlag: ShutdownFlag
     ) {
         self.vault = vault
+        self.socketPath = socketPath
         self.bridge = bridge
         self.hidSource = hidSource
         self.shutdownFlag = shutdownFlag
@@ -240,6 +243,7 @@ private final class MacrosWindowSession {
             vault: vault,
             initialConfig: bridge.latestConfig,
             isSyncedToOwod: bridge.isSyncedToOwod,
+            controlCall: { [socketPath] in try await callMacrosControl($0, socketPath: socketPath) },
             onUpdateSetting: { [bridge, vault, hidSource, weak dispatcher] key, value in
                 try bridge.applyLocalSetting(
                     key: key,
@@ -299,6 +303,14 @@ private final class MacrosWindowSession {
 
     func togglePause() {
         studioViewModel?.togglePaused()
+    }
+
+    func applyPause(_ paused: Bool) {
+        studioViewModel?.applyPause(paused)
+    }
+
+    func completeCapture() {
+        studioViewModel?.syncCaptureCompletionIfNeeded()
     }
 
     func applyBindings(_ bindings: [MacroBinding]) {
@@ -384,6 +396,7 @@ private func runWindowMode(socketArg: String?) -> Int32 {
     let shutdownFlag = ShutdownFlag()
     let session = MacrosWindowSession(
         vault: vault,
+        socketPath: resolvedPath,
         bridge: bridge,
         hidSource: hidSource,
         shutdownFlag: shutdownFlag
@@ -391,6 +404,12 @@ private func runWindowMode(socketArg: String?) -> Int32 {
 
     // Hop all background daemon callbacks to MainActor via `Task { @MainActor in ... }`
     // (never `MainActor.assumeIsolated` from background threads).
+    bridge.onPauseChanged = { paused in
+        Task { @MainActor in session.applyPause(paused) }
+    }
+    bridge.onCaptured = { _ in
+        Task { @MainActor in session.completeCapture() }
+    }
     bridge.onBindingsChanged = { bindings in
         Task { @MainActor in
             session.applyBindings(bindings)
