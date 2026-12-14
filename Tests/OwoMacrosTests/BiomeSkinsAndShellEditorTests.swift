@@ -107,9 +107,56 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         let unknownPalette = MacrosBiomePalette.resolve(mode: "boring", palette: "does-not-exist", biome: nil)
         XCTAssertEqual(unknownPalette, .slateDark)
 
-        // Unknown fun biome falls back gracefully to slate-dark.
+        // Unknown Fun IDs retain the shared Fun default.
         let unknownBiome = MacrosBiomePalette.resolve(mode: "fun", palette: "graphite", biome: "mars-colony-99")
-        XCTAssertEqual(unknownBiome, .slateDark)
+        XCTAssertEqual(unknownBiome, .fun(.ancientTemple))
+    }
+
+    @MainActor
+    func testLegacyCacheAndLiveControlAppearanceReachNativeControls() throws {
+        let legacy = try JSONDecoder().decode(MacroLKGConfig.self, from: Data(#"{"config_rev":302}"#.utf8))
+        let dispatcher = MacroDispatcher(clock: ManualClock(initialMs: 0), baseBindings: [], sink: ThemeTestSink())
+        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: legacy)
+        let controller = MacrosStudioWindowController(viewModel: vm)
+        XCTAssertEqual(vm.config.configRev, 302)
+
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        let palettes = MacrosBiomeID.allCases.map(MacrosBiomePalette.fun)
+            + MacrosBoringPaletteID.allCases.map(MacrosBiomePalette.boring)
+        for theme in palettes {
+            XCTAssertGreaterThanOrEqual(theme.accentInk.contrast(with: theme.accent), 4.5)
+            XCTAssertGreaterThanOrEqual(theme.err.contrastingInk.contrast(with: theme.err), 4.5)
+            for token in [theme.accent, theme.muted, theme.err] {
+                XCTAssertGreaterThanOrEqual(theme.labelInk(token, on: theme.panel2).contrast(with: theme.panel2), 4.5)
+            }
+            vm.applyConfig(.parse(fromConfigResult: ["config": .object([
+                "display.mode": .string(theme.mode.rawValue),
+                "display.biome": .string(theme.isFun ? theme.id : "deep-ocean"),
+                "display.palette": .string(theme.isFun ? "graphite" : theme.id),
+            ])]))
+            XCTAssertEqual(controller.currentTheme, theme)
+            XCTAssertEqual(controller.effectiveAppearanceName, theme.isLight ? .aqua : .darkAqua)
+            vm.selectTab(.macros)
+            let views = descendants(controller.contentView)
+            let menus = views.compactMap { $0 as? NSPopUpButton }
+            XCTAssertEqual(menus.count, 2)
+            for menu in menus {
+                XCTAssertEqual(menu.layer?.backgroundColor, theme.panel2.cgColor)
+                XCTAssertEqual(menu.layer?.cornerRadius, theme.controlCornerRadius)
+            }
+            let fields = views.compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+            XCTAssertFalse(fields.isEmpty)
+            for field in fields {
+                XCTAssertEqual(field.layer?.borderColor, theme.border.cgColor)
+                XCTAssertEqual(field.textColor, theme.text.nsColor)
+            }
+            vm.selectTab(.settings)
+            let sliders = descendants(controller.contentView).compactMap { $0 as? NSSlider }
+            XCTAssertEqual(sliders.count, 3)
+            for slider in sliders { XCTAssertEqual(slider.trackFillColor, theme.accent.nsColor) }
+        }
     }
 
     @MainActor

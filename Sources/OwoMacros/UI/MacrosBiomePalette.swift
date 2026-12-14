@@ -29,6 +29,25 @@ public struct MacrosRGBA8: Sendable, Equatable, Hashable {
         nsColor.cgColor
     }
 
+    // Compare opaque sRGB fills in linear light, including saturated biome colors.
+    private var luminance: Double {
+        func linear(_ byte: UInt8) -> Double {
+            let v = Double(byte) / 255
+            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    func contrast(with other: Self) -> Double {
+        let a = luminance, b = other.luminance
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+
+    var contrastingInk: Self {
+        let black = Self(r: 0, g: 0, b: 0)
+        let white = Self(r: 255, g: 255, b: 255)
+        return contrast(with: black) > contrast(with: white) ? black : white
+    }
     /// Relative perceptual brightness (`0...255`) for choosing high-contrast foreground ink.
     public var perceptualLuma: Double {
         0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
@@ -173,9 +192,12 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
 
     /// High-contrast text color suitable for drawing directly on top of `accent` fills.
     public var accentInk: MacrosRGBA8 {
-        accent.perceptualLuma > 145.0
-            ? MacrosRGBA8(r: 0x0F, g: 0x11, b: 0x17)
-            : MacrosRGBA8(r: 0xFF, g: 0xFF, b: 0xFF)
+        accent.contrastingInk
+    }
+
+    /// Preserve the token for fills and borders, and use readable ink for small labels.
+    func labelInk(_ token: MacrosRGBA8, on fill: MacrosRGBA8) -> MacrosRGBA8 {
+        token.contrast(with: fill) >= 4.5 ? token : text
     }
 
     /// Corner radius for window container (`0` crisp pixel corners in Fun mode, `10` smooth in Boring).
@@ -532,7 +554,7 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
         }
     }
 
-    /// Resolves the active palette enforcing Option A (Boring-first) and graceful `slate-dark` fallback on unknown IDs.
+    /// Resolves the active palette using the same per-mode defaults as Mux.
     public static func resolve(
         mode: String?,
         palette: String?,
@@ -545,11 +567,7 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             let boringId = MacrosBoringPaletteID.resolve(palette)
             return .boring(boringId)
         case .fun:
-            if let biomeId = MacrosBiomeID.parse(biome) {
-                return .fun(biomeId)
-            }
-            // Graceful fallback to Enterprise `slate-dark` on unknown Fun biome IDs.
-            return .slateDark
+            return .fun(MacrosBiomeID.parse(biome) ?? .ancientTemple)
         }
     }
 

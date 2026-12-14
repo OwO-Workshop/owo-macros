@@ -1,0 +1,12 @@
+# Macros Studio appearance
+
+Control owns the shared `display.mode`, `display.palette` and `display.biome` settings. Studio projects these values from the daemon on launch, config changes and reconnect. Standalone launches can use the last saved display settings.
+
+| Surface | Visible result |
+| --- | --- |
+| Window, rail, header | Fun uses pixel corners and monospaced labels. Boring uses rounded controls and system typography. Paper Light uses Aqua. |
+| Macros | Trigger badges, gesture and action menus, editable fields and buttons inherit the palette. |
+| Keypad | Device state, preset and access indicators use the selected colors. |
+| Settings | Theme name and active mode identify the shared selection. Timing sliders use the accent color. |
+
+Unknown Fun biome IDs use Ancient Temple. Unknown Boring palettes use Slate Dark. These visual changes add no macro action or theme setter. The regression test is `swift test --filter BiomeSkinsAndShellEditorTests`.
