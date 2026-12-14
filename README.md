@@ -24,19 +24,19 @@ This builds `.build/release/owo-macrosd` and assembles `.build/release/OwO Macro
 
 ## Input Sources & Hardware
 
-- **Wooting UwU USB HID Keypad (`VID 0x31E3`)**: Native `IOHIDManager` listener supporting Wooting UwU (`0x1500` / `0x1510`) and other USB HID keypads, with optional exclusive device seize (`kIOHIDOptionsTypeSeizeDevice`, controlled by `macros.seize_wooting_uwu`) so bound keys trigger macros without typing stray characters into focused apps.
+- **Wooting UwU USB HID Keypad (`VID 0x31E3`)**: Native `IOHIDManager` listener supporting Wooting UwU (`0x1500` / `0x1510` / `0x1512`) and other USB HID keypads, with optional exclusive device seize (`kIOHIDOptionsTypeSeizeDevice`, controlled by `macros.seize_wooting_uwu`) so bound keys trigger macros without typing stray characters into focused apps.
 - **Global Hotkeys (`CGEventTap`)**: Selective macOS `CGEventTap` interception for host-wide keybinds.
 - **Hardware Chords & Gestures**: Converged gesture engine (`single_tap`, `double_tap`, `hold`, and multi-key `chord` windows) across USB HID keypads, `CGEventTap`, `hw.input.key` events over `owod`, and in-process `macros.inject` batches.
 
-### Default Wooting UwU 5-Key Preset
+### Default Wooting UwU Preset
 
 Seeded automatically on first run when `~/.owo/products/macros/macros.json` does not exist yet:
 
 | Position | Key | Gesture | Action |
 | --- | --- | --- | --- |
-| Left | `z` | Single tap | `speak.dictation_toggle` |
+| Left | `z` | Single tap | `speak.dictation_toggle` (same action as ⌘O) |
 | Left | `z` | Double tap | `speak.dictation_start` |
-| Middle | `x` | Single tap | `mux.session_next` |
+| Middle | `x` | Single tap | `sendKeystroke("tab")` (Tab) |
 | Right | `c` | Single tap | `sendKeystroke("return")` (Enter) |
 | Bottom-Left | `f13` | Single tap | `"ticket"` placeholder (`observeOnly`) |
 
@@ -55,7 +55,7 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 
 Connected Studio sends edits, resets, triggers, capture and pause requests to the macro owner through `owod` using a separate client connection. In standalone mode it uses the same owner actions locally. Failed connected requests report an error and never retry locally.
 
-Run `owo macros set_paused paused=true` to suspend gesture recognition and `owo macros set_paused paused=false` to resume. Repeated values are safe. The owner reports `paused` in `owo macros status` and publishes the `macros.paused` state on registration, reconnect and pause requests. Pause clears pending gestures. Explicit triggers and press-to-record remain available. The `reset_wooting` action replaces all bindings with Wooting defaults.
+Run `owo macros set_paused paused=true` to suspend gesture recognition and `owo macros set_paused paused=false` to resume. Repeated values are safe. The owner reports `paused` in `owo macros status` and publishes the `macros.paused` state on registration, reconnect and pause requests. Pause clears pending gestures. Explicit triggers and press-to-record remain available. Existing layouts stay unchanged on startup. Use **Keypad → Reset UwU Defaults** or `owo macros reset_wooting` to restore the five preset bindings, including replacing the former middle session shortcut with Tab. Other macro IDs are retained. Within the base layout, the restored bindings take precedence when gestures overlap.
 
 ## Shared `OwoCtlSwift` Library
 

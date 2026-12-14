@@ -1700,7 +1700,7 @@ public final class MacrosStudioWindowController: NSObject {
         // Reset Wooting UwU Defaults card
         let presetCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 52), theme: theme)
         let presetLabel = Self.makeLabel(frame: NSRect(x: 12, y: 17, width: cardW - 210, height: 18))
-        presetLabel.stringValue = "UwU preset · 5 bindings"
+        presetLabel.stringValue = "Speak · Tab · Enter"
         presetLabel.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
         presetLabel.textColor = theme.text.nsColor
         presetCard.addSubview(presetLabel)

@@ -291,9 +291,14 @@ public final class MacroDispatcher: @unchecked Sendable {
     /// Replaces the active base bindings table and atomically persists to `MacroVault` when configured.
     @discardableResult
     public func resetBindings(_ bindings: [MacroBinding]) throws -> [MacroBinding] {
+        try resetBindings { bindings }
+    }
+
+    private func resetBindings(_ makeBindings: () -> [MacroBinding]) throws -> [MacroBinding] {
         mutationLock.lock()
         defer { mutationLock.unlock() }
 
+        let bindings = makeBindings()
         if let vault {
             try vault.saveBindings(bindings)
         }
@@ -488,8 +493,8 @@ public final class MacroDispatcher: @unchecked Sendable {
                 action: .serviceCall(serviceId: "speak", action: "dictation_start", arguments: [:])
             ),
             MacroBinding(
-                id: "uwu_middle_session_next",
-                name: "Next Mux Session",
+                id: "uwu_middle_tab",
+                name: "Tab",
                 enabled: true,
                 trigger: KeybindTrigger(
                     scope: .device,
@@ -500,7 +505,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                     modifiers: [],
                     gesture: .singleTap
                 ),
-                action: .serviceCall(serviceId: "mux", action: "session_next", arguments: [:])
+                action: .sendKeystroke(key: "tab", modifiers: [])
             ),
             MacroBinding(
                 id: "uwu_right_enter",
@@ -746,7 +751,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 ),
                 CommandSpec(
                     name: "macros.reset_wooting",
-                    description: "Replace all bindings with the default Wooting UwU preset.",
+                    description: "Restore the Wooting UwU preset and keep other macro IDs.",
                     inputSchema: [
                         "type": .string("object"),
                         "additionalProperties": .bool(false),
@@ -1092,7 +1097,12 @@ public final class MacroDispatcher: @unchecked Sendable {
             return ["paused": .bool(paused)]
 
         case "reset_wooting":
-            let bindings = try resetBindings(Self.defaultWootingUwUBindings())
+            let bindings = try resetBindings {
+                let preset = Self.defaultWootingUwUBindings()
+                let reserved = Set(preset.map(\.id)).union(["uwu_middle_session_next"])
+                // First match wins. An explicit reset gives preset gestures priority over overlapping user bindings.
+                return preset + currentBindings().filter { !reserved.contains($0.id) }
+            }
             return ["total": .int(Int64(bindings.count))]
 
         case "status":
