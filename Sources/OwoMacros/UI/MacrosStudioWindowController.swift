@@ -43,7 +43,7 @@ public enum MacroDraftActionKind: Int, CaseIterable, Sendable, Equatable {
         switch self {
         case .owoAction: return "speak.dictation_toggle"
         case .keystroke: return "return or cmd+tab"
-        case .shell: return "/bin/echo hello"
+        case .shell: return "echo \"hello\" | pbcopy"
         case .text: return "Snippet text"
         }
     }
@@ -93,18 +93,18 @@ public struct MacrosStudioLayout: Sendable, Equatable {
     public var closeButton: CGRect { CGRect(x: width - 32, y: 8, width: 24, height: 26) }
 }
 
-private struct StudioPalette {
-    static let bg = NSColor(srgbRed: 0.075, green: 0.082, blue: 0.106, alpha: 0.98)
-    static let panel = NSColor(srgbRed: 0.102, green: 0.114, blue: 0.145, alpha: 1.0)
-    static let panel2 = NSColor(srgbRed: 0.137, green: 0.153, blue: 0.200, alpha: 1.0)
-    static let border = NSColor(srgbRed: 0.180, green: 0.200, blue: 0.259, alpha: 1.0)
-    static let borderHi = NSColor(srgbRed: 0.275, green: 0.306, blue: 0.396, alpha: 1.0)
-    static let text = NSColor(srgbRed: 0.933, green: 0.945, blue: 0.969, alpha: 1.0)
-    static let muted = NSColor(srgbRed: 0.553, green: 0.584, blue: 0.659, alpha: 1.0)
-    static let accent = NSColor(srgbRed: 0.961, green: 0.651, blue: 0.137, alpha: 1.0)
-    static let ok = NSColor(srgbRed: 0.325, green: 0.835, blue: 0.612, alpha: 1.0)
-    static let err = NSColor(srgbRed: 0.949, green: 0.373, blue: 0.361, alpha: 1.0)
-    static let darkInk = NSColor(srgbRed: 0.059, green: 0.067, blue: 0.090, alpha: 1.0)
+private final class BindingsObserverRegistration: @unchecked Sendable {
+    private let dispatcher: MacroDispatcher
+    private let token: UUID
+
+    init(dispatcher: MacroDispatcher, handler: @escaping MacroDispatcher.BindingsChangedHandler) {
+        self.dispatcher = dispatcher
+        self.token = dispatcher.addBindingsObserver(handler)
+    }
+
+    deinit {
+        dispatcher.removeBindingsObserver(token)
+    }
 }
 
 /// Pure, testable `@MainActor` view-model backing Variant C — Minimal Pinnable Studio Window.
@@ -114,6 +114,7 @@ public final class MacrosStudioViewModel {
 
     public let dispatcher: MacroDispatcher
     public let vault: MacroVault
+    public let funModeEnabled: Bool
 
     public private(set) var selectedTab: MacrosPanelTab = .macros
     public private(set) var isPinned: Bool = false
@@ -121,10 +122,18 @@ public final class MacrosStudioViewModel {
     public private(set) var isPaused: Bool
     public private(set) var isRecording: Bool = false
     public private(set) var recordingTargetBindingId: String?
+    public private(set) var editingBindingId: String?
     public private(set) var draftTrigger: KeybindTrigger?
+    public var draftName: String = ""
+    public var draftGesture: GestureKind = .singleTap
+    public private(set) var draftActionKind: MacroDraftActionKind = .owoAction
+    public var draftActionTarget: String = ""
+    public var draftShellCwd: String = ""
+    public private(set) var editorRevision: UInt64 = 0
     public private(set) var bindings: [MacroBinding] = []
     public private(set) var connectedDevices: [HidDeviceInfo] = []
     public private(set) var config: MacroLKGConfig
+    public private(set) var theme: MacrosBiomePalette
     public private(set) var isSyncedToOwod: Bool
     public private(set) var accessibilityTrusted: Bool = false
     public private(set) var inputMonitoringTrusted: Bool = false
@@ -136,8 +145,10 @@ public final class MacrosStudioViewModel {
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> MacroLKGConfig
     private let onOpenSystemSettingsAction: @MainActor (MacrosSystemSettingsPane) -> Void
     private let onRevealVaultAction: @MainActor (URL) -> Void
+    private var bindingsObserver: BindingsObserverRegistration?
 
     public var onDidChange: (@MainActor () -> Void)?
+    public var onBindingsReloaded: (@MainActor ([MacroBinding]) -> Void)?
     public var onStatusSummaryChanged: (@MainActor (_ isPaused: Bool, _ isRecording: Bool, _ wootingConnected: Bool) -> Void)?
 
     public init(
@@ -145,6 +156,7 @@ public final class MacrosStudioViewModel {
         vault: MacroVault = MacroVault(),
         initialConfig: MacroLKGConfig = .default,
         isSyncedToOwod: Bool = false,
+        funModeEnabled: Bool = true,
         copyToClipboard: @escaping @MainActor (String) -> Bool = MacrosStudioViewModel.defaultCopyToClipboard,
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> MacroLKGConfig = { key, val in
             try MacroLKGConfig.default.updating(key: key, value: val, markStandaloneDirty: true)
@@ -154,7 +166,9 @@ public final class MacrosStudioViewModel {
     ) {
         self.dispatcher = dispatcher
         self.vault = vault
+        self.funModeEnabled = funModeEnabled
         self.config = initialConfig
+        self.theme = MacrosBiomePalette.resolve(from: initialConfig, funModeEnabled: funModeEnabled)
         self.isSyncedToOwod = isSyncedToOwod
         self.isPaused = dispatcher.isPaused
         self.copyToClipboard = copyToClipboard
@@ -162,6 +176,15 @@ public final class MacrosStudioViewModel {
         self.onOpenSystemSettingsAction = onOpenSystemSettings
         self.onRevealVaultAction = onRevealVault
         refreshFromDispatcher()
+        self.bindingsObserver = BindingsObserverRegistration(dispatcher: dispatcher) { [weak self] updated in
+            Task { @MainActor [weak self] in
+                self?.applyBindings(updated)
+            }
+        }
+    }
+
+    public var isEditing: Bool {
+        editingBindingId != nil
     }
 
     public var windowLevel: NSWindow.Level {
@@ -236,6 +259,11 @@ public final class MacrosStudioViewModel {
 
     public func applyBindings(_ updated: [MacroBinding]) {
         bindings = updated
+        if let editId = editingBindingId, !updated.contains(where: { $0.id == editId }) {
+            editingBindingId = nil
+            editorRevision &+= 1
+        }
+        onBindingsReloaded?(updated)
         onDidChange?()
     }
 
@@ -247,6 +275,24 @@ public final class MacrosStudioViewModel {
 
     public func applyConfig(_ updated: MacroLKGConfig) {
         config = updated
+        theme = MacrosBiomePalette.resolve(from: updated, funModeEnabled: funModeEnabled)
+        onDidChange?()
+    }
+
+    /// Directly switches the active appearance mode / boring palette / fun biome (e.g. live `owo.theme.changed`).
+    public func applyTheme(mode: String?, palette: String? = nil, biome: String? = nil) {
+        let updated = config.withDisplayTheme(
+            mode: mode,
+            biome: biome,
+            palette: palette
+        )
+        config = updated
+        theme = MacrosBiomePalette.resolve(
+            mode: mode ?? updated.displayMode,
+            palette: palette ?? updated.displayPalette,
+            biome: biome ?? updated.displayBiome,
+            funModeEnabled: funModeEnabled
+        )
         onDidChange?()
     }
 
@@ -424,21 +470,99 @@ public final class MacrosStudioViewModel {
         }
     }
 
+    /// Loads an existing macro binding into the editor form for in-place editing (preserving its `id`).
     @discardableResult
-    public func addMacro(
-        name: String,
-        trigger: KeybindTrigger?,
-        gesture: GestureKind,
-        actionKind: MacroDraftActionKind,
-        actionTarget: String
+    public func beginEditing(id: String) -> Bool {
+        guard let existing = bindings.first(where: { $0.id == id }) else {
+            return false
+        }
+        selectedTab = .macros
+        editingBindingId = existing.id
+        draftName = existing.name
+        draftGesture = existing.gesture
+        draftTrigger = existing.trigger ?? KeybindTrigger(
+            scope: .global,
+            key: existing.key,
+            modifiers: existing.modifiers,
+            gesture: existing.gesture
+        )
+
+        switch existing.action {
+        case .serviceCall(let serviceId, let action, _):
+            draftActionKind = .owoAction
+            draftActionTarget = "\(serviceId).\(action)"
+            draftShellCwd = ""
+        case .sendKeystroke(let key, let modifiers):
+            draftActionKind = .keystroke
+            draftActionTarget = modifiers.isEmpty ? key : (modifiers + [key]).joined(separator: "+")
+            draftShellCwd = ""
+        case .shellCommand:
+            draftActionKind = .shell
+            draftActionTarget = existing.action.editableShellText ?? ""
+            draftShellCwd = existing.action.shellWorkingDirectory ?? ""
+        case .clipboardText(let text, _):
+            draftActionKind = .text
+            draftActionTarget = text
+            draftShellCwd = ""
+        case .observeOnly:
+            draftActionKind = .shell
+            draftActionTarget = ""
+            draftShellCwd = ""
+        }
+
+        lastErrorMessage = nil
+        lastFeedbackMessage = "Editing \(existing.name)"
+        editorRevision &+= 1
+        onDidChange?()
+        return true
+    }
+
+    /// Cancels in-place editing and resets draft fields.
+    public func cancelEditing() {
+        editingBindingId = nil
+        draftName = ""
+        draftTrigger = nil
+        draftGesture = .singleTap
+        draftActionTarget = ""
+        draftShellCwd = ""
+        lastErrorMessage = nil
+        lastFeedbackMessage = nil
+        editorRevision &+= 1
+        onDidChange?()
+    }
+
+    /// Switches the editor action kind (expanding into the multi-line shell editor when `.shell`).
+    public func setDraftActionKind(_ kind: MacroDraftActionKind) {
+        guard draftActionKind != kind else { return }
+        draftActionKind = kind
+        editorRevision &+= 1
+        onDidChange?()
+    }
+
+    /// Saves either an in-place edit (preserving `editingBindingId` & `enabled`) or adds a new macro.
+    @discardableResult
+    public func saveEditedBinding(
+        name: String? = nil,
+        trigger: KeybindTrigger? = nil,
+        gesture: GestureKind? = nil,
+        actionKind: MacroDraftActionKind? = nil,
+        actionTarget: String? = nil,
+        shellCwd: String? = nil
     ) -> MacroBinding? {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = name ?? draftName
+        let effectiveTrigger = trigger ?? draftTrigger
+        let effectiveGesture = gesture ?? draftGesture
+        let effectiveActionKind = actionKind ?? draftActionKind
+        let effectiveTarget = actionTarget ?? draftActionTarget
+        let effectiveCwd = shellCwd ?? draftShellCwd
+
+        let trimmedName = effectiveName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             lastErrorMessage = "Enter a macro name."
             onDidChange?()
             return nil
         }
-        guard let baseTrigger = trigger ?? draftTrigger else {
+        guard let baseTrigger = effectiveTrigger else {
             lastErrorMessage = "Click Record Key first."
             onDidChange?()
             return nil
@@ -450,69 +574,106 @@ public final class MacrosStudioViewModel {
             deviceName: baseTrigger.deviceName,
             key: baseTrigger.key,
             modifiers: baseTrigger.modifiers,
-            gesture: gesture
+            gesture: effectiveGesture
         )
 
-        let action: MacroAction
-        let target = actionTarget.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch actionKind {
-        case .owoAction:
-            let parts = target.split(separator: ".", maxSplits: 1).map(String.init)
-            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
-                lastErrorMessage = "Use service.action (e.g. speak.dictation_toggle)."
-                onDidChange?()
-                return nil
-            }
-            action = .serviceCall(serviceId: parts[0], action: parts[1], arguments: [:])
-        case .keystroke:
-            let parsed = Self.parseKeystrokeSpec(target)
-            guard !parsed.key.isEmpty else {
-                lastErrorMessage = "Enter a key (e.g. return or cmd+tab)."
-                onDidChange?()
-                return nil
-            }
-            action = .sendKeystroke(key: parsed.key, modifiers: parsed.modifiers)
-        case .shell:
-            let tokens = target.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-            guard let cmd = tokens.first else {
-                lastErrorMessage = "Enter a command path or binary."
-                onDidChange?()
-                return nil
-            }
-            action = .shellCommand(command: cmd, args: Array(tokens.dropFirst()), cwd: nil)
-        case .text:
-            guard !target.isEmpty else {
-                lastErrorMessage = "Enter text to paste or copy."
-                onDidChange?()
-                return nil
-            }
-            action = .clipboardText(text: target, autoPaste: true)
+        guard let action = buildMacroAction(
+            kind: effectiveActionKind,
+            target: effectiveTarget,
+            shellCwd: effectiveCwd
+        ) else {
+            onDidChange?()
+            return nil
         }
 
-        let slug = trimmedName
-            .lowercased()
-            .map { $0.isLetter || $0.isNumber ? $0 : "_" }
-        let cleanSlug = String(slug).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        let id = "macro_\(cleanSlug.isEmpty ? "item" : cleanSlug)_\(UUID().uuidString.prefix(6).lowercased())"
+        let existingEdit = editingBindingId.flatMap { editId in
+            bindings.first(where: { $0.id == editId })
+        }
+        let id = existingEdit?.id ?? MacroDispatcher.generateBindingId(fromName: trimmedName)
+        let enabled = existingEdit?.enabled ?? true
         let binding = MacroBinding(
             id: id,
             name: trimmedName,
-            enabled: true,
+            enabled: enabled,
             trigger: finalTrigger,
             action: action
         )
 
         do {
             bindings = try dispatcher.upsertBinding(binding)
+            let wasEditing = existingEdit != nil
+            editingBindingId = nil
+            draftName = ""
             draftTrigger = nil
-            lastFeedbackMessage = "Added \(trimmedName)"
+            draftGesture = .singleTap
+            draftActionTarget = ""
+            draftShellCwd = ""
+            lastFeedbackMessage = wasEditing ? "Saved \(trimmedName)" : "Added \(trimmedName)"
             lastErrorMessage = nil
+            editorRevision &+= 1
             onDidChange?()
             return binding
         } catch {
-            lastErrorMessage = "Add failed: \(error)"
+            lastErrorMessage = "Save failed: \(error)"
             onDidChange?()
             return nil
+        }
+    }
+
+    @discardableResult
+    public func addMacro(
+        name: String,
+        trigger: KeybindTrigger?,
+        gesture: GestureKind,
+        actionKind: MacroDraftActionKind,
+        actionTarget: String,
+        shellCwd: String? = nil
+    ) -> MacroBinding? {
+        editingBindingId = nil
+        return saveEditedBinding(
+            name: name,
+            trigger: trigger,
+            gesture: gesture,
+            actionKind: actionKind,
+            actionTarget: actionTarget,
+            shellCwd: shellCwd ?? ""
+        )
+    }
+
+    private func buildMacroAction(
+        kind: MacroDraftActionKind,
+        target rawTarget: String,
+        shellCwd: String
+    ) -> MacroAction? {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case .owoAction:
+            let parts = trimmed.split(separator: ".", maxSplits: 1).map(String.init)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+                lastErrorMessage = "Use service.action (e.g. speak.dictation_toggle)."
+                return nil
+            }
+            return .serviceCall(serviceId: parts[0], action: parts[1], arguments: [:])
+        case .keystroke:
+            let parsed = Self.parseKeystrokeSpec(trimmed)
+            guard !parsed.key.isEmpty else {
+                lastErrorMessage = "Enter a key (e.g. return or cmd+tab)."
+                return nil
+            }
+            return .sendKeystroke(key: parsed.key, modifiers: parsed.modifiers)
+        case .shell:
+            guard !trimmed.isEmpty else {
+                lastErrorMessage = "Enter a shell script or command."
+                return nil
+            }
+            let cleanedCwd = shellCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .shellScript(rawTarget, cwd: cleanedCwd.isEmpty ? nil : cleanedCwd)
+        case .text:
+            guard !trimmed.isEmpty else {
+                lastErrorMessage = "Enter text to paste or copy."
+                return nil
+            }
+            return .clipboardText(text: trimmed, autoPaste: true)
         }
     }
 
@@ -590,9 +751,29 @@ public final class MacrosStudioViewModel {
         case .sendKeystroke(let key, let modifiers):
             let badge = KeyCodeMap.displayLabel(key: key, modifiers: Set(modifiers))
             return "Key \(badge)"
-        case .shellCommand(let command, let args, _):
-            let tail = args.isEmpty ? "" : " " + args.joined(separator: " ")
-            return "Shell: \(command)\(tail)"
+        case .shellCommand(let command, let args, _, let script):
+            let rawText: String
+            if let script, !script.isEmpty {
+                rawText = script
+            } else if (command == "/bin/zsh" || command == "/bin/sh" || command == "/bin/bash"),
+                      args.count == 2,
+                      (args[0] == "-lc" || args[0] == "-c")
+            {
+                rawText = args[1]
+            } else {
+                let tail = args.isEmpty ? "" : " " + args.joined(separator: " ")
+                rawText = "\(command)\(tail)"
+            }
+            let lines = rawText
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let firstLine = lines.first ?? rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = firstLine.count > 36 ? String(firstLine.prefix(36)) + "…" : firstLine
+            if lines.count > 1 {
+                return "Shell: \(preview) (+\(lines.count - 1)L)"
+            }
+            return "Shell: \(preview)"
         case .clipboardText(let text, let autoPaste):
             let preview = text.count > 24 ? String(text.prefix(24)) + "…" : text
             return autoPaste ? "Paste: \(preview)" : "Copy: \(preview)"
@@ -667,20 +848,32 @@ public final class MacrosStudioWindowController: NSObject {
     private let pinButton: NSButton
     private let closeButton: NSButton
 
-    // Inline Add Macro controls preserved across lightweight header/feedback updates.
+    // Inline Add / Edit Macro controls preserved across lightweight header/feedback updates.
     private var addNameField: NSTextField?
     private var addRecordButton: NSButton?
     private var addGesturePopup: NSPopUpButton?
     private var addActionKindPopup: NSPopUpButton?
     private var addActionTargetField: NSTextField?
+    private var addShellCwdField: NSTextField?
+    private var addShellScriptView: NSTextView?
+    private var addSubmitButton: NSButton?
+    private var addCancelButton: NSButton?
     private var lastKeyReadoutLabel: NSTextField?
 
     private var lastRenderedTab: MacrosPanelTab?
     private var lastContentSignature: Int = 0
+    private var lastSyncedEditorRevision: UInt64 = 0
 
     public var windowFrame: NSRect { panel.frame }
     public var windowLevel: NSWindow.Level { panel.level }
     public var isVisible: Bool { viewModel.isVisible }
+    public var currentTheme: MacrosBiomePalette { viewModel.theme }
+    public var effectiveAppearanceName: NSAppearance.Name? { panel.appearance?.name }
+    public var hasShellScriptEditor: Bool { addShellScriptView != nil }
+    public var shellScriptEditorText: String { addShellScriptView?.string ?? "" }
+    public var shellCwdFieldText: String { addShellCwdField?.stringValue ?? "" }
+    public var primarySubmitButtonTitle: String { addSubmitButton?.title ?? "" }
+    public var hasCancelEditButton: Bool { addCancelButton != nil }
 
     public init(
         viewModel: MacrosStudioViewModel,
@@ -689,6 +882,7 @@ public final class MacrosStudioWindowController: NSObject {
         self.viewModel = viewModel
         self.layout = layout
 
+        let initialTheme = viewModel.theme
         let contentRect = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
         let panel = MacrosStudioPanel(
             contentRect: contentRect,
@@ -702,43 +896,32 @@ public final class MacrosStudioWindowController: NSObject {
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
-        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.appearance = NSAppearance(named: initialTheme.isLight ? .aqua : .darkAqua)
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
 
         let rootView = FlippedMacrosView(frame: contentRect)
         rootView.wantsLayer = true
-        rootView.layer?.backgroundColor = StudioPalette.bg.cgColor
-        rootView.layer?.cornerRadius = 10
-        rootView.layer?.borderWidth = 1
-        rootView.layer?.borderColor = StudioPalette.border.cgColor
         rootView.layer?.masksToBounds = true
 
         let leftRailView = FlippedMacrosView(frame: layout.leftRail)
         leftRailView.wantsLayer = true
-        leftRailView.layer?.backgroundColor = StudioPalette.panel.cgColor
 
         let dividerView = NSView(frame: NSRect(x: layout.leftRailWidth, y: 0, width: 1, height: layout.height))
         dividerView.wantsLayer = true
-        dividerView.layer?.backgroundColor = StudioPalette.border.cgColor
 
         let topHeaderView = FlippedMacrosView(frame: layout.topHeader)
         topHeaderView.wantsLayer = true
-        topHeaderView.layer?.backgroundColor = StudioPalette.panel.cgColor
 
         let headerDividerView = NSView(
             frame: NSRect(x: layout.topHeader.minX, y: layout.topHeaderHeight - 1, width: layout.topHeader.width, height: 1)
         )
         headerDividerView.wantsLayer = true
-        headerDividerView.layer?.backgroundColor = StudioPalette.border.cgColor
 
         let contentHostView = FlippedMacrosView(frame: layout.contentPane)
         contentHostView.wantsLayer = true
-        contentHostView.layer?.backgroundColor = StudioPalette.bg.cgColor
 
         let brandTitleLabel = Self.makeLabel(frame: NSRect(x: 14, y: 14, width: layout.leftRailWidth - 28, height: 19))
         brandTitleLabel.stringValue = "OwO Macros"
-        brandTitleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        brandTitleLabel.textColor = StudioPalette.text
 
         let syncBadgeLabel = Self.makeLabel(frame: NSRect(x: 14, y: 35, width: layout.leftRailWidth - 28, height: 15))
         syncBadgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
@@ -747,14 +930,11 @@ public final class MacrosStudioWindowController: NSObject {
         let dockPauseButton = Self.makeButton(title: viewModel.dockPauseTitle, frame: layout.dockPauseButton)
 
         let headerTitleLabel = Self.makeLabel(frame: NSRect(x: 16, y: 11, width: 150, height: 20))
-        headerTitleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-        headerTitleLabel.textColor = StudioPalette.text
 
         let headerFeedbackLabel = Self.makeLabel(
             frame: NSRect(x: 170, y: 12, width: max(40, layout.pinButton.minX - layout.topHeader.minX - 178), height: 18)
         )
         headerFeedbackLabel.alignment = .right
-        headerFeedbackLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
 
         let pinButton = Self.makeButton(
             title: "Pin",
@@ -874,53 +1054,90 @@ public final class MacrosStudioWindowController: NSObject {
         return level
     }
 
+    /// Programmatically applies a live theme transition to the open Studio window.
+    public func applyTheme(mode: String?, palette: String? = nil, biome: String? = nil) {
+        viewModel.applyTheme(mode: mode, palette: palette, biome: biome)
+    }
+
     // MARK: - Rendering
 
     private func renderAll(forceRebuild: Bool = false) {
+        let theme = viewModel.theme
+        let isFun = theme.isFun
+        let borderW = CGFloat(theme.borderPx)
+        let controlRadius = theme.controlCornerRadius
+
         panel.level = viewModel.windowLevel
+        panel.appearance = NSAppearance(named: theme.isLight ? .aqua : .darkAqua)
+
+        rootView.layer?.backgroundColor = theme.bg.cgColor
+        rootView.layer?.cornerRadius = theme.windowCornerRadius
+        rootView.layer?.borderWidth = borderW
+        rootView.layer?.borderColor = theme.border.cgColor
+
+        leftRailView.layer?.backgroundColor = theme.panel.cgColor
+        topHeaderView.layer?.backgroundColor = theme.panel.cgColor
+        contentHostView.layer?.backgroundColor = theme.bg.cgColor
+        dividerView.layer?.backgroundColor = theme.border.cgColor
+        headerDividerView.layer?.backgroundColor = theme.border.cgColor
+
+        brandTitleLabel.stringValue = isFun ? "OWO MACROS" : "OwO Macros"
+        brandTitleLabel.font = Self.uiFont(size: 14, monospace: isFun, weight: .semibold)
+        brandTitleLabel.textColor = theme.text.nsColor
 
         syncBadgeLabel.stringValue = viewModel.syncBadgeText
+        syncBadgeLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .medium)
         syncBadgeLabel.textColor = viewModel.isPaused
-            ? StudioPalette.accent
-            : (viewModel.isSyncedToOwod ? StudioPalette.ok : StudioPalette.muted)
+            ? theme.warn.nsColor
+            : (viewModel.isSyncedToOwod ? theme.ok.nsColor : theme.muted.nsColor)
 
         for tab in MacrosStudioViewModel.navigationOrder {
             guard let btn = navButtons[tab] else { continue }
             let active = (tab == viewModel.selectedTab)
             Self.styleButton(
                 btn,
-                fill: active ? StudioPalette.panel2 : .clear,
-                border: active ? StudioPalette.borderHi : .clear,
-                textColor: active ? StudioPalette.text : StudioPalette.muted,
-                font: NSFont.systemFont(ofSize: 12.5, weight: active ? .semibold : .regular)
+                fill: active ? theme.panel2.nsColor : .clear,
+                border: active ? theme.borderHi.nsColor : .clear,
+                borderWidth: active ? borderW : 0,
+                textColor: active ? theme.text.nsColor : theme.muted.nsColor,
+                font: Self.uiFont(size: 12.5, monospace: isFun, weight: active ? .semibold : .regular),
+                cornerRadius: controlRadius
             )
         }
 
         dockRecordButton.title = viewModel.dockRecordTitle
         Self.styleButton(
             dockRecordButton,
-            fill: viewModel.isRecording ? StudioPalette.accent : StudioPalette.panel2,
-            border: viewModel.isRecording ? StudioPalette.accent : StudioPalette.border,
-            textColor: viewModel.isRecording ? StudioPalette.darkInk : StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            fill: viewModel.isRecording ? theme.accent.nsColor : theme.panel2.nsColor,
+            border: viewModel.isRecording ? theme.accent.nsColor : theme.border.nsColor,
+            borderWidth: borderW,
+            textColor: viewModel.isRecording ? theme.accentInk.nsColor : theme.text.nsColor,
+            font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
+            cornerRadius: controlRadius
         )
 
         dockPauseButton.title = viewModel.dockPauseTitle
         Self.styleButton(
             dockPauseButton,
-            fill: viewModel.isPaused ? StudioPalette.err : StudioPalette.panel2,
-            border: viewModel.isPaused ? StudioPalette.err : StudioPalette.border,
-            textColor: StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            fill: viewModel.isPaused ? theme.err.nsColor : theme.panel2.nsColor,
+            border: viewModel.isPaused ? theme.err.nsColor : theme.border.nsColor,
+            borderWidth: borderW,
+            textColor: viewModel.isPaused ? NSColor.white : theme.text.nsColor,
+            font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
+            cornerRadius: controlRadius
         )
 
-        headerTitleLabel.stringValue = viewModel.selectedTab.title
+        headerTitleLabel.stringValue = isFun ? viewModel.selectedTab.title.uppercased() : viewModel.selectedTab.title
+        headerTitleLabel.font = Self.uiFont(size: 13.5, monospace: isFun, weight: .semibold)
+        headerTitleLabel.textColor = theme.text.nsColor
+
+        headerFeedbackLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
         if let err = viewModel.lastErrorMessage {
             headerFeedbackLabel.stringValue = err
-            headerFeedbackLabel.textColor = StudioPalette.err
+            headerFeedbackLabel.textColor = theme.err.nsColor
         } else if let msg = viewModel.lastFeedbackMessage {
             headerFeedbackLabel.stringValue = msg
-            headerFeedbackLabel.textColor = StudioPalette.ok
+            headerFeedbackLabel.textColor = theme.ok.nsColor
         } else {
             headerFeedbackLabel.stringValue = ""
         }
@@ -928,17 +1145,21 @@ public final class MacrosStudioWindowController: NSObject {
         pinButton.title = viewModel.isPinned ? "Pinned" : "Pin"
         Self.styleButton(
             pinButton,
-            fill: viewModel.isPinned ? StudioPalette.accent : StudioPalette.panel2,
-            border: viewModel.isPinned ? StudioPalette.accent : StudioPalette.border,
-            textColor: viewModel.isPinned ? StudioPalette.darkInk : StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11, weight: viewModel.isPinned ? .semibold : .regular)
+            fill: viewModel.isPinned ? theme.accent.nsColor : theme.panel2.nsColor,
+            border: viewModel.isPinned ? theme.accent.nsColor : theme.border.nsColor,
+            borderWidth: borderW,
+            textColor: viewModel.isPinned ? theme.accentInk.nsColor : theme.text.nsColor,
+            font: Self.uiFont(size: 11, monospace: isFun, weight: viewModel.isPinned ? .semibold : .regular),
+            cornerRadius: controlRadius
         )
         Self.styleButton(
             closeButton,
-            fill: StudioPalette.panel2,
-            border: StudioPalette.border,
-            textColor: StudioPalette.muted,
-            font: NSFont.systemFont(ofSize: 13, weight: .semibold)
+            fill: theme.panel2.nsColor,
+            border: theme.border.nsColor,
+            borderWidth: borderW,
+            textColor: theme.muted.nsColor,
+            font: Self.uiFont(size: 13, monospace: isFun, weight: .semibold),
+            cornerRadius: controlRadius
         )
 
         // Live updates that don't require rebuilding text fields or scroll views.
@@ -951,22 +1172,35 @@ public final class MacrosStudioWindowController: NSObject {
             } else {
                 addRecBtn.title = "Record Key"
             }
+            Self.styleButton(
+                addRecBtn,
+                fill: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? theme.accent.nsColor : theme.panel2.nsColor,
+                border: (viewModel.draftTrigger != nil) ? theme.ok.nsColor : theme.border.nsColor,
+                borderWidth: borderW,
+                textColor: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? theme.accentInk.nsColor : theme.text.nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                cornerRadius: controlRadius
+            )
         }
 
         let sig = computeContentSignature()
         if forceRebuild || lastRenderedTab != viewModel.selectedTab || lastContentSignature != sig {
             lastRenderedTab = viewModel.selectedTab
             lastContentSignature = sig
-            rebuildContentPane()
+            rebuildContentPane(theme: theme)
         }
     }
 
     private func computeContentSignature() -> Int {
         var h = Hasher()
         h.combine(viewModel.selectedTab)
+        h.combine(viewModel.theme)
         h.combine(viewModel.isRecording)
         h.combine(viewModel.recordingTargetBindingId)
+        h.combine(viewModel.editingBindingId)
+        h.combine(viewModel.draftActionKind)
         h.combine(viewModel.draftTrigger)
+        h.combine(viewModel.editorRevision)
         h.combine(viewModel.bindings.count)
         for b in viewModel.bindings {
             h.combine(b.id)
@@ -988,11 +1222,25 @@ public final class MacrosStudioWindowController: NSObject {
         return h.finalize()
     }
 
-    private func rebuildContentPane() {
-        let savedName = addNameField?.stringValue ?? ""
-        let savedTarget = addActionTargetField?.stringValue ?? ""
-        let savedGestureIdx = addGesturePopup?.indexOfSelectedItem ?? 0
-        let savedActionIdx = addActionKindPopup?.indexOfSelectedItem ?? 0
+    private func rebuildContentPane(theme: MacrosBiomePalette) {
+        let shouldLoadFromViewModel = (lastSyncedEditorRevision != viewModel.editorRevision)
+        let savedName: String
+        let savedTarget: String
+        let savedCwd: String
+        let savedGestureIdx: Int
+
+        if shouldLoadFromViewModel {
+            lastSyncedEditorRevision = viewModel.editorRevision
+            savedName = viewModel.draftName
+            savedTarget = viewModel.draftActionTarget
+            savedCwd = viewModel.draftShellCwd
+            savedGestureIdx = Self.gesturePopupIndex(for: viewModel.draftGesture)
+        } else {
+            savedName = addNameField?.stringValue ?? viewModel.draftName
+            savedTarget = addShellScriptView?.string ?? addActionTargetField?.stringValue ?? viewModel.draftActionTarget
+            savedCwd = addShellCwdField?.stringValue ?? viewModel.draftShellCwd
+            savedGestureIdx = addGesturePopup?.indexOfSelectedItem ?? Self.gesturePopupIndex(for: viewModel.draftGesture)
+        }
 
         for subview in contentHostView.subviews {
             subview.removeFromSuperview()
@@ -1002,34 +1250,47 @@ public final class MacrosStudioWindowController: NSObject {
         addGesturePopup = nil
         addActionKindPopup = nil
         addActionTargetField = nil
+        addShellCwdField = nil
+        addShellScriptView = nil
+        addSubmitButton = nil
+        addCancelButton = nil
         lastKeyReadoutLabel = nil
 
         switch viewModel.selectedTab {
         case .macros:
             buildMacrosTab(
+                theme: theme,
                 savedName: savedName,
                 savedTarget: savedTarget,
+                savedCwd: savedCwd,
                 savedGestureIdx: savedGestureIdx,
-                savedActionIdx: savedActionIdx
+                selectedKind: viewModel.draftActionKind
             )
         case .keypad:
-            buildKeypadTab()
+            buildKeypadTab(theme: theme)
         case .settings:
-            buildSettingsTab()
+            buildSettingsTab(theme: theme)
         }
     }
 
     // MARK: - Tab 1: Macros
 
     private func buildMacrosTab(
+        theme: MacrosBiomePalette,
         savedName: String,
         savedTarget: String,
+        savedCwd: String,
         savedGestureIdx: Int,
-        savedActionIdx: Int
+        selectedKind: MacroDraftActionKind
     ) {
         let paneW = contentHostView.bounds.width
         let paneH = contentHostView.bounds.height
-        let addBarHeight: CGFloat = 78
+        let isFun = theme.isFun
+        let borderW = CGFloat(theme.borderPx)
+        let radius = theme.controlCornerRadius
+
+        let isShellKind = (selectedKind == .shell)
+        let addBarHeight: CGFloat = isShellKind ? 168 : 80
         let listHeight = max(80, paneH - addBarHeight - 16)
 
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 10, width: paneW, height: listHeight))
@@ -1045,8 +1306,8 @@ public final class MacrosStudioWindowController: NSObject {
         if viewModel.bindings.isEmpty {
             let empty = Self.makeLabel(frame: NSRect(x: 16, y: 14, width: rowW, height: 34))
             empty.stringValue = "No macros configured. Add one below or reset Wooting UwU defaults in Keypad."
-            empty.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-            empty.textColor = StudioPalette.muted
+            empty.font = Self.uiFont(size: 12, monospace: isFun, weight: .regular)
+            empty.textColor = theme.muted.nsColor
             empty.maximumNumberOfLines = 2
             docView.addSubview(empty)
             y = 54
@@ -1055,11 +1316,12 @@ public final class MacrosStudioWindowController: NSObject {
                 let rowH: CGFloat = 54
                 let row = FlippedMacrosView(frame: NSRect(x: 14, y: y, width: rowW, height: rowH))
                 row.wantsLayer = true
-                row.layer?.backgroundColor = StudioPalette.panel.cgColor
-                row.layer?.cornerRadius = 6
-                row.layer?.borderWidth = 1
                 let isTargetRecording = viewModel.isRecording && viewModel.recordingTargetBindingId == binding.id
-                row.layer?.borderColor = (isTargetRecording ? StudioPalette.accent : StudioPalette.border).cgColor
+                let isTargetEditing = viewModel.editingBindingId == binding.id
+                row.layer?.backgroundColor = (isTargetEditing ? theme.panel2 : theme.panel).cgColor
+                row.layer?.cornerRadius = radius
+                row.layer?.borderWidth = borderW
+                row.layer?.borderColor = ((isTargetRecording || isTargetEditing) ? theme.accent : theme.border).cgColor
 
                 let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleToggleMacroEnabled(_:)))
                 check.frame = NSRect(x: 8, y: 18, width: 18, height: 18)
@@ -1067,54 +1329,82 @@ public final class MacrosStudioWindowController: NSObject {
                 check.identifier = NSUserInterfaceItemIdentifier(binding.id)
                 row.addSubview(check)
 
-                let nameLabel = Self.makeLabel(frame: NSRect(x: 30, y: 7, width: 145, height: 18))
+                let nameLabel = Self.makeLabel(frame: NSRect(x: 28, y: 7, width: 124, height: 18))
                 nameLabel.stringValue = binding.name
-                nameLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-                nameLabel.textColor = binding.enabled ? StudioPalette.text : StudioPalette.muted
+                nameLabel.font = Self.uiFont(size: 12.5, monospace: isFun, weight: .semibold)
+                nameLabel.textColor = binding.enabled ? theme.text.nsColor : theme.muted.nsColor
                 nameLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(nameLabel)
 
-                let badgeText = "\(MacrosStudioViewModel.triggerDisplayLabel(for: binding)) · \(MacrosStudioViewModel.gestureShortLabel(for: binding.gesture))"
-                let badgeLabel = Self.makeLabel(frame: NSRect(x: 180, y: 8, width: 102, height: 17))
-                badgeLabel.stringValue = badgeText
-                badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
-                badgeLabel.textColor = StudioPalette.accent
-                badgeLabel.lineBreakMode = .byTruncatingTail
-                row.addSubview(badgeLabel)
+                // Keycap / trigger badge pill
+                let badgePill = FlippedMacrosView(frame: NSRect(x: 156, y: 6, width: 102, height: 19))
+                badgePill.wantsLayer = true
+                badgePill.layer?.backgroundColor = theme.panel2.cgColor
+                badgePill.layer?.cornerRadius = isFun ? 0 : 4
+                badgePill.layer?.borderWidth = 1
+                badgePill.layer?.borderColor = theme.borderHi.cgColor
 
-                let actionLabel = Self.makeLabel(frame: NSRect(x: 30, y: 28, width: 252, height: 16))
+                let badgeText = "\(MacrosStudioViewModel.triggerDisplayLabel(for: binding)) · \(MacrosStudioViewModel.gestureShortLabel(for: binding.gesture))"
+                let badgeLabel = Self.makeLabel(frame: NSRect(x: 4, y: 2, width: 94, height: 15))
+                badgeLabel.stringValue = badgeText
+                badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
+                badgeLabel.textColor = theme.accent.nsColor
+                badgeLabel.lineBreakMode = .byTruncatingTail
+                badgePill.addSubview(badgeLabel)
+                row.addSubview(badgePill)
+
+                let actionLabel = Self.makeLabel(frame: NSRect(x: 28, y: 29, width: 230, height: 16))
                 actionLabel.stringValue = MacrosStudioViewModel.actionSummary(for: binding.action)
-                actionLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-                actionLabel.textColor = StudioPalette.muted
+                actionLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
+                actionLabel.textColor = theme.muted.nsColor
                 actionLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(actionLabel)
 
+                let editBtn = Self.makeButton(title: "Edit", frame: NSRect(x: rowW - 196, y: 14, width: 38, height: 24))
+                editBtn.identifier = NSUserInterfaceItemIdentifier(binding.id)
+                editBtn.target = self
+                editBtn.action = #selector(handleEditMacroTap(_:))
+                Self.styleButton(
+                    editBtn,
+                    fill: isTargetEditing ? theme.accent.nsColor : theme.panel2.nsColor,
+                    border: isTargetEditing ? theme.accent.nsColor : theme.border.nsColor,
+                    borderWidth: borderW,
+                    textColor: isTargetEditing ? theme.accentInk.nsColor : theme.text.nsColor,
+                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    cornerRadius: radius
+                )
+                row.addSubview(editBtn)
+
                 let recBtn = Self.makeButton(
-                    title: isTargetRecording ? "…" : "Record Key",
-                    frame: NSRect(x: rowW - 178, y: 14, width: 68, height: 24)
+                    title: isTargetRecording ? "…" : "Key",
+                    frame: NSRect(x: rowW - 154, y: 14, width: 42, height: 24)
                 )
                 recBtn.identifier = NSUserInterfaceItemIdentifier(binding.id)
                 recBtn.target = self
                 recBtn.action = #selector(handleRecordForMacroTap(_:))
                 Self.styleButton(
                     recBtn,
-                    fill: isTargetRecording ? StudioPalette.accent : StudioPalette.panel2,
-                    border: isTargetRecording ? StudioPalette.accent : StudioPalette.border,
-                    textColor: isTargetRecording ? StudioPalette.darkInk : StudioPalette.text,
-                    font: NSFont.systemFont(ofSize: 10.5, weight: .medium)
+                    fill: isTargetRecording ? theme.accent.nsColor : theme.panel2.nsColor,
+                    border: isTargetRecording ? theme.accent.nsColor : theme.border.nsColor,
+                    borderWidth: borderW,
+                    textColor: isTargetRecording ? theme.accentInk.nsColor : theme.text.nsColor,
+                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    cornerRadius: radius
                 )
                 row.addSubview(recBtn)
 
-                let runBtn = Self.makeButton(title: "Run", frame: NSRect(x: rowW - 106, y: 14, width: 34, height: 24))
+                let runBtn = Self.makeButton(title: "Run", frame: NSRect(x: rowW - 108, y: 14, width: 36, height: 24))
                 runBtn.identifier = NSUserInterfaceItemIdentifier(binding.id)
                 runBtn.target = self
                 runBtn.action = #selector(handleRunMacroTap(_:))
                 Self.styleButton(
                     runBtn,
-                    fill: StudioPalette.panel2,
-                    border: StudioPalette.border,
-                    textColor: StudioPalette.text,
-                    font: NSFont.systemFont(ofSize: 10.5, weight: .medium)
+                    fill: theme.panel2.nsColor,
+                    border: theme.border.nsColor,
+                    borderWidth: borderW,
+                    textColor: theme.text.nsColor,
+                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    cornerRadius: radius
                 )
                 row.addSubview(runBtn)
 
@@ -1124,10 +1414,12 @@ public final class MacrosStudioWindowController: NSObject {
                 copyBtn.action = #selector(handleCopyMacroTap(_:))
                 Self.styleButton(
                     copyBtn,
-                    fill: StudioPalette.panel2,
-                    border: StudioPalette.border,
-                    textColor: StudioPalette.text,
-                    font: NSFont.systemFont(ofSize: 10.5, weight: .medium)
+                    fill: theme.panel2.nsColor,
+                    border: theme.border.nsColor,
+                    borderWidth: borderW,
+                    textColor: theme.text.nsColor,
+                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    cornerRadius: radius
                 )
                 row.addSubview(copyBtn)
 
@@ -1137,10 +1429,12 @@ public final class MacrosStudioWindowController: NSObject {
                 delBtn.action = #selector(handleDeleteMacroTap(_:))
                 Self.styleButton(
                     delBtn,
-                    fill: StudioPalette.panel2,
-                    border: StudioPalette.border,
-                    textColor: StudioPalette.err,
-                    font: NSFont.systemFont(ofSize: 12, weight: .bold)
+                    fill: theme.panel2.nsColor,
+                    border: theme.border.nsColor,
+                    borderWidth: borderW,
+                    textColor: theme.err.nsColor,
+                    font: Self.uiFont(size: 12, monospace: isFun, weight: .bold),
+                    cornerRadius: radius
                 )
                 row.addSubview(delBtn)
 
@@ -1153,18 +1447,26 @@ public final class MacrosStudioWindowController: NSObject {
         scroll.documentView = docView
         contentHostView.addSubview(scroll)
 
-        // Compact inline Add Macro row pinned at bottom.
+        // Inline Add / Edit Macro editor panel pinned at bottom.
         let addBox = FlippedMacrosView(frame: NSRect(x: 14, y: paneH - addBarHeight - 8, width: rowW, height: addBarHeight))
         addBox.wantsLayer = true
-        addBox.layer?.backgroundColor = StudioPalette.panel.cgColor
-        addBox.layer?.cornerRadius = 6
-        addBox.layer?.borderWidth = 1
-        addBox.layer?.borderColor = StudioPalette.border.cgColor
+        addBox.layer?.backgroundColor = theme.panel.cgColor
+        addBox.layer?.cornerRadius = radius
+        addBox.layer?.borderWidth = borderW
+        addBox.layer?.borderColor = (viewModel.isEditing ? theme.accent : theme.border).cgColor
+
+        let isEditing = viewModel.isEditing
+        let nameW: CGFloat = isEditing ? 116 : 152
+        let recX: CGFloat = 8 + nameW + 6
+        let recW: CGFloat = isEditing ? 88 : 110
+        let gestX: CGFloat = recX + recW + 6
+        let gestW: CGFloat = isEditing ? 72 : 84
 
         let nameField = Self.makeTextField(
             placeholder: "Macro name",
             value: savedName,
-            frame: NSRect(x: 8, y: 8, width: 156, height: 24)
+            frame: NSRect(x: 8, y: 8, width: nameW, height: 24),
+            theme: theme
         )
         let recTitle: String
         if viewModel.isRecording && viewModel.recordingTargetBindingId == nil {
@@ -1174,88 +1476,170 @@ public final class MacrosStudioWindowController: NSObject {
         } else {
             recTitle = "Record Key"
         }
-        let recKeyBtn = Self.makeButton(title: recTitle, frame: NSRect(x: 170, y: 8, width: 112, height: 24))
+        let recKeyBtn = Self.makeButton(title: recTitle, frame: NSRect(x: recX, y: 8, width: recW, height: 24))
         recKeyBtn.target = self
         recKeyBtn.action = #selector(handleAddRowRecordTap(_:))
         Self.styleButton(
             recKeyBtn,
-            fill: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? StudioPalette.accent : StudioPalette.panel2,
-            border: (viewModel.draftTrigger != nil) ? StudioPalette.ok : StudioPalette.border,
-            textColor: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? StudioPalette.darkInk : StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11, weight: .medium)
+            fill: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? theme.accent.nsColor : theme.panel2.nsColor,
+            border: (viewModel.draftTrigger != nil) ? theme.ok.nsColor : theme.border.nsColor,
+            borderWidth: borderW,
+            textColor: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? theme.accentInk.nsColor : theme.text.nsColor,
+            font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+            cornerRadius: radius
         )
 
-        let gesturePopup = NSPopUpButton(frame: NSRect(x: 288, y: 7, width: 86, height: 26), pullsDown: false)
+        let gesturePopup = NSPopUpButton(frame: NSRect(x: gestX, y: 7, width: gestW, height: 26), pullsDown: false)
         gesturePopup.addItems(withTitles: ["Tap", "Double", "Hold"])
         gesturePopup.selectItem(at: min(max(0, savedGestureIdx), 2))
         gesturePopup.font = NSFont.systemFont(ofSize: 11)
 
-        let addBtn = Self.makeButton(title: "Add", frame: NSRect(x: rowW - 76, y: 8, width: 68, height: 24))
-        addBtn.target = self
-        addBtn.action = #selector(handleAddMacroTap(_:))
+        if isEditing {
+            let cancelBtn = Self.makeButton(title: "Cancel", frame: NSRect(x: rowW - 150, y: 8, width: 52, height: 24))
+            cancelBtn.target = self
+            cancelBtn.action = #selector(handleCancelEditTap(_:))
+            Self.styleButton(
+                cancelBtn,
+                fill: theme.panel2.nsColor,
+                border: theme.border.nsColor,
+                borderWidth: borderW,
+                textColor: theme.muted.nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                cornerRadius: radius
+            )
+            addBox.addSubview(cancelBtn)
+            self.addCancelButton = cancelBtn
+        }
+
+        let submitFrame = isEditing
+            ? NSRect(x: rowW - 94, y: 8, width: 86, height: 24)
+            : NSRect(x: rowW - 76, y: 8, width: 68, height: 24)
+        let submitBtn = Self.makeButton(title: isEditing ? "Save Changes" : "Add", frame: submitFrame)
+        submitBtn.target = self
+        submitBtn.action = #selector(handleAddMacroTap(_:))
         Self.styleButton(
-            addBtn,
-            fill: StudioPalette.accent,
-            border: StudioPalette.accent,
-            textColor: StudioPalette.darkInk,
-            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            submitBtn,
+            fill: theme.accent.nsColor,
+            border: theme.accent.nsColor,
+            borderWidth: borderW,
+            textColor: theme.accentInk.nsColor,
+            font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
+            cornerRadius: radius
         )
 
-        let actionPopup = NSPopUpButton(frame: NSRect(x: 8, y: 42, width: 116, height: 26), pullsDown: false)
+        let actionPopup = NSPopUpButton(frame: NSRect(x: 8, y: 40, width: 114, height: 26), pullsDown: false)
         actionPopup.addItems(withTitles: MacroDraftActionKind.allCases.map(\.title))
-        actionPopup.selectItem(at: min(max(0, savedActionIdx), MacroDraftActionKind.allCases.count - 1))
+        actionPopup.selectItem(at: selectedKind.rawValue)
         actionPopup.font = NSFont.systemFont(ofSize: 11)
         actionPopup.target = self
         actionPopup.action = #selector(handleActionKindChanged(_:))
 
-        let selectedKind = MacroDraftActionKind(rawValue: actionPopup.indexOfSelectedItem) ?? .owoAction
-        let targetField = Self.makeTextField(
-            placeholder: selectedKind.placeholder,
-            value: savedTarget,
-            frame: NSRect(x: 130, y: 43, width: rowW - 138, height: 24)
-        )
-
         addBox.addSubview(nameField)
         addBox.addSubview(recKeyBtn)
         addBox.addSubview(gesturePopup)
-        addBox.addSubview(addBtn)
+        addBox.addSubview(submitBtn)
         addBox.addSubview(actionPopup)
-        addBox.addSubview(targetField)
+
+        if isShellKind {
+            let cwdField = Self.makeTextField(
+                placeholder: "Working directory (optional)",
+                value: savedCwd,
+                frame: NSRect(x: 128, y: 41, width: rowW - 136, height: 24),
+                theme: theme
+            )
+            addBox.addSubview(cwdField)
+            self.addShellCwdField = cwdField
+
+            let scriptFrame = NSRect(x: 8, y: 72, width: rowW - 16, height: 88)
+            let scriptScroll = NSScrollView(frame: scriptFrame)
+            scriptScroll.hasVerticalScroller = true
+            scriptScroll.hasHorizontalScroller = false
+            scriptScroll.autohidesScrollers = true
+            scriptScroll.borderType = .noBorder
+            scriptScroll.drawsBackground = true
+            scriptScroll.backgroundColor = theme.panel2.nsColor
+            scriptScroll.wantsLayer = true
+            scriptScroll.layer?.cornerRadius = radius
+            scriptScroll.layer?.borderWidth = borderW
+            scriptScroll.layer?.borderColor = theme.border.cgColor
+
+            let contentSize = scriptScroll.contentSize
+            let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: contentSize.width, height: contentSize.height))
+            textView.minSize = NSSize(width: 0, height: contentSize.height)
+            textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            textView.isVerticallyResizable = true
+            textView.isHorizontallyResizable = false
+            textView.autoresizingMask = [.width]
+            textView.textContainer?.containerSize = NSSize(width: contentSize.width, height: CGFloat.greatestFiniteMagnitude)
+            textView.textContainer?.widthTracksTextView = true
+            textView.textContainerInset = NSSize(width: 5, height: 5)
+            textView.isEditable = true
+            textView.isSelectable = true
+            textView.isRichText = false
+            textView.importsGraphics = false
+            textView.allowsUndo = true
+            textView.isAutomaticQuoteSubstitutionEnabled = false
+            textView.isAutomaticDashSubstitutionEnabled = false
+            textView.isAutomaticTextReplacementEnabled = false
+            textView.isAutomaticSpellingCorrectionEnabled = false
+            textView.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            textView.textColor = theme.text.nsColor
+            textView.backgroundColor = theme.panel2.nsColor
+            textView.insertionPointColor = theme.accent.nsColor
+            textView.string = savedTarget
+
+            scriptScroll.documentView = textView
+            addBox.addSubview(scriptScroll)
+            self.addShellScriptView = textView
+        } else {
+            let targetField = Self.makeTextField(
+                placeholder: selectedKind.placeholder,
+                value: savedTarget,
+                frame: NSRect(x: 128, y: 41, width: rowW - 136, height: 24),
+                theme: theme
+            )
+            addBox.addSubview(targetField)
+            self.addActionTargetField = targetField
+        }
+
         contentHostView.addSubview(addBox)
 
         self.addNameField = nameField
         self.addRecordButton = recKeyBtn
         self.addGesturePopup = gesturePopup
         self.addActionKindPopup = actionPopup
-        self.addActionTargetField = targetField
+        self.addSubmitButton = submitBtn
     }
 
     // MARK: - Tab 2: Keypad
 
-    private func buildKeypadTab() {
+    private func buildKeypadTab(theme: MacrosBiomePalette) {
         let paneW = contentHostView.bounds.width
         let cardW = paneW - 28
+        let isFun = theme.isFun
+        let borderW = CGFloat(theme.borderPx)
+        let radius = theme.controlCornerRadius
         var y: CGFloat = 14
 
         // Wooting UwU card
-        let deviceCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92))
+        let deviceCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92), theme: theme)
         let statusDot = NSView(frame: NSRect(x: 12, y: 16, width: 10, height: 10))
         statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 5
-        statusDot.layer?.backgroundColor = (viewModel.isWootingConnected ? StudioPalette.ok : StudioPalette.muted).cgColor
+        statusDot.layer?.cornerRadius = isFun ? 0 : 5
+        statusDot.layer?.backgroundColor = (viewModel.isWootingConnected ? theme.ok : theme.muted).cgColor
         deviceCard.addSubview(statusDot)
 
         let title = Self.makeLabel(frame: NSRect(x: 28, y: 12, width: 240, height: 18))
         title.stringValue = "Wooting UwU (VID 0x31E3)"
-        title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        title.textColor = StudioPalette.text
+        title.font = Self.uiFont(size: 13, monospace: isFun, weight: .semibold)
+        title.textColor = theme.text.nsColor
         deviceCard.addSubview(title)
 
         let statusBadge = Self.makeLabel(frame: NSRect(x: cardW - 120, y: 12, width: 108, height: 18))
         statusBadge.alignment = .right
         statusBadge.stringValue = viewModel.isWootingConnected ? "Connected" : "Disconnected"
-        statusBadge.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        statusBadge.textColor = viewModel.isWootingConnected ? StudioPalette.ok : StudioPalette.muted
+        statusBadge.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold)
+        statusBadge.textColor = (viewModel.isWootingConnected ? theme.ok : theme.muted).nsColor
         deviceCard.addSubview(statusBadge)
 
         let detail = Self.makeLabel(frame: NSRect(x: 12, y: 36, width: cardW - 24, height: 16))
@@ -1265,8 +1649,8 @@ public final class MacrosStudioWindowController: NSObject {
         } else {
             detail.stringValue = "Plug in a Wooting UwU keypad via USB to trigger device-scoped bindings."
         }
-        detail.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        detail.textColor = StudioPalette.muted
+        detail.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
+        detail.textColor = theme.muted.nsColor
         deviceCard.addSubview(detail)
 
         let seizeCheck = NSButton(
@@ -1276,18 +1660,18 @@ public final class MacrosStudioWindowController: NSObject {
         )
         seizeCheck.frame = NSRect(x: 12, y: 60, width: cardW - 24, height: 20)
         seizeCheck.state = viewModel.config.seizeWootingUwU ? .on : .off
-        seizeCheck.font = NSFont.systemFont(ofSize: 11.5)
+        seizeCheck.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
         deviceCard.addSubview(seizeCheck)
 
         contentHostView.addSubview(deviceCard)
         y += 104
 
         // Reset Wooting UwU Defaults card
-        let presetCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 52))
+        let presetCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 52), theme: theme)
         let presetLabel = Self.makeLabel(frame: NSRect(x: 12, y: 17, width: cardW - 210, height: 18))
         presetLabel.stringValue = "5-key preset (Speak, Next Session, Enter, ticket)"
-        presetLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        presetLabel.textColor = StudioPalette.text
+        presetLabel.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
+        presetLabel.textColor = theme.text.nsColor
         presetCard.addSubview(presetLabel)
 
         let resetBtn = Self.makeButton(
@@ -1298,24 +1682,27 @@ public final class MacrosStudioWindowController: NSObject {
         resetBtn.action = #selector(handleResetWootingDefaultsTap(_:))
         Self.styleButton(
             resetBtn,
-            fill: StudioPalette.panel2,
-            border: StudioPalette.borderHi,
-            textColor: StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            fill: theme.panel2.nsColor,
+            border: theme.borderHi.nsColor,
+            borderWidth: borderW,
+            textColor: theme.text.nsColor,
+            font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
+            cornerRadius: radius
         )
         presetCard.addSubview(resetBtn)
         contentHostView.addSubview(presetCard)
         y += 64
 
         // TCC Permissions card
-        let tccCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92))
+        let tccCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92), theme: theme)
         addPermissionRow(
             in: tccCard,
             y: 12,
             width: cardW,
             title: "Accessibility (Global Hotkeys & Enter Keystroke)",
             granted: viewModel.accessibilityTrusted,
-            action: #selector(handleOpenAccessibilitySettings(_:))
+            action: #selector(handleOpenAccessibilitySettings(_:)),
+            theme: theme
         )
         addPermissionRow(
             in: tccCard,
@@ -1323,23 +1710,24 @@ public final class MacrosStudioWindowController: NSObject {
             width: cardW,
             title: "Input Monitoring (USB HID / Wooting UwU)",
             granted: viewModel.inputMonitoringTrusted,
-            action: #selector(handleOpenInputMonitoringSettings(_:))
+            action: #selector(handleOpenInputMonitoringSettings(_:)),
+            theme: theme
         )
         contentHostView.addSubview(tccCard)
         y += 104
 
         // Compact live last-key readout
-        let liveCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 54))
+        let liveCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 54), theme: theme)
         let liveTitle = Self.makeLabel(frame: NSRect(x: 12, y: 8, width: 160, height: 15))
         liveTitle.stringValue = "LAST KEY EVENT"
-        liveTitle.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        liveTitle.textColor = StudioPalette.muted
+        liveTitle.font = Self.uiFont(size: 10, monospace: isFun, weight: .semibold)
+        liveTitle.textColor = theme.muted.nsColor
         liveCard.addSubview(liveTitle)
 
         let readout = Self.makeLabel(frame: NSRect(x: 12, y: 26, width: cardW - 24, height: 20))
         readout.stringValue = viewModel.lastKeyEventText
         readout.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium)
-        readout.textColor = StudioPalette.text
+        readout.textColor = theme.text.nsColor
         liveCard.addSubview(readout)
         self.lastKeyReadoutLabel = readout
         contentHostView.addSubview(liveCard)
@@ -1351,18 +1739,20 @@ public final class MacrosStudioWindowController: NSObject {
         width: CGFloat,
         title: String,
         granted: Bool,
-        action: Selector
+        action: Selector,
+        theme: MacrosBiomePalette
     ) {
+        let isFun = theme.isFun
         let dot = NSView(frame: NSRect(x: 12, y: y + 9, width: 9, height: 9))
         dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4.5
-        dot.layer?.backgroundColor = (granted ? StudioPalette.ok : StudioPalette.accent).cgColor
+        dot.layer?.cornerRadius = isFun ? 0 : 4.5
+        dot.layer?.backgroundColor = (granted ? theme.ok : theme.warn).cgColor
         card.addSubview(dot)
 
         let label = Self.makeLabel(frame: NSRect(x: 28, y: y + 5, width: width - 166, height: 18))
         label.stringValue = title
-        label.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        label.textColor = StudioPalette.text
+        label.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .medium)
+        label.textColor = theme.text.nsColor
         card.addSubview(label)
 
         let btn = Self.makeButton(title: granted ? "Granted" : "System Settings", frame: NSRect(x: width - 128, y: y + 1, width: 116, height: 26))
@@ -1370,22 +1760,25 @@ public final class MacrosStudioWindowController: NSObject {
         btn.action = action
         Self.styleButton(
             btn,
-            fill: StudioPalette.panel2,
-            border: granted ? StudioPalette.ok : StudioPalette.borderHi,
-            textColor: granted ? StudioPalette.ok : StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11, weight: .medium)
+            fill: theme.panel2.nsColor,
+            border: (granted ? theme.ok : theme.borderHi).nsColor,
+            borderWidth: CGFloat(theme.borderPx),
+            textColor: (granted ? theme.ok : theme.text).nsColor,
+            font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+            cornerRadius: theme.controlCornerRadius
         )
         card.addSubview(btn)
     }
 
     // MARK: - Tab 3: Settings
 
-    private func buildSettingsTab() {
+    private func buildSettingsTab(theme: MacrosBiomePalette) {
         let paneW = contentHostView.bounds.width
         let cardW = paneW - 28
+        let isFun = theme.isFun
         var y: CGFloat = 14
 
-        let timingCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 176))
+        let timingCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 176), theme: theme)
         addTimingSliderRow(
             in: timingCard,
             y: 14,
@@ -1394,7 +1787,8 @@ public final class MacrosStudioWindowController: NSObject {
             valueMs: viewModel.config.chordWindowMs,
             minMs: 10,
             maxMs: 200,
-            tag: 1
+            tag: 1,
+            theme: theme
         )
         addTimingSliderRow(
             in: timingCard,
@@ -1404,7 +1798,8 @@ public final class MacrosStudioWindowController: NSObject {
             valueMs: viewModel.config.doubleTapWindowMs,
             minMs: 100,
             maxMs: 600,
-            tag: 2
+            tag: 2,
+            theme: theme
         )
         addTimingSliderRow(
             in: timingCard,
@@ -1414,34 +1809,44 @@ public final class MacrosStudioWindowController: NSObject {
             valueMs: viewModel.config.holdThresholdMs,
             minMs: 200,
             maxMs: 2_000,
-            tag: 3
+            tag: 3,
+            theme: theme
         )
         contentHostView.addSubview(timingCard)
         y += 190
 
-        let vaultCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92))
+        let vaultCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 114), theme: theme)
         let syncTitle = Self.makeLabel(frame: NSRect(x: 12, y: 12, width: cardW - 24, height: 18))
         syncTitle.stringValue = "Config Sync: \(viewModel.isSyncedToOwod ? "Connected to owod (live sync)" : "Standalone LKG mode")"
-        syncTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        syncTitle.textColor = viewModel.isSyncedToOwod ? StudioPalette.ok : StudioPalette.text
+        syncTitle.font = Self.uiFont(size: 12, monospace: isFun, weight: .semibold)
+        syncTitle.textColor = (viewModel.isSyncedToOwod ? theme.ok : theme.text).nsColor
         vaultCard.addSubview(syncTitle)
 
-        let pathLabel = Self.makeLabel(frame: NSRect(x: 12, y: 42, width: cardW - 140, height: 18))
+        let themeTitle = Self.makeLabel(frame: NSRect(x: 12, y: 36, width: cardW - 24, height: 16))
+        let modeText = theme.isFun ? "Fun Biome" : "Enterprise Boring"
+        themeTitle.stringValue = "Theme: \(modeText) · \(theme.label) (\(theme.id))"
+        themeTitle.font = Self.uiFont(size: 11, monospace: isFun, weight: .medium)
+        themeTitle.textColor = theme.accent.nsColor
+        vaultCard.addSubview(themeTitle)
+
+        let pathLabel = Self.makeLabel(frame: NSRect(x: 12, y: 66, width: cardW - 140, height: 18))
         pathLabel.stringValue = viewModel.vaultDisplayPath
         pathLabel.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        pathLabel.textColor = StudioPalette.muted
+        pathLabel.textColor = theme.muted.nsColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
         vaultCard.addSubview(pathLabel)
 
-        let revealBtn = Self.makeButton(title: "Reveal Folder", frame: NSRect(x: cardW - 118, y: 38, width: 106, height: 26))
+        let revealBtn = Self.makeButton(title: "Reveal Folder", frame: NSRect(x: cardW - 118, y: 62, width: 106, height: 26))
         revealBtn.target = self
         revealBtn.action = #selector(handleRevealVaultTap(_:))
         Self.styleButton(
             revealBtn,
-            fill: StudioPalette.panel2,
-            border: StudioPalette.borderHi,
-            textColor: StudioPalette.text,
-            font: NSFont.systemFont(ofSize: 11, weight: .medium)
+            fill: theme.panel2.nsColor,
+            border: theme.borderHi.nsColor,
+            borderWidth: CGFloat(theme.borderPx),
+            textColor: theme.text.nsColor,
+            font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+            cornerRadius: theme.controlCornerRadius
         )
         vaultCard.addSubview(revealBtn)
         contentHostView.addSubview(vaultCard)
@@ -1455,19 +1860,20 @@ public final class MacrosStudioWindowController: NSObject {
         valueMs: UInt64,
         minMs: Double,
         maxMs: Double,
-        tag: Int
+        tag: Int,
+        theme: MacrosBiomePalette
     ) {
         let label = Self.makeLabel(frame: NSRect(x: 12, y: y, width: 200, height: 18))
         label.stringValue = title
-        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        label.textColor = StudioPalette.text
+        label.font = Self.uiFont(size: 12, monospace: theme.isFun, weight: .medium)
+        label.textColor = theme.text.nsColor
         card.addSubview(label)
 
         let valueLabel = Self.makeLabel(frame: NSRect(x: width - 90, y: y, width: 78, height: 18))
         valueLabel.alignment = .right
         valueLabel.stringValue = "\(valueMs) ms"
         valueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-        valueLabel.textColor = StudioPalette.accent
+        valueLabel.textColor = theme.accent.nsColor
         card.addSubview(valueLabel)
 
         let slider = NSSlider(
@@ -1512,6 +1918,19 @@ public final class MacrosStudioWindowController: NSObject {
         _ = viewModel.toggleEnabled(id: id)
     }
 
+    @objc private func handleEditMacroTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        if viewModel.editingBindingId == id {
+            viewModel.cancelEditing()
+        } else {
+            _ = viewModel.beginEditing(id: id)
+        }
+    }
+
+    @objc private func handleCancelEditTap(_ sender: Any?) {
+        viewModel.cancelEditing()
+    }
+
     @objc private func handleRecordForMacroTap(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         if viewModel.isRecording && viewModel.recordingTargetBindingId == id {
@@ -1546,22 +1965,38 @@ public final class MacrosStudioWindowController: NSObject {
 
     @objc private func handleActionKindChanged(_ sender: NSPopUpButton) {
         let kind = MacroDraftActionKind(rawValue: sender.indexOfSelectedItem) ?? .owoAction
-        addActionTargetField?.placeholderString = kind.placeholder
+        // Preserve in-progress form fields before swapping between single-line and multi-line shell editor.
+        viewModel.draftName = addNameField?.stringValue ?? viewModel.draftName
+        viewModel.draftActionTarget = addShellScriptView?.string ?? addActionTargetField?.stringValue ?? viewModel.draftActionTarget
+        viewModel.draftShellCwd = addShellCwdField?.stringValue ?? viewModel.draftShellCwd
+        viewModel.draftGesture = Self.gesture(forPopupIndex: addGesturePopup?.indexOfSelectedItem ?? 0)
+        viewModel.setDraftActionKind(kind)
     }
 
     @objc private func handleAddMacroTap(_ sender: Any?) {
         let name = addNameField?.stringValue ?? ""
-        let target = addActionTargetField?.stringValue ?? ""
-        let gesture: GestureKind
-        switch addGesturePopup?.indexOfSelectedItem ?? 0 {
-        case 1: gesture = .doubleTap
-        case 2: gesture = .hold
-        default: gesture = .singleTap
-        }
+        let gesture = Self.gesture(forPopupIndex: addGesturePopup?.indexOfSelectedItem ?? 0)
         let actionKind = MacroDraftActionKind(rawValue: addActionKindPopup?.indexOfSelectedItem ?? 0) ?? .owoAction
-        if viewModel.addMacro(name: name, trigger: viewModel.draftTrigger, gesture: gesture, actionKind: actionKind, actionTarget: target) != nil {
+        let target: String
+        if actionKind == .shell {
+            target = addShellScriptView?.string ?? ""
+        } else {
+            target = addActionTargetField?.stringValue ?? ""
+        }
+        let cwd = addShellCwdField?.stringValue ?? ""
+
+        if viewModel.saveEditedBinding(
+            name: name,
+            trigger: viewModel.draftTrigger,
+            gesture: gesture,
+            actionKind: actionKind,
+            actionTarget: target,
+            shellCwd: cwd
+        ) != nil {
             addNameField?.stringValue = ""
             addActionTargetField?.stringValue = ""
+            addShellCwdField?.stringValue = ""
+            addShellScriptView?.string = ""
         }
     }
 
@@ -1599,13 +2034,35 @@ public final class MacrosStudioWindowController: NSObject {
 
     // MARK: - AppKit Helpers
 
-    private static func makeCard(frame: NSRect) -> FlippedMacrosView {
+    private static func gesturePopupIndex(for gesture: GestureKind) -> Int {
+        switch gesture {
+        case .doubleTap: return 1
+        case .hold: return 2
+        default: return 0
+        }
+    }
+
+    private static func gesture(forPopupIndex idx: Int) -> GestureKind {
+        switch idx {
+        case 1: return .doubleTap
+        case 2: return .hold
+        default: return .singleTap
+        }
+    }
+
+    private static func uiFont(size: CGFloat, monospace: Bool, weight: NSFont.Weight) -> NSFont {
+        monospace
+            ? NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+            : NSFont.systemFont(ofSize: size, weight: weight)
+    }
+
+    private static func makeCard(frame: NSRect, theme: MacrosBiomePalette) -> FlippedMacrosView {
         let view = FlippedMacrosView(frame: frame)
         view.wantsLayer = true
-        view.layer?.backgroundColor = StudioPalette.panel.cgColor
-        view.layer?.cornerRadius = 6
-        view.layer?.borderWidth = 1
-        view.layer?.borderColor = StudioPalette.border.cgColor
+        view.layer?.backgroundColor = theme.panel.cgColor
+        view.layer?.cornerRadius = theme.controlCornerRadius
+        view.layer?.borderWidth = CGFloat(theme.borderPx)
+        view.layer?.borderColor = theme.border.cgColor
         return view
     }
 
@@ -1621,13 +2078,18 @@ public final class MacrosStudioWindowController: NSObject {
         return field
     }
 
-    private static func makeTextField(placeholder: String, value: String, frame: NSRect) -> NSTextField {
+    private static func makeTextField(
+        placeholder: String,
+        value: String,
+        frame: NSRect,
+        theme: MacrosBiomePalette
+    ) -> NSTextField {
         let field = NSTextField(frame: frame)
         field.placeholderString = placeholder
         field.stringValue = value
         field.font = NSFont.systemFont(ofSize: 11.5)
-        field.textColor = StudioPalette.text
-        field.backgroundColor = StudioPalette.panel2
+        field.textColor = theme.text.nsColor
+        field.backgroundColor = theme.panel2.nsColor
         field.drawsBackground = true
         field.isBezeled = true
         field.bezelStyle = .roundedBezel
@@ -1648,13 +2110,15 @@ public final class MacrosStudioWindowController: NSObject {
         _ button: NSButton,
         fill: NSColor,
         border: NSColor,
+        borderWidth: CGFloat = 1,
         textColor: NSColor,
-        font: NSFont
+        font: NSFont,
+        cornerRadius: CGFloat = 6
     ) {
         button.wantsLayer = true
         button.layer?.backgroundColor = fill.cgColor
-        button.layer?.cornerRadius = 6
-        button.layer?.borderWidth = (border == .clear) ? 0 : 1
+        button.layer?.cornerRadius = cornerRadius
+        button.layer?.borderWidth = (border == .clear) ? 0 : borderWidth
         button.layer?.borderColor = border.cgColor
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = button.alignment

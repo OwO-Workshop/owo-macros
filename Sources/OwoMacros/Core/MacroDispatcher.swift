@@ -154,6 +154,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     private var _devicesProvider: DevicesProvider?
     private var _trustStatusProvider: TrustStatusProvider?
     private var _onBindingsChanged: BindingsChangedHandler?
+    private var _bindingsObservers: [UUID: BindingsChangedHandler] = [:]
 
     public var isPaused: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _isPaused }
@@ -206,6 +207,35 @@ public final class MacroDispatcher: @unchecked Sendable {
         set { lock.lock(); _onBindingsChanged = newValue; lock.unlock() }
     }
 
+    /// Registers an additional thread-safe observer invoked whenever bindings change
+    /// (from UI actions OR external `owod` `macros.upsert` / `macros.delete` calls).
+    @discardableResult
+    public func addBindingsObserver(_ observer: @escaping BindingsChangedHandler) -> UUID {
+        let token = UUID()
+        lock.lock()
+        _bindingsObservers[token] = observer
+        lock.unlock()
+        return token
+    }
+
+    /// Removes a previously registered bindings observer.
+    public func removeBindingsObserver(_ token: UUID) {
+        lock.lock()
+        _bindingsObservers.removeValue(forKey: token)
+        lock.unlock()
+    }
+
+    private func notifyBindingsObservers(_ updated: [MacroBinding]) {
+        lock.lock()
+        let primary = _onBindingsChanged
+        let observers = Array(_bindingsObservers.values)
+        lock.unlock()
+        primary?(updated)
+        for observer in observers {
+            observer(updated)
+        }
+    }
+
     public init(
         serviceId: String = MacroDispatcher.canonicalServiceId,
         clock: MacroClock,
@@ -246,9 +276,8 @@ public final class MacroDispatcher: @unchecked Sendable {
     public func replaceBaseBindings(_ bindings: [MacroBinding]) {
         lock.lock()
         _baseBindings = bindings
-        let cb = _onBindingsChanged
         lock.unlock()
-        cb?(bindings)
+        notifyBindingsObservers(bindings)
     }
 
     /// Replaces the active base bindings table and atomically persists to `MacroVault` when configured.
@@ -291,7 +320,6 @@ public final class MacroDispatcher: @unchecked Sendable {
         } else {
             updated.append(binding)
         }
-        let cb = _onBindingsChanged
         lock.unlock()
 
         if let vault {
@@ -301,7 +329,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         lock.lock()
         _baseBindings = updated
         lock.unlock()
-        cb?(updated)
+        notifyBindingsObservers(updated)
         return updated
     }
 
@@ -320,7 +348,6 @@ public final class MacroDispatcher: @unchecked Sendable {
         let before = updated.count
         updated.removeAll { $0.id == id }
         let removed = updated.count != before
-        let cb = _onBindingsChanged
         lock.unlock()
 
         guard removed else { return false }
@@ -332,7 +359,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         lock.lock()
         _baseBindings = updated
         lock.unlock()
-        cb?(updated)
+        notifyBindingsObservers(updated)
         return true
     }
 
@@ -743,13 +770,62 @@ public final class MacroDispatcher: @unchecked Sendable {
                 ),
                 CommandSpec(
                     name: "macros.upsert",
-                    description: "Create or update a macro binding and persist atomically to ~/.owo/products/macros/macros.json.",
+                    description: "Create or update a macro binding (auto-generates id if omitted, merges partial edits by id, supports shell_command script/cwd or command/args) and persist atomically to macros.json.",
                     inputSchema: [
                         "type": .string("object"),
-                        "required": .array([.string("binding")]),
-                        "additionalProperties": .bool(false),
+                        "additionalProperties": .bool(true),
                         "properties": .object([
-                            "binding": .object(["type": .string("object")])
+                            "binding": .object([
+                                "type": .string("object"),
+                                "description": .string("Macro binding payload (or pass fields directly at top level)."),
+                            ]),
+                            "id": .object([
+                                "type": .string("string"),
+                                "description": .string("Existing macro id to edit in-place, or omit to auto-generate a slug id on create."),
+                            ]),
+                            "name": .object(["type": .string("string")]),
+                            "enabled": .object(["type": .string("boolean")]),
+                            "key": .object(["type": .string("string")]),
+                            "modifiers": .object([
+                                "type": .string("array"),
+                                "items": .object(["type": .string("string")]),
+                            ]),
+                            "gesture": .object(["type": .string("string")]),
+                            "trigger": .object(["type": .string("object")]),
+                            "action": .object([
+                                "type": .string("object"),
+                                "description": .string("Action object: shell_command ({kind:'shell_command', script:'...', cwd?}) or legacy command+args, service_call, send_keystroke, clipboard_text, or observe_only."),
+                                "properties": .object([
+                                    "kind": .object([
+                                        "type": .string("string"),
+                                        "enum": .array([
+                                            .string("shell_command"),
+                                            .string("service_call"),
+                                            .string("send_keystroke"),
+                                            .string("clipboard_text"),
+                                            .string("observe_only"),
+                                        ]),
+                                    ]),
+                                    "script": .object(["type": .string("string")]),
+                                    "command": .object(["type": .string("string")]),
+                                    "args": .object([
+                                        "type": .string("array"),
+                                        "items": .object(["type": .string("string")]),
+                                    ]),
+                                    "cwd": .object(["type": .string("string")]),
+                                    "service_id": .object(["type": .string("string")]),
+                                    "action": .object(["type": .string("string")]),
+                                    "arguments": .object(["type": .string("object")]),
+                                    "key": .object(["type": .string("string")]),
+                                    "modifiers": .object([
+                                        "type": .string("array"),
+                                        "items": .object(["type": .string("string")]),
+                                    ]),
+                                    "text": .object(["type": .string("string")]),
+                                    "auto_paste": .object(["type": .string("boolean")]),
+                                    "label": .object(["type": .string("string")]),
+                                ]),
+                            ]),
                         ]),
                     ],
                     outputSchema: [
@@ -987,13 +1063,13 @@ public final class MacroDispatcher: @unchecked Sendable {
             return ["bindings": .array(encoded)]
 
         case "upsert":
-            let bindingObj: [String: JSONValue]
+            let rawObj: [String: JSONValue]
             if let nested = arguments["binding"]?.objectValue {
-                bindingObj = nested
+                rawObj = nested
             } else {
-                bindingObj = arguments
+                rawObj = arguments
             }
-            let binding = try decodeFromJSONObject(MacroBinding.self, from: bindingObj)
+            let binding = try buildUpsertBinding(from: rawObj)
             let all = try upsertBinding(binding)
             return [
                 "binding": .object(try encodeToJSONObject(binding)),
@@ -1522,10 +1598,16 @@ public final class MacroDispatcher: @unchecked Sendable {
         let errHandler = onDispatchError
         for (binding, action) in actions {
             switch action {
-            case .shellCommand(let command, let args, let cwd):
-                actionExecutor.executeShellCommand(command: command, args: args, cwd: cwd) { result in
-                    if case .failure(let err) = result {
-                        errHandler?(binding, err)
+            case .shellCommand:
+                if let invocation = action.resolvedShellInvocation {
+                    actionExecutor.executeShellCommand(
+                        command: invocation.command,
+                        args: invocation.args,
+                        cwd: invocation.cwd
+                    ) { result in
+                        if case .failure(let err) = result {
+                            errHandler?(binding, err)
+                        }
                     }
                 }
             case .clipboardText(let text, let autoPaste):
@@ -1544,6 +1626,120 @@ public final class MacroDispatcher: @unchecked Sendable {
                 break
             }
         }
+    }
+
+    /// Generates a safe unique slug identifier for newly created macros when callers omit `id`.
+    public static func generateBindingId(fromName name: String?) -> String {
+        let raw = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = raw
+            .lowercased()
+            .map { $0.isLetter || $0.isNumber ? $0 : "_" }
+        let cleanSlug = String(slug).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let base = cleanSlug.isEmpty ? "item" : cleanSlug
+        return "macro_\(base)_\(UUID().uuidString.prefix(6).lowercased())"
+    }
+
+    private func buildUpsertBinding(from raw: [String: JSONValue]) throws -> MacroBinding {
+        let suppliedId = raw["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existing: MacroBinding?
+        if let suppliedId, !suppliedId.isEmpty {
+            existing = currentBindings().first(where: { $0.id == suppliedId })
+        } else {
+            existing = nil
+        }
+
+        if let existing {
+            let name = raw["name"]?.stringValue.flatMap {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            } ?? existing.name
+            let enabled = raw["enabled"]?.boolValue ?? existing.enabled
+
+            let action: MacroAction
+            if let actionObj = raw["action"]?.objectValue {
+                action = try decodeFromJSONObject(MacroAction.self, from: actionObj)
+            } else if raw["action"] != nil {
+                throw OwoCtlError.invalidParams("macros.upsert 'action' must be an object")
+            } else {
+                action = existing.action
+            }
+
+            let decodedTrigger: KeybindTrigger?
+            if let trigObj = raw["trigger"]?.objectValue {
+                decodedTrigger = try decodeFromJSONObject(KeybindTrigger.self, from: trigObj)
+            } else if raw["trigger"] != nil && raw["trigger"] != .null {
+                throw OwoCtlError.invalidParams("macros.upsert 'trigger' must be an object")
+            } else {
+                decodedTrigger = nil
+            }
+
+            let decodedGesture: GestureKind?
+            if let gestureVal = raw["gesture"], gestureVal != .null {
+                let data = try JSONEncoder().encode(gestureVal)
+                decodedGesture = try JSONDecoder().decode(GestureKind.self, from: data)
+            } else {
+                decodedGesture = nil
+            }
+
+            let decodedModifiers: Set<String>?
+            if let modsArr = raw["modifiers"]?.arrayValue {
+                decodedModifiers = Set(modsArr.compactMap(\.stringValue))
+            } else {
+                decodedModifiers = nil
+            }
+
+            let suppliedKey = raw["key"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let finalTrigger: KeybindTrigger?
+            let finalKey: String
+            let finalModifiers: Set<String>
+            let finalGesture: GestureKind
+
+            if let trig = decodedTrigger {
+                finalTrigger = trig
+                finalKey = trig.key
+                finalModifiers = trig.modifiers
+                finalGesture = decodedGesture ?? trig.gesture
+            } else if let prevTrig = existing.trigger {
+                let nextKey = (suppliedKey?.isEmpty == false) ? suppliedKey! : prevTrig.key
+                let nextMods = decodedModifiers ?? prevTrig.modifiers
+                let nextGesture = decodedGesture ?? prevTrig.gesture
+                finalTrigger = KeybindTrigger(
+                    scope: prevTrig.scope,
+                    deviceVid: prevTrig.deviceVid,
+                    devicePid: prevTrig.devicePid,
+                    deviceName: prevTrig.deviceName,
+                    key: nextKey,
+                    modifiers: nextMods,
+                    gesture: nextGesture
+                )
+                finalKey = nextKey
+                finalModifiers = nextMods
+                finalGesture = nextGesture
+            } else {
+                finalTrigger = nil
+                finalKey = (suppliedKey?.isEmpty == false) ? suppliedKey! : existing.key
+                finalModifiers = decodedModifiers ?? existing.modifiers
+                finalGesture = decodedGesture ?? existing.gesture
+            }
+
+            return MacroBinding(
+                id: existing.id,
+                name: name,
+                enabled: enabled,
+                key: finalKey,
+                modifiers: finalModifiers,
+                gesture: finalGesture,
+                trigger: finalTrigger,
+                action: action
+            )
+        }
+
+        // Create path: auto-generate slug `id` when omitted or empty.
+        var normalized = raw
+        if suppliedId == nil || suppliedId?.isEmpty == true {
+            normalized["id"] = .string(Self.generateBindingId(fromName: raw["name"]?.stringValue))
+        }
+        return try decodeFromJSONObject(MacroBinding.self, from: normalized)
     }
 
     private func resolveBinding(for gesture: ResolvedGesture) -> (String?, MacroBinding?) {
