@@ -367,6 +367,12 @@ public struct HelloSnapshot: Codable, Sendable, Equatable {
         self.themePreset = themePreset
         self.configRev = configRev
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.themePreset = try c.decodeIfPresent(String.self, forKey: .themePreset) ?? "owo_brass"
+        self.configRev = try c.decodeIfPresent(UInt64.self, forKey: .configRev) ?? 0
+    }
 }
 
 public struct HelloResult: Codable, Sendable, Equatable {
