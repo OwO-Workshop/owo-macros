@@ -71,7 +71,9 @@ private func runValidateManifest(path: String) -> Int32 {
 
 private func runDoctor() -> Int32 {
     let hotkey = CGEventTapHotkeySource()
+    let hid = IOHIDManagerKeypadSource()
     let accessibilityTrusted = hotkey.isAccessibilityTrusted()
+    let inputMonitoringTrusted = hid.isInputMonitoringTrusted()
     let socketPath = try? resolveSocketPath()
     var socketReady = false
     if let socketPath {
@@ -84,6 +86,7 @@ private func runDoctor() -> Int32 {
         "status": .string(status),
         "service_id": .string(MacroDispatcher.canonicalServiceId),
         "accessibility_trusted": .bool(accessibilityTrusted),
+        "input_monitoring_trusted": .bool(inputMonitoringTrusted),
         "socket_path": socketPath.map { .string(redactHomePath($0)) } ?? .null,
         "socket_verified": .bool(socketReady),
     ])
@@ -143,11 +146,18 @@ private func runSelfCheck() -> Int32 {
     }
 }
 
-/// Runs the live `owo-macrosd` daemon connected to `owod.sock` over `0600` `AF_UNIX`.
+/// Runs the live `owo-macrosd` daemon connected to `owod.sock` over `0600` `AF_UNIX`,
+/// falling back cleanly to standalone LKG mode when `owod.sock` is absent.
 private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
     do {
         let resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
-        return MacroDaemonRunner.run(socketPath: resolvedPath, once: once)
+        return MacroDaemonRunner.run(
+            socketPath: resolvedPath,
+            once: once,
+            hidSource: once ? nil : IOHIDManagerKeypadSource(),
+            vault: MacroVault(),
+            standaloneFallback: !once
+        )
     } catch let err as OwoCtlError {
         printJSON([
             "ok": .bool(false),

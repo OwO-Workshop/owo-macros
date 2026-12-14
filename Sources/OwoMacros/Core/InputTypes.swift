@@ -7,6 +7,8 @@ import OwoCtlSwift
 public enum InputSource: String, Codable, Sendable, Equatable {
     /// Physical or virtual hardware key arriving over `owod` as `hw.input.key`.
     case hardwareKey = "hw.input.key"
+    /// External USB HID keypad/keyboard event arriving via `IOHIDManager` (e.g. Wooting UwU).
+    case hidKeypad = "hid_keypad"
     /// Host global hotkey intercepted via macOS `CGEventTap`.
     case globalHotkey = "cg_event_tap"
     /// In-process synthetic input delivered via `macros.inject` (`OwO-Workshop/owo-core-v2#2`).
@@ -19,26 +21,35 @@ public enum KeyEventPhase: String, Codable, Sendable, Equatable {
     case up
 }
 
-/// Normalized input event converged across `hw.input.key`, `CGEventTap`, and `macros.inject`.
+/// Normalized input event converged across `hw.input.key`, `IOHIDManager`, `CGEventTap`, and `macros.inject`.
 public struct UnifiedInputEvent: Sendable, Equatable {
     public let source: InputSource
     public let key: String
     public let modifiers: Set<String>
     public let phase: KeyEventPhase
     public let timestampMs: UInt64
+    public let deviceVid: UInt16?
+    public let devicePid: UInt16?
+    public let deviceName: String?
 
     public init(
         source: InputSource,
         key: String,
         modifiers: Set<String> = [],
         phase: KeyEventPhase,
-        timestampMs: UInt64
+        timestampMs: UInt64,
+        deviceVid: UInt16? = nil,
+        devicePid: UInt16? = nil,
+        deviceName: String? = nil
     ) {
         self.source = source
         self.key = key
         self.modifiers = modifiers
         self.phase = phase
         self.timestampMs = timestampMs
+        self.deviceVid = deviceVid
+        self.devicePid = devicePid
+        self.deviceName = deviceName
     }
 }
 
@@ -91,6 +102,9 @@ public struct ResolvedGesture: Sendable, Equatable {
     public let resolvedAtMs: UInt64
     /// Elapsed milliseconds between initiating key-down and gesture emission (`0` for `keyDown` layers).
     public let latencyMs: UInt64
+    public let deviceVid: UInt16?
+    public let devicePid: UInt16?
+    public let deviceName: String?
 
     public init(
         key: String,
@@ -99,7 +113,10 @@ public struct ResolvedGesture: Sendable, Equatable {
         kind: GestureKind,
         source: InputSource,
         resolvedAtMs: UInt64,
-        latencyMs: UInt64
+        latencyMs: UInt64,
+        deviceVid: UInt16? = nil,
+        devicePid: UInt16? = nil,
+        deviceName: String? = nil
     ) {
         self.key = key
         self.keys = keys
@@ -108,6 +125,9 @@ public struct ResolvedGesture: Sendable, Equatable {
         self.source = source
         self.resolvedAtMs = resolvedAtMs
         self.latencyMs = latencyMs
+        self.deviceVid = deviceVid
+        self.devicePid = devicePid
+        self.deviceName = deviceName
     }
 }
 
@@ -164,42 +184,91 @@ public enum GlobalHotkeyError: Error, Sendable, Equatable, CustomStringConvertib
     }
 }
 
+/// Normalized key + modifier chord eligible for selective swallowing in `CGEventTap`.
+public struct GlobalShortcutMatch: Sendable, Equatable, Hashable {
+    public let key: String
+    public let modifiers: Set<String>
+
+    public init(key: String, modifiers: Set<String> = []) {
+        self.key = KeyCodeMap.normalizeKey(key)
+        self.modifiers = Set(modifiers.map { $0.lowercased() })
+    }
+}
+
 /// Injectable seam for macOS `CGEventTap` global hotkeys so headless tests require zero TCC permissions.
 public protocol GlobalHotkeySource: AnyObject {
     func isAccessibilityTrusted() -> Bool
+    func isInputMonitoringTrusted() -> Bool
+    func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>)
     func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws
     func stop()
 }
 
-/// Production macOS `CGEventTap` passive listener (listen-only; NEVER synthesizes OS-global `CGEvent` clicks).
+public extension GlobalHotkeySource {
+    func isInputMonitoringTrusted() -> Bool {
+        CGPreflightListenEventAccess()
+    }
+
+    func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {}
+}
+
+/// Production macOS `CGEventTap` listener supporting selective swallowing of explicitly bound global
+/// shortcuts (never blocking normal typing) with fail-closed Accessibility & Input Monitoring checks.
 public final class CGEventTapHotkeySource: GlobalHotkeySource {
     public typealias TrustChecker = @Sendable () -> Bool
 
     private let trustChecker: TrustChecker
+    private let inputMonitoringChecker: TrustChecker
     private let clock: MacroClock
     private let lock = NSLock()
     private var tapPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var activeRunLoop: CFRunLoop?
     private var retainedBox: Unmanaged<CallbackBox>?
+    private var swallowedShortcuts: Set<GlobalShortcutMatch> = []
 
     private final class CallbackBox: @unchecked Sendable {
         let clock: MacroClock
         let handler: @Sendable (UnifiedInputEvent) -> Void
+        let swallowLock = NSLock()
+        var swallowed: Set<GlobalShortcutMatch>
         var tapPort: CFMachPort?
 
-        init(clock: MacroClock, handler: @escaping @Sendable (UnifiedInputEvent) -> Void) {
+        init(
+            clock: MacroClock,
+            handler: @escaping @Sendable (UnifiedInputEvent) -> Void,
+            swallowed: Set<GlobalShortcutMatch>
+        ) {
             self.clock = clock
             self.handler = handler
+            self.swallowed = swallowed
+        }
+
+        func setSwallowed(_ shortcuts: Set<GlobalShortcutMatch>) {
+            swallowLock.lock()
+            swallowed = shortcuts
+            swallowLock.unlock()
+        }
+
+        func shouldSwallow(canonicalKey: String, rawVkKey: String, modifiers: Set<String>) -> Bool {
+            swallowLock.lock()
+            defer { swallowLock.unlock() }
+            guard !swallowed.isEmpty else { return false }
+            if swallowed.contains(GlobalShortcutMatch(key: canonicalKey, modifiers: modifiers)) {
+                return true
+            }
+            return swallowed.contains(GlobalShortcutMatch(key: rawVkKey, modifiers: modifiers))
         }
     }
 
     public init(
         clock: MacroClock = UptimeClock(),
-        trustChecker: @escaping TrustChecker = { AXIsProcessTrusted() }
+        trustChecker: @escaping TrustChecker = { AXIsProcessTrusted() },
+        inputMonitoringChecker: @escaping TrustChecker = { CGPreflightListenEventAccess() }
     ) {
         self.clock = clock
         self.trustChecker = trustChecker
+        self.inputMonitoringChecker = inputMonitoringChecker
     }
 
     deinit {
@@ -208,6 +277,29 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
 
     public func isAccessibilityTrusted() -> Bool {
         trustChecker()
+    }
+
+    public func isInputMonitoringTrusted() -> Bool {
+        inputMonitoringChecker()
+    }
+
+    /// Updates the set of explicitly bound global shortcuts that `CGEventTap` may selectively swallow.
+    /// Normal typing and any key combination not in `shortcuts` are ALWAYS passed through untouched.
+    public func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {
+        lock.lock()
+        swallowedShortcuts = shortcuts
+        let box = retainedBox?.takeUnretainedValue()
+        lock.unlock()
+        box?.setSwallowed(shortcuts)
+    }
+
+    /// Pure helper evaluating whether a key event matches the active selective-swallow table.
+    public func shouldSwallow(key: String, modifiers: Set<String>) -> Bool {
+        lock.lock()
+        let current = swallowedShortcuts
+        lock.unlock()
+        guard !current.isEmpty else { return false }
+        return current.contains(GlobalShortcutMatch(key: key, modifiers: modifiers))
     }
 
     public func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {
@@ -219,7 +311,11 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
             throw GlobalHotkeyError.accessibilityPermissionDenied
         }
 
-        let box = CallbackBox(clock: clock, handler: handler)
+        lock.lock()
+        let initialSwallowed = swallowedShortcuts
+        lock.unlock()
+
+        let box = CallbackBox(clock: clock, handler: handler, swallowed: initialSwallowed)
         let retained = Unmanaged.passRetained(box)
         let userInfo = retained.toOpaque()
         let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
@@ -235,28 +331,44 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
             }
             if type == .keyDown || type == .keyUp {
                 let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                let rawVkKey = "vk_\(keyCode)"
+                let canonicalKey = UInt16(exactly: keyCode)
+                    .flatMap { KeyCodeMap.canonicalKey(fromMacKeyCode: $0) } ?? rawVkKey
                 let mods = CGEventTapHotkeySource.extractModifiers(event.flags)
                 let unified = UnifiedInputEvent(
                     source: .globalHotkey,
-                    key: "vk_\(keyCode)",
+                    key: canonicalKey,
                     modifiers: mods,
                     phase: (type == .keyDown) ? .down : .up,
                     timestampMs: box.clock.nowMs()
                 )
                 box.handler(unified)
+                if box.shouldSwallow(canonicalKey: canonicalKey, rawVkKey: rawVkKey, modifiers: mods) {
+                    return nil
+                }
             }
             return Unmanaged.passUnretained(event)
         }
 
-        // Strictly `.listenOnly`: never mutates or posts OS-global events.
-        guard let port = CGEvent.tapCreate(
+        // Prefer `.defaultTap` so explicitly bound global shortcuts can be selectively swallowed
+        // (unmatched keys always pass through); fall back to `.listenOnly` if `.defaultTap` fails.
+        let createdPort = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: userInfo
+        ) ?? CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .listenOnly,
             eventsOfInterest: mask,
             callback: callback,
             userInfo: userInfo
-        ) else {
+        )
+
+        guard let port = createdPort else {
             retained.release()
             throw GlobalHotkeyError.eventTapCreationFailed
         }

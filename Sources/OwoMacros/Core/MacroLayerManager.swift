@@ -5,18 +5,103 @@ import OwoCtlSwift
 public enum MacroAction: Sendable, Equatable {
     /// Active low-latency Control path (`service.call`, `< 150 us` p99 target).
     case serviceCall(serviceId: String, action: String, arguments: [String: JSONValue])
+    /// Async shell command executed off the hot dispatch path via `MacroActionExecutor`.
+    case shellCommand(command: String, args: [String] = [], cwd: String? = nil)
+    /// Async clipboard text write (with optional `Cmd+V` auto-paste when Accessibility trusted).
+    case clipboardText(text: String, autoPaste: Bool = false)
     /// Passive Observation-only macro (`log.emit("macro.fired")` without RPC).
     case observeOnly(label: String)
 }
 
-/// Declarative mapping from a normalized key/gesture to an action.
-public struct MacroBinding: Sendable, Equatable {
+extension MacroAction: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case serviceId = "service_id"
+        case action
+        case arguments
+        case command
+        case args
+        case cwd
+        case text
+        case autoPaste = "auto_paste"
+        case label
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "service_call":
+            self = .serviceCall(
+                serviceId: try c.decode(String.self, forKey: .serviceId),
+                action: try c.decode(String.self, forKey: .action),
+                arguments: try c.decodeIfPresent([String: JSONValue].self, forKey: .arguments) ?? [:]
+            )
+        case "shell_command":
+            self = .shellCommand(
+                command: try c.decode(String.self, forKey: .command),
+                args: try c.decodeIfPresent([String].self, forKey: .args) ?? [],
+                cwd: try c.decodeIfPresent(String.self, forKey: .cwd)
+            )
+        case "clipboard_text":
+            self = .clipboardText(
+                text: try c.decode(String.self, forKey: .text),
+                autoPaste: try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? false
+            )
+        case "observe_only":
+            self = .observeOnly(label: try c.decode(String.self, forKey: .label))
+        default:
+            throw OwoCtlError.invalidParams("unsupported macro action kind '\(kind)'")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .serviceCall(let serviceId, let action, let arguments):
+            try c.encode("service_call", forKey: .kind)
+            try c.encode(serviceId, forKey: .serviceId)
+            try c.encode(action, forKey: .action)
+            try c.encode(arguments, forKey: .arguments)
+        case .shellCommand(let command, let args, let cwd):
+            try c.encode("shell_command", forKey: .kind)
+            try c.encode(command, forKey: .command)
+            try c.encode(args, forKey: .args)
+            try c.encodeIfPresent(cwd, forKey: .cwd)
+        case .clipboardText(let text, let autoPaste):
+            try c.encode("clipboard_text", forKey: .kind)
+            try c.encode(text, forKey: .text)
+            try c.encode(autoPaste, forKey: .autoPaste)
+        case .observeOnly(let label):
+            try c.encode("observe_only", forKey: .kind)
+            try c.encode(label, forKey: .label)
+        }
+    }
+}
+
+/// Declarative mapping from a normalized key/gesture (or device-scoped `KeybindTrigger`) to an action.
+public struct MacroBinding: Codable, Sendable, Equatable {
     public let id: String
+    public let name: String
+    public let enabled: Bool
     public let key: String
     public let modifiers: Set<String>
     public let gesture: GestureKind
+    public let trigger: KeybindTrigger?
     public let action: MacroAction
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case enabled
+        case key
+        case modifiers
+        case gesture
+        case trigger
+        case action
+    }
+
+    /// Backwards-compatible initializer preserved for existing tests and default hardware bindings.
     public init(
         id: String,
         key: String,
@@ -25,13 +110,115 @@ public struct MacroBinding: Sendable, Equatable {
         action: MacroAction
     ) {
         self.id = id
+        self.name = id
+        self.enabled = true
         self.key = key
         self.modifiers = modifiers
         self.gesture = gesture
+        self.trigger = nil
         self.action = action
     }
 
+    /// Extended initializer supporting `name`, `enabled`, and structured device/global `KeybindTrigger`.
+    public init(
+        id: String,
+        name: String,
+        enabled: Bool = true,
+        trigger: KeybindTrigger,
+        action: MacroAction
+    ) {
+        self.id = id
+        self.name = name.isEmpty ? id : name
+        self.enabled = enabled
+        self.key = trigger.key
+        self.modifiers = trigger.modifiers
+        self.gesture = trigger.gesture
+        self.trigger = trigger
+        self.action = action
+    }
+
+    public init(
+        id: String,
+        name: String,
+        enabled: Bool = true,
+        key: String,
+        modifiers: Set<String> = [],
+        gesture: GestureKind,
+        trigger: KeybindTrigger? = nil,
+        action: MacroAction
+    ) {
+        self.id = id
+        self.name = name.isEmpty ? id : name
+        self.enabled = enabled
+        self.key = trigger?.key ?? key
+        self.modifiers = trigger?.modifiers ?? modifiers
+        self.gesture = trigger?.gesture ?? gesture
+        self.trigger = trigger
+        self.action = action
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        let enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        let trigger = try c.decodeIfPresent(KeybindTrigger.self, forKey: .trigger)
+        let key = try c.decodeIfPresent(String.self, forKey: .key) ?? trigger?.key ?? ""
+        let modList = try c.decodeIfPresent([String].self, forKey: .modifiers)
+        let modifiers = modList.map(Set.init) ?? trigger?.modifiers ?? []
+        let gesture = try c.decodeIfPresent(GestureKind.self, forKey: .gesture) ?? trigger?.gesture ?? .singleTap
+        let action = try c.decode(MacroAction.self, forKey: .action)
+        self.init(
+            id: id,
+            name: name,
+            enabled: enabled,
+            key: key,
+            modifiers: modifiers,
+            gesture: gesture,
+            trigger: trigger,
+            action: action
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(key, forKey: .key)
+        try c.encode(modifiers.sorted(), forKey: .modifiers)
+        try c.encode(gesture, forKey: .gesture)
+        try c.encodeIfPresent(trigger, forKey: .trigger)
+        try c.encode(action, forKey: .action)
+    }
+
     public func matches(_ resolved: ResolvedGesture) -> Bool {
+        guard enabled else { return false }
+
+        if let trigger {
+            switch trigger.scope {
+            case .device:
+                // Device-scoped bindings (e.g. Wooting UwU) NEVER match untagged/main keyboard events.
+                guard resolved.deviceVid != nil || resolved.deviceName != nil else {
+                    return false
+                }
+                if let reqVid = trigger.deviceVid, resolved.deviceVid != reqVid {
+                    return false
+                }
+                if let reqPid = trigger.devicePid, resolved.devicePid != reqPid {
+                    return false
+                }
+                if trigger.deviceVid == nil, let reqName = trigger.deviceName, resolved.deviceName != reqName {
+                    return false
+                }
+            case .global:
+                // Global shortcuts do not hijack dedicated USB HID keypad presses.
+                if resolved.source == .hidKeypad {
+                    return false
+                }
+            }
+        }
+
         if modifiers != resolved.modifiers {
             return false
         }
@@ -39,7 +226,10 @@ public struct MacroBinding: Sendable, Equatable {
         case (.chord(let expected), .chord(let actual)):
             return expected.sorted() == actual.sorted()
         case (.keyDown, .keyDown), (.singleTap, .singleTap), (.doubleTap, .doubleTap), (.hold, .hold):
-            return key == resolved.key
+            if key == resolved.key {
+                return true
+            }
+            return KeyCodeMap.normalizeKey(key) == KeyCodeMap.normalizeKey(resolved.key)
         default:
             return false
         }

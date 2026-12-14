@@ -41,11 +41,15 @@ public struct GestureTimingConfig: Sendable, Equatable {
 /// - `0 ms` key-down dispatch when `zeroDownLag` is active (e.g. `StateTable` `macro_layers[]`).
 public final class GestureEngine {
     private struct ActivePress {
+        let trackKey: String
         let key: String
         let source: InputSource
         let modifiers: Set<String>
         let downMs: UInt64
         let mask: KeyCapabilityMask
+        let deviceVid: UInt16?
+        let devicePid: UInt16?
+        let deviceName: String?
         var consumedByChord: Bool = false
         var consumedByHold: Bool = false
         var consumedByDoubleTap: Bool = false
@@ -59,9 +63,12 @@ public final class GestureEngine {
         let downMs: UInt64
         let upMs: UInt64
         let mask: KeyCapabilityMask
+        let deviceVid: UInt16?
+        let devicePid: UInt16?
+        let deviceName: String?
     }
 
-    public let config: GestureTimingConfig
+    public private(set) var config: GestureTimingConfig
     private let defaultCapabilityMask: KeyCapabilityMask
     private let keyCapabilities: [String: KeyCapabilityMask]
     private var activePresses: [String: ActivePress] = [:]
@@ -76,6 +83,18 @@ public final class GestureEngine {
         self.config = config
         self.defaultCapabilityMask = defaultCapabilityMask
         self.keyCapabilities = keyCapabilities
+    }
+
+    /// Hot-swaps timing thresholds (e.g. on live `config.changed` reload).
+    public func updateConfig(_ newConfig: GestureTimingConfig) {
+        self.config = newConfig
+    }
+
+    private static func trackingKey(for event: UnifiedInputEvent) -> String {
+        guard let vid = event.deviceVid else {
+            return event.key
+        }
+        return "\(vid):\(event.devicePid ?? 0):\(event.key)"
     }
 
     /// Returns the effective capability mask for `key`.
@@ -131,7 +150,10 @@ public final class GestureEngine {
                         kind: .singleTap,
                         source: pending.source,
                         resolvedAtMs: resolvedAt,
-                        latencyMs: (resolvedAt >= pending.downMs) ? (resolvedAt - pending.downMs) : 0
+                        latencyMs: (resolvedAt >= pending.downMs) ? (resolvedAt - pending.downMs) : 0,
+                        deviceVid: pending.deviceVid,
+                        devicePid: pending.devicePid,
+                        deviceName: pending.deviceName
                     )
                 )
             }
@@ -153,8 +175,8 @@ public final class GestureEngine {
         for press in holdCandidates {
             var updated = press
             updated.consumedByHold = true
-            activePresses[press.key] = updated
-            chordOrder.removeAll { $0 == press.key }
+            activePresses[press.trackKey] = updated
+            chordOrder.removeAll { $0 == press.trackKey }
             emitted.append(
                 ResolvedGesture(
                     key: press.key,
@@ -163,7 +185,10 @@ public final class GestureEngine {
                     kind: .hold,
                     source: press.source,
                     resolvedAtMs: nowMs,
-                    latencyMs: nowMs - press.downMs
+                    latencyMs: nowMs - press.downMs,
+                    deviceVid: press.deviceVid,
+                    devicePid: press.devicePid,
+                    deviceName: press.deviceName
                 )
             )
         }
@@ -176,23 +201,28 @@ public final class GestureEngine {
         mask: KeyCapabilityMask,
         zeroDownLag: Bool
     ) -> [ResolvedGesture] {
+        let trackKey = Self.trackingKey(for: event)
         // Ignore duplicate key-repeat downs while already pressed.
-        if activePresses[event.key] != nil {
+        if activePresses[trackKey] != nil {
             return []
         }
 
         // Zero-lag active macro layer or explicit `.immediateDown` key fires immediately on key-down.
         if zeroDownLag || mask.contains(.immediateDown) {
-            pendingSingleTaps.removeValue(forKey: event.key)
+            pendingSingleTaps.removeValue(forKey: trackKey)
             var press = ActivePress(
+                trackKey: trackKey,
                 key: event.key,
                 source: event.source,
                 modifiers: event.modifiers,
                 downMs: event.timestampMs,
-                mask: mask
+                mask: mask,
+                deviceVid: event.deviceVid,
+                devicePid: event.devicePid,
+                deviceName: event.deviceName
             )
             press.consumedByImmediateDown = true
-            activePresses[event.key] = press
+            activePresses[trackKey] = press
             return [
                 ResolvedGesture(
                     key: event.key,
@@ -201,7 +231,10 @@ public final class GestureEngine {
                     kind: .keyDown,
                     source: event.source,
                     resolvedAtMs: event.timestampMs,
-                    latencyMs: 0
+                    latencyMs: 0,
+                    deviceVid: event.deviceVid,
+                    devicePid: event.devicePid,
+                    deviceName: event.deviceName
                 )
             ]
         }
@@ -209,21 +242,25 @@ public final class GestureEngine {
         var emitted: [ResolvedGesture] = []
 
         // Check pending double-tap (`<= 280 ms` since first tap release AND identical modifiers).
-        if mask.contains(.doubleTap), let pending = pendingSingleTaps[event.key] {
+        if mask.contains(.doubleTap), let pending = pendingSingleTaps[trackKey] {
             if pending.modifiers == event.modifiers,
                 event.timestampMs >= pending.upMs,
                 (event.timestampMs - pending.upMs) <= config.doubleTapWindowMs
             {
-                pendingSingleTaps.removeValue(forKey: event.key)
+                pendingSingleTaps.removeValue(forKey: trackKey)
                 var press = ActivePress(
+                    trackKey: trackKey,
                     key: event.key,
                     source: event.source,
                     modifiers: event.modifiers,
                     downMs: event.timestampMs,
-                    mask: mask
+                    mask: mask,
+                    deviceVid: event.deviceVid,
+                    devicePid: event.devicePid,
+                    deviceName: event.deviceName
                 )
                 press.consumedByDoubleTap = true
-                activePresses[event.key] = press
+                activePresses[trackKey] = press
                 let latency = (event.timestampMs >= pending.downMs)
                     ? (event.timestampMs - pending.downMs) : 0
                 return [
@@ -234,12 +271,15 @@ public final class GestureEngine {
                         kind: .doubleTap,
                         source: event.source,
                         resolvedAtMs: event.timestampMs,
-                        latencyMs: latency
+                        latencyMs: latency,
+                        deviceVid: event.deviceVid,
+                        devicePid: event.devicePid,
+                        deviceName: event.deviceName
                     )
                 ]
             } else if pending.modifiers != event.modifiers {
                 // Modifier mismatch: flush prior pending tap as singleTap (if permitted) and start fresh.
-                pendingSingleTaps.removeValue(forKey: event.key)
+                pendingSingleTaps.removeValue(forKey: trackKey)
                 if pending.mask.contains(.singleTap) {
                     let latency = (pending.upMs >= pending.downMs) ? (pending.upMs - pending.downMs) : 0
                     emitted.append(
@@ -250,7 +290,10 @@ public final class GestureEngine {
                             kind: .singleTap,
                             source: pending.source,
                             resolvedAtMs: event.timestampMs,
-                            latencyMs: latency
+                            latencyMs: latency,
+                            deviceVid: pending.deviceVid,
+                            devicePid: pending.devicePid,
+                            deviceName: pending.deviceName
                         )
                     )
                 }
@@ -258,18 +301,22 @@ public final class GestureEngine {
         }
 
         let press = ActivePress(
+            trackKey: trackKey,
             key: event.key,
             source: event.source,
             modifiers: event.modifiers,
             downMs: event.timestampMs,
-            mask: mask
+            mask: mask,
+            deviceVid: event.deviceVid,
+            devicePid: event.devicePid,
+            deviceName: event.deviceName
         )
-        activePresses[event.key] = press
+        activePresses[trackKey] = press
 
-        // Check 3-key chord (`<= 60 ms` across participating `.chord`-capable pressed keys).
+        // Check 3-key chord (`<= 60 ms` across participating `.chord`-capable pressed keys from same device).
         if mask.contains(.chord) {
-            chordOrder.removeAll { existingKey in
-                guard let existing = activePresses[existingKey],
+            chordOrder.removeAll { existingTrackKey in
+                guard let existing = activePresses[existingTrackKey],
                     !existing.consumedByChord,
                     !existing.consumedByHold,
                     !existing.consumedByDoubleTap,
@@ -281,27 +328,32 @@ public final class GestureEngine {
                     || (event.timestampMs - existing.downMs) > config.chordWindowMs
             }
 
-            chordOrder.append(event.key)
+            chordOrder.append(trackKey)
 
-            if chordOrder.count >= config.chordSize {
-                let participatingKeys = Array(chordOrder.prefix(config.chordSize))
-                let presses = participatingKeys.compactMap { activePresses[$0] }
+            let sameDeviceChord = chordOrder.filter { tk in
+                guard let p = activePresses[tk] else { return false }
+                return p.deviceVid == event.deviceVid && p.devicePid == event.devicePid
+            }
+            if sameDeviceChord.count >= config.chordSize {
+                let participatingTrackKeys = Array(sameDeviceChord.prefix(config.chordSize))
+                let presses = participatingTrackKeys.compactMap { activePresses[$0] }
                 if presses.count == config.chordSize,
                     let earliestDown = presses.map(\.downMs).min(),
                     event.timestampMs >= earliestDown,
                     (event.timestampMs - earliestDown) <= config.chordWindowMs
                 {
-                    let sortedKeys = participatingKeys.sorted()
+                    let sortedKeys = presses.map(\.key).sorted()
                     var combinedMods = Set<String>()
-                    for key in participatingKeys {
-                        if var p = activePresses[key] {
+                    let participatingSet = Set(participatingTrackKeys)
+                    for tk in participatingTrackKeys {
+                        if var p = activePresses[tk] {
                             p.consumedByChord = true
-                            activePresses[key] = p
+                            activePresses[tk] = p
                             combinedMods.formUnion(p.modifiers)
                         }
-                        pendingSingleTaps.removeValue(forKey: key)
+                        pendingSingleTaps.removeValue(forKey: tk)
                     }
-                    chordOrder.removeFirst(config.chordSize)
+                    chordOrder.removeAll { participatingSet.contains($0) }
                     emitted.append(
                         ResolvedGesture(
                             key: sortedKeys.joined(separator: "+"),
@@ -310,7 +362,10 @@ public final class GestureEngine {
                             kind: .chord(keys: sortedKeys),
                             source: event.source,
                             resolvedAtMs: event.timestampMs,
-                            latencyMs: event.timestampMs - earliestDown
+                            latencyMs: event.timestampMs - earliestDown,
+                            deviceVid: event.deviceVid,
+                            devicePid: event.devicePid,
+                            deviceName: event.deviceName
                         )
                     )
                 }
@@ -324,8 +379,9 @@ public final class GestureEngine {
         _ event: UnifiedInputEvent,
         mask: KeyCapabilityMask
     ) -> [ResolvedGesture] {
-        chordOrder.removeAll { $0 == event.key }
-        guard let press = activePresses.removeValue(forKey: event.key) else {
+        let trackKey = Self.trackingKey(for: event)
+        chordOrder.removeAll { $0 == trackKey }
+        guard let press = activePresses.removeValue(forKey: trackKey) else {
             return []
         }
 
@@ -337,13 +393,16 @@ public final class GestureEngine {
 
         // If `.doubleTap` is enabled, wait up to `280 ms` before resolving `.singleTap`.
         if mask.contains(.doubleTap) {
-            pendingSingleTaps[press.key] = PendingSingleTap(
+            pendingSingleTaps[trackKey] = PendingSingleTap(
                 key: press.key,
                 source: press.source,
                 modifiers: press.modifiers,
                 downMs: press.downMs,
                 upMs: event.timestampMs,
-                mask: mask
+                mask: mask,
+                deviceVid: press.deviceVid,
+                devicePid: press.devicePid,
+                deviceName: press.deviceName
             )
             return []
         }
@@ -358,7 +417,10 @@ public final class GestureEngine {
                     kind: .singleTap,
                     source: press.source,
                     resolvedAtMs: event.timestampMs,
-                    latencyMs: (event.timestampMs >= press.downMs) ? (event.timestampMs - press.downMs) : 0
+                    latencyMs: (event.timestampMs >= press.downMs) ? (event.timestampMs - press.downMs) : 0,
+                    deviceVid: press.deviceVid,
+                    devicePid: press.devicePid,
+                    deviceName: press.deviceName
                 )
             ]
         }
