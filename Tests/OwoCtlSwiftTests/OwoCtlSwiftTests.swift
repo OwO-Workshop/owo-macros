@@ -140,6 +140,98 @@ final class OwoCtlSwiftTests: XCTestCase {
         XCTAssertNoThrow(try ProtocolVersion(parsing: "2.0.0"))
     }
 
+    func testHelloSnapshotAndHelloResultWireCompatibility() throws {
+        let decoder = JSONDecoder()
+
+        // v2 wire format: `owod` omits `theme_preset` (`None`, `skip_serializing_if = "Option::is_none"`).
+        let v2Snap = try decoder.decode(HelloSnapshot.self, from: Data(#"{"config_rev":1}"#.utf8))
+        XCTAssertEqual(v2Snap, HelloSnapshot(themePreset: "owo_brass", configRev: 1))
+
+        // v2 wire format with unknown forward-compat field.
+        let forwardSnap = try decoder.decode(
+            HelloSnapshot.self,
+            from: Data(#"{"config_rev":4,"future_snap":42}"#.utf8)
+        )
+        XCTAssertEqual(forwardSnap, HelloSnapshot(themePreset: "owo_brass", configRev: 4))
+
+        // Explicit null `theme_preset` and empty object defaults.
+        let nullPresetSnap = try decoder.decode(
+            HelloSnapshot.self,
+            from: Data(#"{"theme_preset":null,"config_rev":5}"#.utf8)
+        )
+        XCTAssertEqual(nullPresetSnap, HelloSnapshot(themePreset: "owo_brass", configRev: 5))
+
+        let emptySnap = try decoder.decode(HelloSnapshot.self, from: Data(#"{}"#.utf8))
+        XCTAssertEqual(emptySnap, HelloSnapshot(themePreset: "owo_brass", configRev: 0))
+
+        // Legacy wire format with `theme_preset` present.
+        let legacyBrass = try decoder.decode(
+            HelloSnapshot.self,
+            from: Data(#"{"theme_preset":"owo_brass","config_rev":1}"#.utf8)
+        )
+        XCTAssertEqual(legacyBrass, HelloSnapshot(themePreset: "owo_brass", configRev: 1))
+
+        let legacyCustom = try decoder.decode(
+            HelloSnapshot.self,
+            from: Data(#"{"theme_preset":"midnight_teal","config_rev":9}"#.utf8)
+        )
+        XCTAssertEqual(legacyCustom, HelloSnapshot(themePreset: "midnight_teal", configRev: 9))
+
+        // Malformed `theme_preset` type still fails closed.
+        XCTAssertThrowsError(
+            try decoder.decode(HelloSnapshot.self, from: Data(#"{"theme_preset":123,"config_rev":1}"#.utf8))
+        )
+
+        // Full `HelloResult` matching live `owod` v2 payload (omits `theme_preset`, includes `protocol_compat`
+        // and unknown forward-compat snapshot key, omits optional `features`/`client_id`/`hub_epoch`).
+        let liveV2HelloJSON = Data(#"""
+        {
+          "protocol": "owo-ctl",
+          "negotiated_protocol_version": "2.0.0",
+          "server_protocol_version": "2.0.0",
+          "server_min_protocol_version": "2.0.0",
+          "protocol_compat": "current",
+          "daemon_version": "2.0.0",
+          "session_id": "ses_0123456789abcdef",
+          "max_frame_bytes": 262144,
+          "ping_interval_ms": 0,
+          "idle_timeout_ms": 45000,
+          "capabilities": ["registry", "state"],
+          "snapshot": {"config_rev": 1, "future_snap": 42}
+        }
+        """#.utf8)
+        let v2Result = try decoder.decode(HelloResult.self, from: liveV2HelloJSON)
+        try v2Result.validate()
+        XCTAssertEqual(v2Result.snapshot, HelloSnapshot(themePreset: "owo_brass", configRev: 1))
+        XCTAssertTrue(v2Result.features.isEmpty)
+        XCTAssertNil(v2Result.clientId)
+        XCTAssertNil(v2Result.hubEpoch)
+
+        // Legacy `HelloResult` with `theme_preset` present via `decodeFromJSONObject` (client handshake path).
+        let legacyObj: [String: JSONValue] = [
+            "protocol": .string("owo-ctl"),
+            "negotiated_protocol_version": .string("2.0.0"),
+            "server_protocol_version": .string("2.0.0"),
+            "server_min_protocol_version": .string("2.0.0"),
+            "daemon_version": .string("2.0.0"),
+            "session_id": .string("ses_0123456789abcdef"),
+            "max_frame_bytes": .uint(UInt64(MAX_FRAME_BYTES)),
+            "ping_interval_ms": .uint(0),
+            "idle_timeout_ms": .uint(45_000),
+            "capabilities": .array([.string("registry")]),
+            "snapshot": .object(["theme_preset": .string("owo_brass"), "config_rev": .uint(1)]),
+            "features": .array([.string(FEATURE_INBAND_STREAMS)]),
+            "client_id": .string("cli_legacy"),
+            "hub_epoch": .uint(2),
+        ]
+        let legacyResult = try decodeFromJSONObject(HelloResult.self, from: legacyObj)
+        try legacyResult.validate()
+        XCTAssertEqual(legacyResult.snapshot, HelloSnapshot(themePreset: "owo_brass", configRev: 1))
+        XCTAssertEqual(legacyResult.features, [FEATURE_INBAND_STREAMS])
+        XCTAssertEqual(legacyResult.clientId, "cli_legacy")
+        XCTAssertEqual(legacyResult.hubEpoch, 2)
+    }
+
     func testJsonDepthLimit64PassesAnd65FailsClosed() throws {
         let okNested = Data((String(repeating: "[", count: 64) + String(repeating: "]", count: 64)).utf8)
         XCTAssertNoThrow(try WireCodec.checkJsonDepth(okNested, maxDepth: 64))
