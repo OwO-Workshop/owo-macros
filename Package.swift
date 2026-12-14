@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "owo-macros-v2",
+    name: "owo-macros",
     platforms: [
         .macOS(.v15)
     ],

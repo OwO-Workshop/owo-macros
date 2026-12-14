@@ -1105,7 +1105,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         return try processInput(event, callStack: callStack, reactionDepth: reactionDepth)
     }
 
-    /// Executes an in-process `macros.inject` batch (`OwO-Workshop/owo-core-v2#2`) with zero
+    /// Executes an in-process `macros.inject` batch (`OwO-Workshop/owo-core#2`) with zero
     /// OS-global `CGEvent` synthesis. Tracks a deterministic virtual timestamp offset so
     /// `.keyHold` and `.advanceMs` work identically under both `ManualClock` and `UptimeClock`.
     public func handleInjectBatch(

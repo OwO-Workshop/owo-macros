@@ -3,7 +3,7 @@
   "service_id": "macros",
   "version": "2.0.0",
   "name": "OwO Macros",
-  "description": "Headless macOS global hotkey and hardware input macro router with StateTable-triggered macro_layers[].",
+  "description": "Native macOS Wooting UwU HID keypad, global hotkey, and owod macro router with a menu-bar NSStatusItem and Variant C Studio Window.",
   "transport": "owod",
   "bundle_name": "OwO Macros.app",
   "executable_rel": "Contents/MacOS/owo-macrosd",
