@@ -1361,7 +1361,7 @@ public struct EventSubscribeResult: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - In-Process Headless Inject Contract (`OwO-Workshop/owo-core-v2#2`)
+// MARK: - In-Process Headless Inject Contract (`OwO-Workshop/owo-core#2`)
 
 public enum InjectEvent: Sendable, Equatable {
     case keyDown(key: String, modifiers: [String])

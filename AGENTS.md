@@ -1,4 +1,4 @@
-# Agent Guide — `OwO-Workshop/owo-macros-v2`
+# Agent Guide — `OwO-Workshop/owo-macros`
 
 Headless macOS global hotkey and macro daemon (`CGEventTap` + `owo-ctl`) for **The OwO Line v2 ("Playfully Powerful")**.
 
@@ -14,7 +14,7 @@ Headless macOS global hotkey and macro daemon (`CGEventTap` + `owo-ctl`) for **T
 ## Ticket runbook
 
 - Merge level: Free rein. Agents may merge after reviews and checks pass (`RULE-013`).
-- Deploy: no deploy. Merging to `main` ships nothing on its own; releases are bottled separately via `OwO-Workshop/homebrew-owo-v2`.
+- Deploy: no deploy. Merging to `main` ships nothing on its own; releases are bottled separately via `OwO-Workshop/homebrew-owo`.
 - Merge deploys: no.
 - Autonomous deploy: no.
 - Deploy window and freeze: none.

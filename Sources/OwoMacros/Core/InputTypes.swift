@@ -11,7 +11,7 @@ public enum InputSource: String, Codable, Sendable, Equatable {
     case hidKeypad = "hid_keypad"
     /// Host global hotkey intercepted via macOS `CGEventTap`.
     case globalHotkey = "cg_event_tap"
-    /// In-process synthetic input delivered via `macros.inject` (`OwO-Workshop/owo-core-v2#2`).
+    /// In-process synthetic input delivered via `macros.inject` (`OwO-Workshop/owo-core#2`).
     case injected = "macros.inject"
 }
 
