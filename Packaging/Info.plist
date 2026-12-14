@@ -8,6 +8,8 @@
 	<string>OwO Macros</string>
 	<key>CFBundleExecutable</key>
 	<string>owo-macrosd</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.owo.macrosd</string>
 	<key>CFBundleInfoDictionaryVersion</key>

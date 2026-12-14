@@ -43,11 +43,17 @@ if [ ! -x "$BINARY_PATH" ]; then
   exit 1
 fi
 
+if [ ! -s "$ROOT_DIR/Packaging/AppIcon.icns" ]; then
+  echo "ERROR: app icon not found at $ROOT_DIR/Packaging/AppIcon.icns" >&2
+  exit 1
+fi
+
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
 
 install -m 0755 "$BINARY_PATH" "$BUNDLE_DIR/Contents/MacOS/owo-macrosd"
 install -m 0644 "$ROOT_DIR/Packaging/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
+install -m 0644 "$ROOT_DIR/Packaging/AppIcon.icns" "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
 install -m 0644 "$ROOT_DIR/owo-component.json" "$BUNDLE_DIR/Contents/Resources/owo-component.json"
 
 if [ -n "$VERSION_OVERRIDE" ]; then
@@ -59,6 +65,16 @@ fi
 find "$BUNDLE_DIR" -type d -exec chmod 0755 {} +
 find "$BUNDLE_DIR" -type f ! -path "$BUNDLE_DIR/Contents/MacOS/*" -exec chmod 0644 {} +
 chmod 0755 "$BUNDLE_DIR/Contents/MacOS/owo-macrosd"
+
+if [ ! -s "$BUNDLE_DIR/Contents/Resources/AppIcon.icns" ]; then
+  echo "ERROR: bundled icon missing at $BUNDLE_DIR/Contents/Resources/AppIcon.icns" >&2
+  exit 1
+fi
+ICON_FILE_KEY="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$BUNDLE_DIR/Contents/Info.plist")"
+if [ "$ICON_FILE_KEY" != "AppIcon" ]; then
+  echo "ERROR: expected CFBundleIconFile=AppIcon, got '$ICON_FILE_KEY'" >&2
+  exit 1
+fi
 
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 echo "Assembled $BUNDLE_DIR"

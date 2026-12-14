@@ -376,6 +376,7 @@ private func runWindowMode(socketArg: String?) -> Int32 {
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    app.applicationIconImage = MacrosAppIcon.resolveApplicationIcon()
 
     let vault = MacroVault()
     let bridge = MacroDaemonRuntimeBridge()

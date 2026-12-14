@@ -509,4 +509,100 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         )
         XCTAssertEqual(try MacrosCLIOptions.parse([cliExe, "--headless"]), .headless(socketArg: nil, once: false))
     }
+
+    // MARK: - 6. Official AppIcon Resolution & Programmatic Fallback Badge
+
+    @MainActor
+    func testAppIconResolvesBundleIcnsAndFallsBackToProgrammaticBadge() throws {
+        let root = try makeTempDir(prefix: "owo-app-icon")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Bundle without AppIcon.icns must fall back to the programmatic pixel-head badge.
+        let emptyBundleURL = root.appendingPathComponent("Empty.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyBundleURL, withIntermediateDirectories: true)
+        let emptyBundle = try XCTUnwrap(Bundle(url: emptyBundleURL))
+
+        let fallback = MacrosAppIcon.resolveApplicationIcon(bundle: emptyBundle)
+        XCTAssertTrue(fallback.isValid)
+        XCTAssertFalse(fallback.isTemplate)
+        XCTAssertEqual(fallback.size, MacrosAppIcon.fallbackSize)
+
+        // Rasterize fallback at 1024x1024 sRGB and verify key spec coordinates.
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 1024,
+            pixelsHigh: 1024,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        fallback.draw(in: NSRect(x: 0, y: 0, width: 1024, height: 1024))
+        NSGraphicsContext.restoreGraphicsState()
+
+        func pixelHex(_ x: Int, _ y: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+            let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+            let r = Int(round((color?.redComponent ?? 0) * 255))
+            let g = Int(round((color?.greenComponent ?? 0) * 255))
+            let b = Int(round((color?.blueComponent ?? 0) * 255))
+            let a = Int(round((color?.alphaComponent ?? 0) * 255))
+            return (r, g, b, a)
+        }
+
+        // Transparent corner outside rounded tile.
+        XCTAssertEqual(pixelHex(10, 10).a, 0)
+        // Inner border stroke (#232b3a) along top center edge (x=512, y=106).
+        let borderPx = pixelHex(512, 106)
+        XCTAssertEqual(borderPx.a, 255)
+        XCTAssertEqual(borderPx.r, 0x23, accuracy: 2)
+        XCTAssertEqual(borderPx.g, 0x2B, accuracy: 2)
+        XCTAssertEqual(borderPx.b, 0x3A, accuracy: 2)
+        // Dark slate tile fill (#141923) at (200, 200).
+        let tilePx = pixelHex(200, 200)
+        XCTAssertEqual(tilePx.a, 255)
+        XCTAssertEqual(tilePx.r, 0x14, accuracy: 2)
+        XCTAssertEqual(tilePx.g, 0x19, accuracy: 2)
+        XCTAssertEqual(tilePx.b, 0x23, accuracy: 2)
+        // Silhouette (#cbd5e1) inside left ear (3,3,2,2) -> center (384, 384).
+        let earPx = pixelHex(384, 384)
+        XCTAssertEqual(earPx.r, 0xCB, accuracy: 2)
+        XCTAssertEqual(earPx.g, 0xD5, accuracy: 2)
+        XCTAssertEqual(earPx.b, 0xE1, accuracy: 2)
+        // Eyes (#0f131a) inside left eye (5,7,2,2) -> center (448, 512).
+        let eyePx = pixelHex(448, 512)
+        XCTAssertEqual(eyePx.r, 0x0F, accuracy: 2)
+        XCTAssertEqual(eyePx.g, 0x13, accuracy: 2)
+        XCTAssertEqual(eyePx.b, 0x1A, accuracy: 2)
+        // Calm mouth (#7c8ba3) inside (7,10,2,1) -> center (512, 592).
+        let mouthPx = pixelHex(512, 592)
+        XCTAssertEqual(mouthPx.r, 0x7C, accuracy: 2)
+        XCTAssertEqual(mouthPx.g, 0x8B, accuracy: 2)
+        XCTAssertEqual(mouthPx.b, 0xA3, accuracy: 2)
+
+        // Bundle containing Packaging/AppIcon.icns loads it directly.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let packagedIcns = repoRoot.appendingPathComponent("Packaging/AppIcon.icns")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: packagedIcns.path))
+
+        let icnsBundleURL = root.appendingPathComponent("WithIcon.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: icnsBundleURL, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(
+            at: packagedIcns,
+            to: icnsBundleURL.appendingPathComponent("AppIcon.icns")
+        )
+        let icnsBundle = try XCTUnwrap(Bundle(url: icnsBundleURL))
+        let loaded = MacrosAppIcon.resolveApplicationIcon(bundle: icnsBundle)
+        XCTAssertTrue(loaded.isValid)
+        XCTAssertFalse(loaded.isTemplate)
+        XCTAssertGreaterThan(loaded.size.width, 0)
+        XCTAssertGreaterThan(loaded.size.height, 0)
+    }
 }
