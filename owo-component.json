@@ -67,6 +67,14 @@
         "default": 600,
         "x-owo-scope": "product",
         "x-owo-widget": "slider"
+      },
+      "macros.seize_wooting_uwu": {
+        "type": "boolean",
+        "default": false,
+        "title": "Exclusive Wooting UwU Seize",
+        "description": "Exclusively seize the Wooting UwU keypad via IOHIDManager so bound keys trigger macros without typing stray letters into focused apps.",
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
       }
     }
   }

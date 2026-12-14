@@ -3,9 +3,14 @@ import Darwin
 import Foundation
 import OwoCtlSwift
 
-/// Lock-guarded bounded FIFO bridging background `CGEventTap` callbacks to the single-threaded
+private struct HotkeySourceBox: @unchecked Sendable {
+    let source: GlobalHotkeySource
+    init(_ source: GlobalHotkeySource) { self.source = source }
+}
+
+/// Lock-guarded bounded FIFO bridging background `CGEventTap` / `IOHIDManager` callbacks to the
 /// daemon poll loop so `OwoCtlClient` is never touched from a `CFRunLoop` thread.
-private final class HotkeyEventQueue: @unchecked Sendable {
+private final class InputEventQueue: @unchecked Sendable {
     private let lock = NSLock()
     private let capacity: Int
     private var buffer: [UnifiedInputEvent] = []
@@ -33,29 +38,36 @@ private final class HotkeyEventQueue: @unchecked Sendable {
     }
 }
 
-/// Runs a `GlobalHotkeySource` on a dedicated `Thread` with an active `CFRunLoop` and tears it
-/// down deterministically on `stop()`, failing closed on TCC permission errors.
-private final class GlobalHotkeyLoop: @unchecked Sendable {
+/// Runs `GlobalHotkeySource` and optional `HidKeypadSource` independently on a dedicated `Thread`
+/// with an active `CFRunLoop`, tearing both down deterministically on `stop()` and failing closed
+/// per-source on TCC permission errors.
+private final class DaemonInputLoop: @unchecked Sendable {
     typealias ErrorLogger = @Sendable (String, Error, [String: JSONValue]) -> Void
 
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         let startedSem = DispatchSemaphore(value: 0)
         let exitedSem = DispatchSemaphore(value: 0)
-        let source: GlobalHotkeySource
+        let hotkeySource: GlobalHotkeySource
+        let hidSource: HidKeypadSource?
         let onEvent: @Sendable (UnifiedInputEvent) -> Void
+        let onDevicesChanged: @Sendable ([HidDeviceInfo]) -> Void
         let onError: ErrorLogger
         var runLoop: CFRunLoop?
         var threadStarted = false
         var stopped = false
 
         init(
-            source: GlobalHotkeySource,
+            hotkeySource: GlobalHotkeySource,
+            hidSource: HidKeypadSource?,
             onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
+            onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
             onError: @escaping ErrorLogger
         ) {
-            self.source = source
+            self.hotkeySource = hotkeySource
+            self.hidSource = hidSource
             self.onEvent = onEvent
+            self.onDevicesChanged = onDevicesChanged
             self.onError = onError
         }
     }
@@ -63,11 +75,19 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
     private let state: State
 
     init(
-        source: GlobalHotkeySource,
+        hotkeySource: GlobalHotkeySource,
+        hidSource: HidKeypadSource?,
         onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
+        onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
         onError: @escaping ErrorLogger
     ) {
-        self.state = State(source: source, onEvent: onEvent, onError: onError)
+        self.state = State(
+            hotkeySource: hotkeySource,
+            hidSource: hidSource,
+            onEvent: onEvent,
+            onDevicesChanged: onDevicesChanged,
+            onError: onError
+        )
     }
 
     deinit {
@@ -87,7 +107,7 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
         let thread = Thread {
             Self.runWorker(state: shared)
         }
-        thread.name = "owo-macros.hotkey-runloop"
+        thread.name = "owo-macros.input-runloop"
         thread.start()
         shared.startedSem.wait()
     }
@@ -103,8 +123,6 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
         let rl = state.runLoop
         state.lock.unlock()
 
-        // Teardown `state.source` exclusively on the CFRunLoop thread after CFRunLoopRun exits so
-        // an in-flight CGEventTap callback can never race against CallbackBox release.
         if let rl {
             CFRunLoopStop(rl)
             CFRunLoopWakeUp(rl)
@@ -112,7 +130,8 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
         if shouldWait {
             state.exitedSem.wait()
         } else {
-            state.source.stop()
+            state.hotkeySource.stop()
+            state.hidSource?.stop()
         }
     }
 
@@ -126,7 +145,8 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
         }
 
         defer {
-            state.source.stop()
+            state.hotkeySource.stop()
+            state.hidSource?.stop()
             state.lock.lock()
             state.runLoop = nil
             state.lock.unlock()
@@ -139,7 +159,6 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
             return
         }
 
-        // Keep the CFRunLoop alive until CFRunLoopStop even when a test fake adds no CFRunLoopSource.
         var timerContext = CFRunLoopTimerContext()
         let keepAlive = CFRunLoopTimerCreate(
             kCFAllocatorDefault,
@@ -159,8 +178,11 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
             }
         }
 
+        var anyStarted = false
+
         do {
-            try state.source.start(handler: state.onEvent)
+            try state.hotkeySource.start(handler: state.onEvent)
+            anyStarted = true
         } catch let err as GlobalHotkeyError {
             let eventName: String
             switch err {
@@ -170,9 +192,29 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
                 eventName = "event_tap_failed"
             }
             state.onError(eventName, err, [:])
-            return
         } catch {
             state.onError("hotkey_start_error", error, [:])
+        }
+
+        if let hidSource = state.hidSource {
+            do {
+                try hidSource.start(onEvent: state.onEvent, onDevicesChanged: state.onDevicesChanged)
+                anyStarted = true
+            } catch let err as HidKeypadError {
+                let eventName: String
+                switch err {
+                case .inputMonitoringPermissionDenied:
+                    eventName = "input_monitoring_denied"
+                case .hidManagerOpenFailed:
+                    eventName = "hid_open_failed"
+                }
+                state.onError(eventName, err, [:])
+            } catch {
+                state.onError("hid_start_error", error, [:])
+            }
+        }
+
+        guard anyStarted else {
             return
         }
 
@@ -186,7 +228,6 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
             return
         }
 
-        // Signal `startedSem` from inside `CFRunLoopRun()` so `stop()` can never race ahead of run entry.
         CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
             state.lock.lock()
             let stoppedEarly = state.stopped
@@ -201,8 +242,9 @@ private final class GlobalHotkeyLoop: @unchecked Sendable {
     }
 }
 
-/// Testable live daemon runner for `owo-macrosd` supporting injectable `GlobalHotkeySource`,
-/// dynamic `service.discover` `macro_layers[]` registration, and `config.changed` refreshes.
+/// Testable live daemon runner for `owo-macrosd` supporting injectable `GlobalHotkeySource` +
+/// `HidKeypadSource`, `MacroVault` LKG standalone boot fallback + background `ReconnectMachine`,
+/// dynamic `service.discover` `macro_layers[]` registration, and live `config.changed` hot-reload.
 public enum MacroDaemonRunner {
     public static let configChangedTopic = "config.changed"
     public typealias ErrorLogger = @Sendable (String, Error, [String: JSONValue]) -> Void
@@ -234,26 +276,18 @@ public enum MacroDaemonRunner {
         printJSON(payload, toStderr: true)
     }
 
-    /// Runs the live `owo-macrosd` session against `socketPath`.
-    /// Performs `hello`, `register`, `event.subscribe(["hw.input.key", "config.changed"])`,
-    /// `state.watch`, `service.discover`, replays initial state, starts the `GlobalHotkeySource`
-    /// on a dedicated `CFRunLoop` thread (fail-closed if Accessibility is denied), and services
-    /// `event.emit`, `config.changed`, `state.delta`, `service.call`, and global hotkey events.
-    public static func run(
+    private struct ConnectedSession {
+        let client: OwoCtlClient<UnixSocketStream>
+        let reg: RegisterResult
+        let watchSnapshot: [StateEntry]
+    }
+
+    private static func connectAndRegister(
         socketPath: String,
-        once: Bool,
-        hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
-        baseBindings: [MacroBinding] = MacroDispatcher.defaultBaseBindings(),
-        onError: ErrorLogger? = nil
-    ) -> Int32 {
-        let logError: ErrorLogger = onError ?? { event, error, extra in
-            logDaemonError(event, error, extra: extra)
-        }
-
+        capabilities: [String] = ["commands", "events", "state"]
+    ) throws -> ConnectedSession {
+        let client = try OwoCtlClient.connect(path: socketPath)
         do {
-            let client = try OwoCtlClient.connect(path: socketPath)
-            defer { client.close() }
-
             let pid = UInt32(Darwin.getpid())
             _ = try client.handshake(HelloParams(
                 role: .product,
@@ -263,7 +297,7 @@ public enum MacroDaemonRunner {
                     pid: pid,
                     instanceId: "macros-\(pid)"
                 ),
-                capabilities: ["commands", "events", "state"]
+                capabilities: capabilities
             ))
 
             let manifest = MacroDispatcher.defaultAbilityManifest()
@@ -271,7 +305,7 @@ public enum MacroDaemonRunner {
                 serviceId: MacroDispatcher.canonicalServiceId,
                 version: "2.0.0",
                 pid: pid,
-                capabilities: ["commands", "events", "state"],
+                capabilities: capabilities,
                 abilities: manifest
             ))
 
@@ -280,234 +314,112 @@ public enum MacroDaemonRunner {
                 configChangedTopic,
             ]))
             let watchRes = try client.watchState(StateWatchParams())
+            return ConnectedSession(client: client, reg: reg, watchSnapshot: watchRes.snapshot)
+        } catch {
+            client.close()
+            throw error
+        }
+    }
 
-            let clock = UptimeClock()
-            let procWatcher = try KqueueProcessWatcher()
-            defer { procWatcher.stop() }
-            let layerManager = MacroLayerManager(clock: clock, processWatcher: procWatcher)
-            let defaultLayers = MacroDispatcher.defaultRegisteredLayers()
-            let defaultLayersById = Dictionary(
-                uniqueKeysWithValues: defaultLayers.map { ($0.spec.layerId, $0) }
-            )
-            for layer in defaultLayers {
-                try layerManager.registerLayer(layer)
-            }
+    /// Hydrates `config.get` from `owod`, reconciles `macros.*` `standalone_dirty_keys` via `config.set`,
+    /// hot-applies timing + Wooting UwU seize config, and saves clean `0600` LKG to `vault`.
+    @discardableResult
+    public static func syncConfigWithOwod<Transport: OwoCtlTransport>(
+        client: OwoCtlClient<Transport>,
+        vault: MacroVault?,
+        dispatcher: MacroDispatcher,
+        hidSource: HidKeypadSource?,
+        logError: ErrorLogger
+    ) throws -> MacroLKGConfig {
+        let localLKG: MacroLKGConfig?
+        if let vault {
+            localLKG = try vault.loadLKGConfig()
+        } else {
+            localLKG = nil
+        }
 
-            var discoveredLayerIds = Set<String>()
-            var cachedState: [String: StateEntry] = [:]
+        let rawRemote: [String: JSONValue]
+        do {
+            rawRemote = try client.getConfig(ConfigGetParams())
+        } catch OwoCtlError.remoteError(let errObj) {
+            logError("config_get_error", OwoCtlError.remoteError(errObj), [:])
+            let fallback = localLKG ?? .default
+            applyConfig(fallback, dispatcher: dispatcher, hidSource: hidSource)
+            return fallback
+        }
 
-            try discoverAndSyncLayers(
-                client: client,
-                layerManager: layerManager,
-                defaultLayersById: defaultLayersById,
-                discoveredLayerIds: &discoveredLayerIds,
-                cachedState: cachedState,
-                replayCachedState: false,
-                errorEvent: "service_discover_error",
-                logError: logError
-            )
-
-            for entry in watchRes.snapshot {
-                cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
+        var finalConfig = MacroLKGConfig.parse(fromConfigResult: rawRemote)
+        if let localLKG, !localLKG.standaloneDirtyKeys.isEmpty {
+            let plan = MacroLKGConfig.reconcileStandalone(localLKG: localLKG, remoteConfigResult: rawRemote)
+            if !plan.entriesToSeed.isEmpty {
                 do {
-                    try layerManager.applyStateEntry(entry)
-                } catch {
-                    logError(
-                        "state_snapshot_error",
-                        error,
-                        ["service_id": .string(entry.serviceId), "key": .string(entry.key)]
-                    )
+                    _ = try client.setConfig(ConfigSetParams(
+                        entries: plan.entriesToSeed,
+                        clientId: client.clientId
+                    ))
+                    finalConfig = plan.mergedConfig
+                } catch OwoCtlError.remoteError(let errObj) {
+                    logError("config_reconcile_error", OwoCtlError.remoteError(errObj), [:])
+                    finalConfig = plan.mergedConfig.withStandaloneDirtyKeys(plan.entriesToSeed.map(\.key))
                 }
+            } else {
+                finalConfig = plan.mergedConfig
             }
+        }
 
-            if once {
-                printJSON([
-                    "ok": .bool(true),
-                    "registered": .bool(reg.registered),
-                    "service_id": .string(reg.serviceId),
-                    "registry_rev": .int(Int64(clamping: reg.registryRev)),
-                ])
-                return 0
+        applyConfig(finalConfig, dispatcher: dispatcher, hidSource: hidSource)
+        if let vault {
+            do {
+                try vault.saveLKGConfig(finalConfig)
+            } catch {
+                logError("lkg_save_error", error, [:])
             }
+        }
+        return finalConfig
+    }
 
-            let sink = OwoCtlControlPlaneSink(client: client)
-            let dispatcher = MacroDispatcher(
-                clock: clock,
-                layerManager: layerManager,
-                baseBindings: baseBindings,
-                sink: sink,
-                onDispatchError: { binding, error in
-                    logError("dispatch_error", error, ["binding_id": .string(binding.id)])
-                }
-            )
+    private static func applyConfig(
+        _ config: MacroLKGConfig,
+        dispatcher: MacroDispatcher,
+        hidSource: HidKeypadSource?
+    ) {
+        dispatcher.updateTimingConfig(config.timingConfig)
+        hidSource?.setSeizeWootingUwU(config.seizeWootingUwU)
+    }
 
-            let hotkeyQueue = HotkeyEventQueue()
-            let hotkeyLoop = GlobalHotkeyLoop(
-                source: hotkeySource,
-                onEvent: { event in hotkeyQueue.push(event) },
-                onError: logError
-            )
-            hotkeyLoop.start()
-            defer { hotkeyLoop.stop() }
+    /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
+    /// `IOHIDManager` USB keypad ingestion, background `ReconnectMachine`, and live `config.changed` sync.
+    public static func run(
+        socketPath: String,
+        once: Bool,
+        hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
+        hidSource: HidKeypadSource? = nil,
+        baseBindings: [MacroBinding] = MacroDispatcher.defaultBaseBindings(),
+        vault: MacroVault? = nil,
+        actionExecutor: MacroActionExecutor = SystemMacroActionExecutor(),
+        standaloneFallback: Bool = false,
+        reconnectOnDisconnect: Bool = false,
+        syncConfigOnConnect: Bool = false,
+        onPanelOpen: MacroDispatcher.PanelHook? = nil,
+        onPanelClose: MacroDispatcher.PanelHook? = nil,
+        shouldContinue: (@Sendable () -> Bool)? = nil,
+        onDispatcherReady: (@Sendable (MacroDispatcher) -> Void)? = nil,
+        onError: ErrorLogger? = nil
+    ) -> Int32 {
+        let logError: ErrorLogger = onError ?? { event, error, extra in
+            logDaemonError(event, error, extra: extra)
+        }
 
-            // Main event loop servicing `owod` notifications, global hotkeys, and `service.call` RPCs.
-            // Polls at 15 ms so GestureEngine.tick() drives 280 ms tap and 600 ms hold timers without
-            // blocking on the 2,000 ms SO_RCVTIMEO read timeout.
-            let pollIntervalMs: Int32 = 15
-            while true {
-                for hotkeyEvent in hotkeyQueue.drain() {
-                    do {
-                        _ = try dispatcher.handleGlobalHotkey(hotkeyEvent)
-                    } catch {
-                        logError("global_hotkey_error", error, ["key": .string(hotkeyEvent.key)])
-                    }
-                }
-
-                do {
-                    _ = try dispatcher.tick()
-                } catch {
-                    logError("tick_error", error, [:])
-                }
-
-                let maybeFrame: WireFrame?
-                do {
-                    maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
-                } catch {
-                    // Fail closed on EOF, I/O error, or mid-frame SO_RCVTIMEO so we never read a desynced stream.
-                    logError("transport_closed", error, [:])
-                    return 0
-                }
-
-                guard let frame = maybeFrame else {
-                    continue
-                }
-
-                switch frame {
-                case .control(.ping(let tsMs)):
-                    do {
-                        try client.sendEnvelope(.pong(tsMs: tsMs))
-                    } catch {
-                        logError("pong_error", error, [:])
-                        return 0
-                    }
-
-                case .control(.notify("event.emit", _, _, let params)):
-                    let ev: EventEmitParams
-                    do {
-                        ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
-                    } catch {
-                        logError("event_emit_error", error, [:])
-                        continue
-                    }
-                    if ev.topic == HwInputKeyParser.topicName {
-                        do {
-                            _ = try dispatcher.handleHwInputKeyEvent(ev)
-                        } catch {
-                            logError("hw_input_error", error, [:])
-                        }
-                    } else if ev.topic == configChangedTopic {
-                        do {
-                            try handleConfigChanged(
-                                originClientId: ev.payload["origin_client_id"]?.stringValue,
-                                client: client,
-                                layerManager: layerManager,
-                                defaultLayersById: defaultLayersById,
-                                discoveredLayerIds: &discoveredLayerIds,
-                                cachedState: cachedState,
-                                logError: logError
-                            )
-                        } catch {
-                            logError("transport_closed", error, [:])
-                            return 0
-                        }
-                    }
-
-                case .control(.notify(configChangedTopic, _, _, let params)):
-                    do {
-                        try handleConfigChanged(
-                            originClientId: params["origin_client_id"]?.stringValue,
-                            client: client,
-                            layerManager: layerManager,
-                            defaultLayersById: defaultLayersById,
-                            discoveredLayerIds: &discoveredLayerIds,
-                            cachedState: cachedState,
-                            logError: logError
-                        )
-                    } catch {
-                        logError("transport_closed", error, [:])
-                        return 0
-                    }
-
-                case .control(.notify("state.delta", _, _, let params)):
-                    do {
-                        let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
-                        let cacheKey = stateCacheKey(serviceId: delta.serviceId, key: delta.key)
-                        if delta.removed {
-                            cachedState.removeValue(forKey: cacheKey)
-                        } else {
-                            cachedState[cacheKey] = StateEntry(
-                                serviceId: delta.serviceId,
-                                key: delta.key,
-                                summaryState: delta.summaryState,
-                                payload: delta.payload ?? [:],
-                                updatedAtUnixMs: delta.updatedAtUnixMs,
-                                hostId: delta.hostId
-                            )
-                        }
-                        try layerManager.applyStateDelta(delta)
-                    } catch {
-                        logError("state_delta_error", error, [:])
-                    }
-
-                case .control(.req(let id, "service.call", let params)):
-                    do {
-                        let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
-                        switch call.action {
-                        case "inject":
-                            let batch = try decodeFromJSONObject(InjectBatchParams.self, from: call.arguments)
-                            let outcomes = try dispatcher.handleInjectBatch(batch, callStack: call.callStack)
-                            try client.sendEnvelope(.resOk(id: id, result: ["dispatched": .int(Int64(outcomes.count))]))
-                        case "list_layers":
-                            let ids = layerManager.activeLayers().map { JSONValue.string($0.layerId) }
-                            try client.sendEnvelope(.resOk(id: id, result: ["layers": .array(ids)]))
-                        case "status":
-                            let count = layerManager.activeLayers().count
-                            try client.sendEnvelope(.resOk(id: id, result: [
-                                "service_id": .string(dispatcher.serviceId),
-                                "active_layers": .int(Int64(count)),
-                                "suppressed_self_logs": .int(Int64(clamping: dispatcher.suppressedSelfLogCount)),
-                            ]))
-                        default:
-                            try client.sendEnvelope(.resErr(
-                                id: id,
-                                error: ErrorObject(code: .methodNotFound, message: "unknown macros action '\(call.action)'")
-                            ))
-                        }
-                    } catch let err as OwoCtlError {
-                        do {
-                            try client.sendEnvelope(.resErr(
-                                id: id,
-                                error: ErrorObject(code: err.errorCode, message: err.description)
-                            ))
-                        } catch {
-                            logError("service_call_reply_error", error, [:])
-                            return 0
-                        }
-                    } catch {
-                        do {
-                            try client.sendEnvelope(.resErr(
-                                id: id,
-                                error: ErrorObject(code: .internalError, message: "\(error)")
-                            ))
-                        } catch {
-                            logError("service_call_reply_error", error, [:])
-                            return 0
-                        }
-                    }
-
-                default:
-                    continue
-                }
+        // Load persisted vault state (fail closed on symlink / permission tampering).
+        let initialLKG: MacroLKGConfig
+        let initialBindings: [MacroBinding]
+        do {
+            if let vault {
+                initialLKG = try vault.loadLKGConfig() ?? .default
+                initialBindings = try vault.loadBindings() ?? baseBindings
+            } else {
+                initialLKG = .default
+                initialBindings = baseBindings
             }
         } catch let err as OwoCtlError {
             printJSON([
@@ -524,6 +436,405 @@ public enum MacroDaemonRunner {
             ], toStderr: true)
             return 1
         }
+
+        let clock = UptimeClock()
+        let procWatcher: KqueueProcessWatcher
+        do {
+            procWatcher = try KqueueProcessWatcher()
+        } catch {
+            logError("kqueue_init_error", error, [:])
+            return 1
+        }
+        defer { procWatcher.stop() }
+
+        let layerManager = MacroLayerManager(clock: clock, processWatcher: procWatcher)
+        let defaultLayers = MacroDispatcher.defaultRegisteredLayers()
+        let defaultLayersById = Dictionary(
+            uniqueKeysWithValues: defaultLayers.map { ($0.spec.layerId, $0) }
+        )
+        for layer in defaultLayers {
+            do {
+                try layerManager.registerLayer(layer)
+            } catch {
+                logError("layer_register_error", error, ["layer_id": .string(layer.spec.layerId)])
+            }
+        }
+
+        var discoveredLayerIds = Set<String>()
+        var cachedState: [String: StateEntry] = [:]
+        var activeClient: OwoCtlClient<UnixSocketStream>? = nil
+        var reconnectMachine = ReconnectMachine(
+            seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53
+        )
+        var nextReconnectAtMs: UInt64 = 0
+        var startedInStandalone = false
+
+        let switchableSink = SwitchableControlPlaneSink(initial: StandaloneControlPlaneSink())
+        let gestureEngine = GestureEngine(config: initialLKG.timingConfig)
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            gestureEngine: gestureEngine,
+            layerManager: layerManager,
+            baseBindings: initialBindings,
+            sink: switchableSink,
+            actionExecutor: actionExecutor,
+            vault: vault,
+            onPanelOpen: onPanelOpen,
+            onPanelClose: onPanelClose,
+            onDispatchError: { binding, error in
+                logError("dispatch_error", error, ["binding_id": .string(binding.id)])
+            }
+        )
+
+        let hotkeyBox = HotkeySourceBox(hotkeySource)
+        dispatcher.devicesProvider = { [hidSource] in
+            hidSource?.connectedDevices() ?? []
+        }
+        dispatcher.trustStatusProvider = { [hotkeyBox, hidSource] in
+            (
+                accessibility: hotkeyBox.source.isAccessibilityTrusted(),
+                inputMonitoring: hidSource?.isInputMonitoringTrusted() ?? hotkeyBox.source.isInputMonitoringTrusted()
+            )
+        }
+        dispatcher.onBindingsChanged = { [hotkeyBox, weak dispatcher] _ in
+            if let shortcuts = dispatcher?.globalSwallowedShortcuts() {
+                hotkeyBox.source.updateSwallowedShortcuts(shortcuts)
+            }
+        }
+        hotkeySource.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
+        hidSource?.setSeizeWootingUwU(initialLKG.seizeWootingUwU)
+
+        // Attempt initial connection to `owod.sock`.
+        do {
+            reconnectMachine.onConnectStart()
+            let session = try connectAndRegister(socketPath: socketPath)
+            reconnectMachine.onHandshakeComplete()
+            activeClient = session.client
+            switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
+
+            try discoverAndSyncLayers(
+                client: session.client,
+                layerManager: layerManager,
+                defaultLayersById: defaultLayersById,
+                discoveredLayerIds: &discoveredLayerIds,
+                cachedState: cachedState,
+                replayCachedState: false,
+                errorEvent: "service_discover_error",
+                logError: logError
+            )
+
+            for entry in session.watchSnapshot {
+                cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
+                do {
+                    try layerManager.applyStateEntry(entry)
+                } catch {
+                    logError(
+                        "state_snapshot_error",
+                        error,
+                        ["service_id": .string(entry.serviceId), "key": .string(entry.key)]
+                    )
+                }
+            }
+
+            if syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty {
+                _ = try syncConfigWithOwod(
+                    client: session.client,
+                    vault: vault,
+                    dispatcher: dispatcher,
+                    hidSource: hidSource,
+                    logError: logError
+                )
+            }
+
+            if once {
+                printJSON([
+                    "ok": .bool(true),
+                    "registered": .bool(session.reg.registered),
+                    "service_id": .string(session.reg.serviceId),
+                    "registry_rev": .int(Int64(clamping: session.reg.registryRev)),
+                ])
+                session.client.close()
+                return 0
+            }
+        } catch let err as OwoCtlError {
+            if !once && standaloneFallback && !isSecurityError(err) {
+                startedInStandalone = true
+                logError("standalone_fallback", err, [:])
+                let delayMs = reconnectMachine.onError(err) ?? 0
+                nextReconnectAtMs = clock.nowMs() &+ delayMs
+            } else {
+                printJSON([
+                    "ok": .bool(false),
+                    "code": .string(err.errorCode.rawValue),
+                    "error": .string(err.description),
+                ], toStderr: true)
+                return 1
+            }
+        } catch {
+            printJSON([
+                "ok": .bool(false),
+                "code": .string(ErrorCode.unavailable.rawValue),
+                "error": .string("\(error)"),
+            ], toStderr: true)
+            return 1
+        }
+
+        defer {
+            activeClient?.close()
+        }
+
+        let inputQueue = InputEventQueue()
+        let inputLoop = DaemonInputLoop(
+            hotkeySource: hotkeySource,
+            hidSource: hidSource,
+            onEvent: { event in inputQueue.push(event) },
+            onDevicesChanged: { _ in },
+            onError: logError
+        )
+        inputLoop.start()
+        defer { inputLoop.stop() }
+
+        onDispatcherReady?(dispatcher)
+
+        let pollIntervalMs: Int32 = 15
+        while shouldContinue?() ?? true {
+            for inputEvent in inputQueue.drain() {
+                do {
+                    if inputEvent.source == .hidKeypad {
+                        _ = try dispatcher.handleHidKeypadEvent(inputEvent)
+                    } else {
+                        _ = try dispatcher.handleGlobalHotkey(inputEvent)
+                    }
+                } catch {
+                    logError("global_hotkey_error", error, ["key": .string(inputEvent.key)])
+                }
+            }
+
+            do {
+                _ = try dispatcher.tick()
+            } catch {
+                logError("tick_error", error, [:])
+            }
+
+            // Standalone mode: sleep 15 ms and attempt background `ReconnectMachine` promotion.
+            guard let client = activeClient else {
+                if !reconnectMachine.isSecurityHalted && clock.nowMs() >= nextReconnectAtMs {
+                    reconnectMachine.onConnectStart()
+                    do {
+                        let session = try connectAndRegister(socketPath: socketPath)
+                        reconnectMachine.onHandshakeComplete()
+                        activeClient = session.client
+                        switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
+
+                        try discoverAndSyncLayers(
+                            client: session.client,
+                            layerManager: layerManager,
+                            defaultLayersById: defaultLayersById,
+                            discoveredLayerIds: &discoveredLayerIds,
+                            cachedState: cachedState,
+                            replayCachedState: false,
+                            errorEvent: "service_discover_error",
+                            logError: logError
+                        )
+
+                        for entry in session.watchSnapshot {
+                            cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
+                            try? layerManager.applyStateEntry(entry)
+                        }
+
+                        _ = try syncConfigWithOwod(
+                            client: session.client,
+                            vault: vault,
+                            dispatcher: dispatcher,
+                            hidSource: hidSource,
+                            logError: logError
+                        )
+                        continue
+                    } catch let err as OwoCtlError {
+                        if let delayMs = reconnectMachine.onError(err) {
+                            nextReconnectAtMs = clock.nowMs() &+ delayMs
+                        } else {
+                            logError("reconnect_security_halted", err, [:])
+                        }
+                    } catch {
+                        let delayMs = reconnectMachine.onFailure()
+                        nextReconnectAtMs = clock.nowMs() &+ delayMs
+                    }
+                }
+                usleep(useconds_t(pollIntervalMs) * 1_000)
+                continue
+            }
+
+            let maybeFrame: WireFrame?
+            do {
+                maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
+            } catch {
+                logError("transport_closed", error, [:])
+                if reconnectOnDisconnect || startedInStandalone {
+                    client.close()
+                    activeClient = nil
+                    switchableSink.replace(with: StandaloneControlPlaneSink())
+                    let delayMs = reconnectMachine.onFailure()
+                    nextReconnectAtMs = clock.nowMs() &+ delayMs
+                    continue
+                }
+                return 0
+            }
+
+            guard let frame = maybeFrame else {
+                continue
+            }
+
+            switch frame {
+            case .control(.ping(let tsMs)):
+                do {
+                    try client.sendEnvelope(.pong(tsMs: tsMs))
+                } catch {
+                    logError("pong_error", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        client.close()
+                        activeClient = nil
+                        switchableSink.replace(with: StandaloneControlPlaneSink())
+                        let delayMs = reconnectMachine.onFailure()
+                        nextReconnectAtMs = clock.nowMs() &+ delayMs
+                        continue
+                    }
+                    return 0
+                }
+
+            case .control(.notify("event.emit", _, _, let params)):
+                let ev: EventEmitParams
+                do {
+                    ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
+                } catch {
+                    logError("event_emit_error", error, [:])
+                    continue
+                }
+                if ev.topic == HwInputKeyParser.topicName {
+                    do {
+                        _ = try dispatcher.handleHwInputKeyEvent(ev)
+                    } catch {
+                        logError("hw_input_error", error, [:])
+                    }
+                } else if ev.topic == configChangedTopic {
+                    let changedKeys = ev.payload["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                    do {
+                        try handleConfigChanged(
+                            originClientId: ev.payload["origin_client_id"]?.stringValue,
+                            changedKeys: changedKeys,
+                            client: client,
+                            vault: vault,
+                            dispatcher: dispatcher,
+                            hidSource: hidSource,
+                            layerManager: layerManager,
+                            defaultLayersById: defaultLayersById,
+                            discoveredLayerIds: &discoveredLayerIds,
+                            cachedState: cachedState,
+                            logError: logError
+                        )
+                    } catch {
+                        logError("transport_closed", error, [:])
+                        if reconnectOnDisconnect || startedInStandalone {
+                            client.close()
+                            activeClient = nil
+                            switchableSink.replace(with: StandaloneControlPlaneSink())
+                            let delayMs = reconnectMachine.onFailure()
+                            nextReconnectAtMs = clock.nowMs() &+ delayMs
+                            continue
+                        }
+                        return 0
+                    }
+                }
+
+            case .control(.notify(configChangedTopic, _, _, let params)):
+                let changedKeys = params["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                do {
+                    try handleConfigChanged(
+                        originClientId: params["origin_client_id"]?.stringValue,
+                        changedKeys: changedKeys,
+                        client: client,
+                        vault: vault,
+                        dispatcher: dispatcher,
+                        hidSource: hidSource,
+                        layerManager: layerManager,
+                        defaultLayersById: defaultLayersById,
+                        discoveredLayerIds: &discoveredLayerIds,
+                        cachedState: cachedState,
+                        logError: logError
+                    )
+                } catch {
+                    logError("transport_closed", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        client.close()
+                        activeClient = nil
+                        switchableSink.replace(with: StandaloneControlPlaneSink())
+                        let delayMs = reconnectMachine.onFailure()
+                        nextReconnectAtMs = clock.nowMs() &+ delayMs
+                        continue
+                    }
+                    return 0
+                }
+
+            case .control(.notify("state.delta", _, _, let params)):
+                do {
+                    let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
+                    let cacheKey = stateCacheKey(serviceId: delta.serviceId, key: delta.key)
+                    if delta.removed {
+                        cachedState.removeValue(forKey: cacheKey)
+                    } else {
+                        cachedState[cacheKey] = StateEntry(
+                            serviceId: delta.serviceId,
+                            key: delta.key,
+                            summaryState: delta.summaryState,
+                            payload: delta.payload ?? [:],
+                            updatedAtUnixMs: delta.updatedAtUnixMs,
+                            hostId: delta.hostId
+                        )
+                    }
+                    try layerManager.applyStateDelta(delta)
+                } catch {
+                    logError("state_delta_error", error, [:])
+                }
+
+            case .control(.req(let id, "service.call", let params)):
+                do {
+                    let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+                    let result = try dispatcher.handleServiceCall(
+                        action: call.action,
+                        arguments: call.arguments,
+                        callStack: call.callStack
+                    )
+                    try client.sendEnvelope(.resOk(id: id, result: result))
+                } catch let err as OwoCtlError {
+                    do {
+                        let errorObj: ErrorObject
+                        if case .remoteError(let obj) = err {
+                            errorObj = obj
+                        } else {
+                            errorObj = ErrorObject(code: err.errorCode, message: err.description)
+                        }
+                        try client.sendEnvelope(.resErr(id: id, error: errorObj))
+                    } catch {
+                        logError("service_call_reply_error", error, [:])
+                        return 0
+                    }
+                } catch {
+                    do {
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: .internalError, message: "\(error)")
+                        ))
+                    } catch {
+                        logError("service_call_reply_error", error, [:])
+                        return 0
+                    }
+                }
+
+            default:
+                continue
+            }
+        }
+        return 0
     }
 
     private static func stateCacheKey(serviceId: String, key: String) -> String {
@@ -532,7 +843,11 @@ public enum MacroDaemonRunner {
 
     private static func handleConfigChanged<Transport: OwoCtlTransport>(
         originClientId: String?,
+        changedKeys: [String],
         client: OwoCtlClient<Transport>,
+        vault: MacroVault?,
+        dispatcher: MacroDispatcher,
+        hidSource: HidKeypadSource?,
         layerManager: MacroLayerManager,
         defaultLayersById: [String: RegisteredMacroLayer],
         discoveredLayerIds: inout Set<String>,
@@ -552,6 +867,21 @@ public enum MacroDaemonRunner {
             errorEvent: "config_changed_discover_error",
             logError: logError
         )
+        let hasMacrosTimingChange = changedKeys.contains { key in
+            key == MacroLKGConfig.chordWindowKey
+                || key == MacroLKGConfig.doubleTapWindowKey
+                || key == MacroLKGConfig.holdThresholdKey
+                || key == MacroLKGConfig.seizeWootingUwUKey
+        }
+        if hasMacrosTimingChange {
+            _ = try syncConfigWithOwod(
+                client: client,
+                vault: vault,
+                dispatcher: dispatcher,
+                hidSource: hidSource,
+                logError: logError
+            )
+        }
     }
 
     private static func discoverAndSyncLayers<Transport: OwoCtlTransport>(
@@ -573,7 +903,6 @@ public enum MacroDaemonRunner {
                 logError(errorEvent, err, [:])
                 return
             default:
-                // Propagate transport/framing errors so the daemon fails closed on a broken stream.
                 throw err
             }
         }
@@ -590,8 +919,6 @@ public enum MacroDaemonRunner {
                 let existing = layerManager.registeredLayer(id: spec.layerId)
                 let defaultLayer = defaultLayersById[spec.layerId]
                 let triggerChanged = existing.map { $0.spec.whenState != spec.whenState } ?? false
-                // Only layers with explicit `.keyDown` bindings (e.g. default `minigame`) enable
-                // zeroDownLag; bindingless discovered layers stay false so base gestures keep working.
                 let definition = RegisteredMacroLayer(
                     spec: spec,
                     ownerPid: ownerPid,
@@ -629,7 +956,6 @@ public enum MacroDaemonRunner {
         }
         discoveredLayerIds = nextDiscovered
 
-        // Restore any default layer whose overriding product went offline or stopped advertising it.
         for (layerId, defaultDef) in defaultLayersById where !seenDefaultOverrides.contains(layerId) {
             if let current = layerManager.registeredLayer(id: layerId), current != defaultDef {
                 let triggerChanged = current.spec.whenState != defaultDef.spec.whenState

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OwoCtlSwift
 
@@ -29,6 +30,65 @@ public final class OwoCtlControlPlaneSink<Transport: OwoCtlTransport>: ControlPl
     }
 }
 
+/// Offline `ControlPlaneSink` used in standalone LKG mode when `owod.sock` is absent.
+/// Local `shellCommand`, `clipboardText`, and `observeOnly` bindings keep firing while
+/// `service.call` cleanly reports `ENOTCONN` without crashing or blocking the daemon.
+public final class StandaloneControlPlaneSink: ControlPlaneSink, @unchecked Sendable {
+    public init() {}
+
+    public var clientId: String? { nil }
+
+    public func emitObservationLog(_ params: LogEmitParams) throws {
+        // Offline standalone mode: no owod log stream to write to.
+    }
+
+    public func invokeServiceCall(_ params: ServiceCallParams) throws -> [String: JSONValue] {
+        throw OwoCtlError.ioError(
+            context: "service.call",
+            code: ENOTCONN,
+            message: "owod disconnected (standalone mode)"
+        )
+    }
+}
+
+/// Thread-safe `ControlPlaneSink` wrapper allowing live promotion from standalone mode to `owod`
+/// (and graceful demotion back to standalone on disconnect) without recreating `MacroDispatcher`.
+public final class SwitchableControlPlaneSink: ControlPlaneSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: ControlPlaneSink
+
+    public init(initial: ControlPlaneSink = StandaloneControlPlaneSink()) {
+        self.active = initial
+    }
+
+    public func replace(with sink: ControlPlaneSink) {
+        lock.lock()
+        active = sink
+        lock.unlock()
+    }
+
+    public var clientId: String? {
+        lock.lock()
+        let current = active
+        lock.unlock()
+        return current.clientId
+    }
+
+    public func emitObservationLog(_ params: LogEmitParams) throws {
+        lock.lock()
+        let current = active
+        lock.unlock()
+        try current.emitObservationLog(params)
+    }
+
+    public func invokeServiceCall(_ params: ServiceCallParams) throws -> [String: JSONValue] {
+        lock.lock()
+        let current = active
+        lock.unlock()
+        return try current.invokeServiceCall(params)
+    }
+}
+
 /// Result of dispatching a single resolved gesture through the unified pipeline.
 public struct DispatchOutcome: Sendable, Equatable {
     public let gesture: ResolvedGesture
@@ -56,11 +116,16 @@ public struct DispatchOutcome: Sendable, Equatable {
     }
 }
 
-/// Unified, thread-safe `OwO Macros` input dispatcher converging `hw.input.key`, `CGEventTap`,
-/// and in-process `macros.inject` with split Observation (`log.emit("macro.fired")`) +
-/// Control (`service.call`) planes and all 4 infinite-loop guardrails (`CHARTER.md` §6).
+/// Unified, thread-safe `OwO Macros` input dispatcher converging `hw.input.key`, `IOHIDManager`
+/// USB keypads (Wooting UwU), `CGEventTap`, and in-process `macros.inject` with split Observation
+/// (`log.emit("macro.fired")`) + Control (`service.call`) planes, off-lock async shell/clipboard
+/// execution, press-to-record capture, and all 4 infinite-loop guardrails (`CHARTER.md` §6).
 public final class MacroDispatcher: @unchecked Sendable {
     public typealias DispatchErrorHandler = @Sendable (MacroBinding, Error) -> Void
+    public typealias PanelHook = @Sendable () -> Bool
+    public typealias DevicesProvider = @Sendable () -> [HidDeviceInfo]
+    public typealias TrustStatusProvider = @Sendable () -> (accessibility: Bool, inputMonitoring: Bool)
+    public typealias BindingsChangedHandler = @Sendable ([MacroBinding]) -> Void
 
     public static let canonicalServiceId = "macros"
     public static let macroFiredLogMessage = "macro.fired"
@@ -69,13 +134,23 @@ public final class MacroDispatcher: @unchecked Sendable {
     public let clock: MacroClock
     public let gestureEngine: GestureEngine
     public let layerManager: MacroLayerManager
+    public let captureController: KeybindCaptureController
     private let sink: ControlPlaneSink
-    private let baseBindings: [MacroBinding]
+    private let actionExecutor: MacroActionExecutor
+    private let vault: MacroVault?
     private let onDispatchError: DispatchErrorHandler?
     private let lock = NSLock()
+    /// Serializes vault-backed binding mutations (`upsert`/`delete`) without holding hot dispatch `lock` during disk I/O.
+    private let mutationLock = NSLock()
 
+    private var _baseBindings: [MacroBinding]
     private var _suppressedSelfLogCount: UInt64 = 0
     private var _observedExternalLogCount: UInt64 = 0
+    private var _onPanelOpen: PanelHook?
+    private var _onPanelClose: PanelHook?
+    private var _devicesProvider: DevicesProvider?
+    private var _trustStatusProvider: TrustStatusProvider?
+    private var _onBindingsChanged: BindingsChangedHandler?
 
     public var suppressedSelfLogCount: UInt64 {
         lock.lock()
@@ -89,6 +164,31 @@ public final class MacroDispatcher: @unchecked Sendable {
         return _observedExternalLogCount
     }
 
+    public var onPanelOpen: PanelHook? {
+        get { lock.lock(); defer { lock.unlock() }; return _onPanelOpen }
+        set { lock.lock(); _onPanelOpen = newValue; lock.unlock() }
+    }
+
+    public var onPanelClose: PanelHook? {
+        get { lock.lock(); defer { lock.unlock() }; return _onPanelClose }
+        set { lock.lock(); _onPanelClose = newValue; lock.unlock() }
+    }
+
+    public var devicesProvider: DevicesProvider? {
+        get { lock.lock(); defer { lock.unlock() }; return _devicesProvider }
+        set { lock.lock(); _devicesProvider = newValue; lock.unlock() }
+    }
+
+    public var trustStatusProvider: TrustStatusProvider? {
+        get { lock.lock(); defer { lock.unlock() }; return _trustStatusProvider }
+        set { lock.lock(); _trustStatusProvider = newValue; lock.unlock() }
+    }
+
+    public var onBindingsChanged: BindingsChangedHandler? {
+        get { lock.lock(); defer { lock.unlock() }; return _onBindingsChanged }
+        set { lock.lock(); _onBindingsChanged = newValue; lock.unlock() }
+    }
+
     public init(
         serviceId: String = MacroDispatcher.canonicalServiceId,
         clock: MacroClock,
@@ -96,16 +196,196 @@ public final class MacroDispatcher: @unchecked Sendable {
         layerManager: MacroLayerManager? = nil,
         baseBindings: [MacroBinding] = [],
         sink: ControlPlaneSink,
+        actionExecutor: MacroActionExecutor = SystemMacroActionExecutor(),
+        captureController: KeybindCaptureController = KeybindCaptureController(),
+        vault: MacroVault? = nil,
+        onPanelOpen: PanelHook? = nil,
+        onPanelClose: PanelHook? = nil,
         onDispatchError: DispatchErrorHandler? = nil
     ) {
         self.serviceId = serviceId
         self.clock = clock
         self.gestureEngine = gestureEngine
         self.layerManager = layerManager ?? MacroLayerManager(clock: clock)
-        self.baseBindings = baseBindings
+        self._baseBindings = baseBindings
         self.sink = sink
+        self.actionExecutor = actionExecutor
+        self.captureController = captureController
+        self.vault = vault
+        self._onPanelOpen = onPanelOpen
+        self._onPanelClose = onPanelClose
         self.onDispatchError = onDispatchError
     }
+
+    // MARK: - Hot-Swappable Bindings & Timing Config
+
+    public func currentBindings() -> [MacroBinding] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _baseBindings
+    }
+
+    /// Replaces the active base bindings table safely under lock.
+    public func replaceBaseBindings(_ bindings: [MacroBinding]) {
+        lock.lock()
+        _baseBindings = bindings
+        let cb = _onBindingsChanged
+        lock.unlock()
+        cb?(bindings)
+    }
+
+    /// Hot-swaps `GestureTimingConfig` on `gestureEngine` safely under lock.
+    public func updateTimingConfig(_ config: GestureTimingConfig) {
+        lock.lock()
+        gestureEngine.updateConfig(config)
+        lock.unlock()
+    }
+
+    /// Inserts or updates a macro binding by `id`, persisting to `MacroVault` when configured.
+    @discardableResult
+    public func upsertBinding(_ binding: MacroBinding) throws -> [MacroBinding] {
+        guard !binding.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw OwoCtlError.invalidParams("macro binding id must be non-empty")
+        }
+        guard !binding.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw OwoCtlError.invalidParams("macro binding key must be non-empty")
+        }
+
+        mutationLock.lock()
+        defer { mutationLock.unlock() }
+
+        lock.lock()
+        var updated = _baseBindings
+        if let idx = updated.firstIndex(where: { $0.id == binding.id }) {
+            updated[idx] = binding
+        } else {
+            updated.append(binding)
+        }
+        let cb = _onBindingsChanged
+        lock.unlock()
+
+        if let vault {
+            try vault.saveBindings(updated)
+        }
+
+        lock.lock()
+        _baseBindings = updated
+        lock.unlock()
+        cb?(updated)
+        return updated
+    }
+
+    /// Deletes a macro binding by `id`, persisting to `MacroVault` when configured.
+    @discardableResult
+    public func deleteBinding(id: String) throws -> Bool {
+        guard !id.isEmpty else {
+            throw OwoCtlError.invalidParams("macro binding id must be non-empty")
+        }
+
+        mutationLock.lock()
+        defer { mutationLock.unlock() }
+
+        lock.lock()
+        var updated = _baseBindings
+        let before = updated.count
+        updated.removeAll { $0.id == id }
+        let removed = updated.count != before
+        let cb = _onBindingsChanged
+        lock.unlock()
+
+        guard removed else { return false }
+
+        if let vault {
+            try vault.saveBindings(updated)
+        }
+
+        lock.lock()
+        _baseBindings = updated
+        lock.unlock()
+        cb?(updated)
+        return true
+    }
+
+    /// Computes the set of explicitly bound global shortcuts eligible for selective `CGEventTap` swallowing.
+    public func globalSwallowedShortcuts() -> Set<GlobalShortcutMatch> {
+        lock.lock()
+        let snapshot = _baseBindings
+        lock.unlock()
+
+        var matches = Set<GlobalShortcutMatch>()
+        for binding in snapshot where binding.enabled {
+            guard let trigger = binding.trigger, trigger.scope == .global else {
+                continue
+            }
+            matches.insert(GlobalShortcutMatch(key: trigger.key, modifiers: trigger.modifiers))
+        }
+        return matches
+    }
+
+    /// Directly fires a binding by `id` (used by `macros.trigger` RPC and UI "Run Now" buttons).
+    public func triggerBinding(
+        id: String,
+        callStack: [String] = [],
+        reactionDepth: Int = 0
+    ) throws -> DispatchOutcome {
+        try enforceReactionDepthGuard(reactionDepth)
+
+        var dispatchErrors: [(MacroBinding, Error)] = []
+        var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
+        defer {
+            executeAsyncActions(pendingAsyncActions)
+            if let onDispatchError {
+                for (binding, err) in dispatchErrors {
+                    onDispatchError(binding, err)
+                }
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let nowMs = clock.nowMs()
+        let activeLayers = layerManager.activeLayers(nowMs: nowMs)
+        var targetLayerId: String?
+        var targetBinding: MacroBinding?
+        for layer in activeLayers {
+            if let hit = layer.bindings.first(where: { $0.id == id }) {
+                targetLayerId = layer.layerId
+                targetBinding = hit
+                break
+            }
+        }
+        if targetBinding == nil {
+            targetBinding = _baseBindings.first(where: { $0.id == id })
+        }
+        guard let binding = targetBinding else {
+            throw OwoCtlError.invalidParams("unknown macro binding '\(id)'")
+        }
+
+        let syntheticGesture = ResolvedGesture(
+            key: binding.key,
+            keys: binding.key.contains("+") ? binding.key.split(separator: "+").map(String.init) : [binding.key],
+            modifiers: binding.modifiers,
+            kind: binding.gesture,
+            source: .injected,
+            resolvedAtMs: nowMs,
+            latencyMs: 0,
+            deviceVid: binding.trigger?.deviceVid,
+            devicePid: binding.trigger?.devicePid,
+            deviceName: binding.trigger?.deviceName
+        )
+
+        return try dispatchSingleBindingLocked(
+            binding: binding,
+            matchedLayerId: targetLayerId,
+            gesture: syntheticGesture,
+            callStack: callStack,
+            errors: &dispatchErrors,
+            asyncActions: &pendingAsyncActions
+        )
+    }
+
+    // MARK: - Default Hardware Bindings & Layers
 
     /// Default hardware `K1`/`K2`/`K3` macro bindings routed over `owod` `service.call`.
     public static func defaultBaseBindings() -> [MacroBinding] {
@@ -303,7 +583,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 ),
                 CommandSpec(
                     name: "macros.status",
-                    description: "Return read-only health and loop-guardrail telemetry for owo-macrosd.",
+                    description: "Return read-only health, TCC trust, device count, and loop-guardrail telemetry for owo-macrosd.",
                     inputSchema: [
                         "type": .string("object"),
                         "additionalProperties": .bool(false),
@@ -317,9 +597,213 @@ public final class MacroDispatcher: @unchecked Sendable {
                             "service_id": .object(["type": .string("string")]),
                             "active_layers": .object(["type": .string("integer"), "minimum": .int(0)]),
                             "suppressed_self_logs": .object(["type": .string("integer"), "minimum": .int(0)]),
+                            "binding_count": .object(["type": .string("integer"), "minimum": .int(0)]),
+                            "connected_devices": .object(["type": .string("integer"), "minimum": .int(0)]),
+                            "capturing": .object(["type": .string("boolean")]),
+                            "accessibility_trusted": .object(["type": .string("boolean")]),
+                            "input_monitoring_trusted": .object(["type": .string("boolean")]),
                         ]),
                     ],
                     riskTier: .readOnly,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.list",
+                    description: "List all configured user and default macro bindings.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("bindings")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "bindings": .object(["type": .string("array")])
+                        ]),
+                    ],
+                    riskTier: .readOnly,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.upsert",
+                    description: "Create or update a macro binding and persist atomically to ~/.owo/products/macros/macros.json.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("binding")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "binding": .object(["type": .string("object")])
+                        ]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("binding"), .string("total")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "binding": .object(["type": .string("object")]),
+                            "total": .object(["type": .string("integer"), "minimum": .int(0)]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.delete",
+                    description: "Delete a macro binding by id and persist atomically to macros.json.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("id")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "id": .object(["type": .string("string"), "minLength": .int(1)])
+                        ]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("deleted"), .string("id")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "deleted": .object(["type": .string("boolean")]),
+                            "id": .object(["type": .string("string")]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.trigger",
+                    description: "Immediately trigger a macro binding by id.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("id")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "id": .object(["type": .string("string"), "minLength": .int(1)])
+                        ]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("triggered"), .string("binding_id")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "triggered": .object(["type": .string("boolean")]),
+                            "binding_id": .object(["type": .string("string")]),
+                            "control_dispatched": .object(["type": .string("boolean")]),
+                            "observation_emitted": .object(["type": .string("boolean")]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: false
+                ),
+                CommandSpec(
+                    name: "macros.devices",
+                    description: "List attached external USB HID keypads (including Wooting UwU) and Input Monitoring status.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("devices")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "devices": .object(["type": .string("array")]),
+                            "input_monitoring_trusted": .object(["type": .string("boolean")]),
+                        ]),
+                    ],
+                    riskTier: .readOnly,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.capture_start",
+                    description: "Start one-shot press-to-record keybind capture across HID keypads and global hotkeys.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "timeout_ms": .object(["type": .string("integer"), "minimum": .int(500), "maximum": .int(60_000)])
+                        ]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("active")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "active": .object(["type": .string("boolean")]),
+                            "started_at_ms": .object(["type": .string("integer"), "minimum": .int(0)]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: false
+                ),
+                CommandSpec(
+                    name: "macros.capture_stop",
+                    description: "Stop press-to-record capture and return any captured KeybindTrigger.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("active")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "active": .object(["type": .string("boolean")]),
+                            "captured": .object(["type": .array([.string("object"), .string("null")])]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.panel_open",
+                    description: "Open the OwO Macros management panel (when running with a UI host).",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("opened")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "opened": .object(["type": .string("boolean")])
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.panel_close",
+                    description: "Close the OwO Macros management panel (when running with a UI host).",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("closed")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "closed": .object(["type": .string("boolean")])
+                        ]),
+                    ],
+                    riskTier: .write,
                     requiresApproval: false,
                     idempotent: true
                 ),
@@ -338,13 +822,133 @@ public final class MacroDispatcher: @unchecked Sendable {
                 SurfaceSpec(
                     surface: "macros",
                     title: "OwO Macros",
-                    description: "Headless input dispatcher supporting in-process macros.inject.",
-                    supportsCapture: false,
+                    description: "Input macro dispatcher supporting Wooting UwU HID, selective CGEventTap, and macros.inject.",
+                    supportsCapture: true,
                     supportsInject: true
                 )
             ],
             macroLayers: []
         )
+    }
+
+    // MARK: - RPC Command Router (`service.call` parity)
+
+    /// Handles an incoming `service.call` action targeting `service_id == "macros"`.
+    public func handleServiceCall(
+        action: String,
+        arguments: [String: JSONValue],
+        callStack: [String] = []
+    ) throws -> [String: JSONValue] {
+        switch action {
+        case "inject":
+            let batch = try decodeFromJSONObject(InjectBatchParams.self, from: arguments)
+            let outcomes = try handleInjectBatch(batch, callStack: callStack)
+            return ["dispatched": .int(Int64(outcomes.count))]
+
+        case "list_layers":
+            let ids = layerManager.activeLayers().map { JSONValue.string($0.layerId) }
+            return ["layers": .array(ids)]
+
+        case "status":
+            let activeCount = layerManager.activeLayers().count
+            let devices = devicesProvider?() ?? []
+            let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
+            return [
+                "service_id": .string(serviceId),
+                "active_layers": .int(Int64(activeCount)),
+                "suppressed_self_logs": .int(Int64(clamping: suppressedSelfLogCount)),
+                "binding_count": .int(Int64(currentBindings().count)),
+                "connected_devices": .int(Int64(devices.count)),
+                "capturing": .bool(captureController.isCapturing),
+                "accessibility_trusted": .bool(trust.accessibility),
+                "input_monitoring_trusted": .bool(trust.inputMonitoring),
+            ]
+
+        case "list":
+            let encoded = try currentBindings().map { JSONValue.object(try encodeToJSONObject($0)) }
+            return ["bindings": .array(encoded)]
+
+        case "upsert":
+            let bindingObj: [String: JSONValue]
+            if let nested = arguments["binding"]?.objectValue {
+                bindingObj = nested
+            } else {
+                bindingObj = arguments
+            }
+            let binding = try decodeFromJSONObject(MacroBinding.self, from: bindingObj)
+            let all = try upsertBinding(binding)
+            return [
+                "binding": .object(try encodeToJSONObject(binding)),
+                "total": .int(Int64(all.count)),
+            ]
+
+        case "delete":
+            guard let id = arguments["id"]?.stringValue, !id.isEmpty else {
+                throw OwoCtlError.invalidParams("macros.delete requires non-empty string 'id'")
+            }
+            let deleted = try deleteBinding(id: id)
+            return [
+                "deleted": .bool(deleted),
+                "id": .string(id),
+            ]
+
+        case "trigger":
+            guard let id = arguments["id"]?.stringValue, !id.isEmpty else {
+                throw OwoCtlError.invalidParams("macros.trigger requires non-empty string 'id'")
+            }
+            let outcome = try triggerBinding(id: id, callStack: callStack)
+            return [
+                "triggered": .bool(true),
+                "binding_id": .string(outcome.bindingId ?? id),
+                "control_dispatched": .bool(outcome.controlCallDispatched),
+                "observation_emitted": .bool(outcome.observationEmitted),
+            ]
+
+        case "devices":
+            let devices = devicesProvider?() ?? []
+            let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
+            let encoded = try devices.map { JSONValue.object(try encodeToJSONObject($0)) }
+            return [
+                "devices": .array(encoded),
+                "input_monitoring_trusted": .bool(trust.inputMonitoring),
+            ]
+
+        case "capture_start":
+            let timeoutMs = arguments["timeout_ms"]?.uintValue ?? KeybindCaptureController.defaultTimeoutMs
+            let boundedTimeout = max(500, min(60_000, timeoutMs))
+            let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout)
+            var out: [String: JSONValue] = ["active": .bool(status.active)]
+            if let started = status.startedAtMs {
+                out["started_at_ms"] = .int(Int64(clamping: started))
+            }
+            return out
+
+        case "capture_stop":
+            let status = captureController.stopCapture()
+            let capturedValue: JSONValue
+            if let trig = status.captured {
+                capturedValue = .object(try encodeToJSONObject(trig))
+            } else {
+                capturedValue = .null
+            }
+            return [
+                "active": .bool(status.active),
+                "captured": capturedValue,
+            ]
+
+        case "panel_open":
+            let opened = onPanelOpen?() ?? false
+            return ["opened": .bool(opened)]
+
+        case "panel_close":
+            let closed = onPanelClose?() ?? false
+            return ["closed": .bool(closed)]
+
+        default:
+            throw OwoCtlError.remoteError(
+                ErrorObject(code: .methodNotFound, message: "unknown macros action '\(action)'")
+            )
+        }
     }
 
     // MARK: - Unified Input Entry Points
@@ -361,6 +965,15 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     /// Converges `CGEventTap` global hotkey events through the unified pipeline.
     public func handleGlobalHotkey(
+        _ event: UnifiedInputEvent,
+        callStack: [String] = [],
+        reactionDepth: Int = 0
+    ) throws -> [DispatchOutcome] {
+        return try processInput(event, callStack: callStack, reactionDepth: reactionDepth)
+    }
+
+    /// Converges `IOHIDManager` USB HID keypad events (e.g. Wooting UwU) through the unified pipeline.
+    public func handleHidKeypadEvent(
         _ event: UnifiedInputEvent,
         callStack: [String] = [],
         reactionDepth: Int = 0
@@ -510,16 +1123,24 @@ public final class MacroDispatcher: @unchecked Sendable {
         return outcomes
     }
 
-    /// Processes a single normalized input event through gesture resolution, layer lookup,
-    /// loop guardrails, and split Observation + Control dispatch.
+    /// Processes a single normalized input event through press-to-record capture, gesture resolution,
+    /// layer lookup, loop guardrails, and split Observation + Control dispatch.
     public func processInput(
         _ event: UnifiedInputEvent,
         callStack: [String] = [],
         reactionDepth: Int = 0
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
+
+        // One-shot press-to-record capture consumes events before macro dispatch.
+        if captureController.intercept(event) {
+            return []
+        }
+
         var dispatchErrors: [(MacroBinding, Error)] = []
+        var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
         defer {
+            executeAsyncActions(pendingAsyncActions)
             if let onDispatchError {
                 for (binding, err) in dispatchErrors {
                     onDispatchError(binding, err)
@@ -534,10 +1155,15 @@ public final class MacroDispatcher: @unchecked Sendable {
             nowMs: event.timestampMs
         )
         let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag)
-        return try dispatchResolvedLocked(resolved, callStack: callStack, errors: &dispatchErrors)
+        return try dispatchResolvedLocked(
+            resolved,
+            callStack: callStack,
+            errors: &dispatchErrors,
+            asyncActions: &pendingAsyncActions
+        )
     }
 
-    /// Advances time-based gesture timers and lease expirations at `atMs` (or `clock.nowMs()`).
+    /// Advances time-based gesture timers, capture timeouts, and lease expirations at `atMs`.
     public func tick(
         atMs: UInt64? = nil,
         callStack: [String] = [],
@@ -545,7 +1171,9 @@ public final class MacroDispatcher: @unchecked Sendable {
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
         var dispatchErrors: [(MacroBinding, Error)] = []
+        var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
         defer {
+            executeAsyncActions(pendingAsyncActions)
             if let onDispatchError {
                 for (binding, err) in dispatchErrors {
                     onDispatchError(binding, err)
@@ -555,9 +1183,15 @@ public final class MacroDispatcher: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let nowMs = atMs ?? clock.nowMs()
+        captureController.tick(nowMs: nowMs)
         _ = layerManager.expireLeases(nowMs: nowMs)
         let resolved = gestureEngine.tick(nowMs: nowMs)
-        return try dispatchResolvedLocked(resolved, callStack: callStack, errors: &dispatchErrors)
+        return try dispatchResolvedLocked(
+            resolved,
+            callStack: callStack,
+            errors: &dispatchErrors,
+            asyncActions: &pendingAsyncActions
+        )
     }
 
     // MARK: - Loop Guardrail #2: Self-Log Suppression
@@ -605,7 +1239,8 @@ public final class MacroDispatcher: @unchecked Sendable {
     private func dispatchResolvedLocked(
         _ gestures: [ResolvedGesture],
         callStack: [String],
-        errors: inout [(MacroBinding, Error)]
+        errors: inout [(MacroBinding, Error)],
+        asyncActions: inout [(MacroBinding, MacroAction)]
     ) throws -> [DispatchOutcome] {
         var outcomes: [DispatchOutcome] = []
         outcomes.reserveCapacity(gestures.count)
@@ -630,104 +1265,150 @@ public final class MacroDispatcher: @unchecked Sendable {
                 continue
             }
 
-            var controlDispatched = false
-            var rpcFailed = false
-            switch binding.action {
-            case .serviceCall(let targetService, let action, let arguments):
-                // Loop Guardrail #4: mirror `owod/src/registry.rs` — push `serviceId` only if not
-                // already pushed by `owod` on an incoming forwarded `service.call`, then validate
-                // `targetService` against cycles and depth >= 8.
-                let outgoingStack: [String]
-                if callStack.last == serviceId {
-                    outgoingStack = callStack
-                } else {
-                    outgoingStack = try validateCallStack(callStack, targetService: serviceId)
-                }
-                _ = try validateCallStack(outgoingStack, targetService: targetService)
-                let callParams = ServiceCallParams(
-                    serviceId: targetService,
-                    action: action,
-                    arguments: arguments,
-                    callStack: outgoingStack
-                )
-                do {
-                    _ = try sink.invokeServiceCall(callParams)
-                    controlDispatched = true
-                } catch {
-                    // Isolate per-gesture RPC errors so an offline optional service never stalls
-                    // remaining gestures in the same tick or subsequent key presses.
-                    rpcFailed = true
-                    errors.append((binding, error))
-                }
-
-            case .observeOnly:
-                break
-            }
-
-            if rpcFailed {
-                let elapsedNs = clock.nowNs() &- startNs
-                outcomes.append(
-                    DispatchOutcome(
-                        gesture: gesture,
-                        layerId: matchedLayerId,
-                        bindingId: binding.id,
-                        observationEmitted: false,
-                        controlCallDispatched: false,
-                        dispatchLatencyNs: elapsedNs
-                    )
-                )
-                continue
-            }
-
-            // Passive Observation path: `log.emit("macro.fired")` stamped with Unix epoch `ts_ms`,
-            // monotonic `ts_mono_ns`, and `origin_client_id` for self-log suppression.
-            var logPayload: [String: JSONValue] = [
-                "binding_id": .string(binding.id),
-                "key": .string(gesture.key),
-                "keys": .array(gesture.keys.map { .string($0) }),
-                "gesture": .string(gesture.kind.wireName),
-                "source": .string(gesture.source.rawValue),
-                "latency_ms": .int(Int64(clamping: gesture.latencyMs)),
-            ]
-            if let layerId = matchedLayerId {
-                logPayload["layer_id"] = .string(layerId)
-            }
-            if let cid = sink.clientId {
-                logPayload["origin_client_id"] = .string(cid)
-            }
-
-            let unixEpochMs = UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
-            let logParams = LogEmitParams(
-                tsMs: unixEpochMs,
-                tsMonoNs: startNs,
-                level: .info,
-                service: serviceId,
-                kind: .event,
-                message: Self.macroFiredLogMessage,
-                payload: .object(logPayload)
+            let outcome = try dispatchSingleBindingLocked(
+                binding: binding,
+                matchedLayerId: matchedLayerId,
+                gesture: gesture,
+                startNs: startNs,
+                callStack: callStack,
+                errors: &errors,
+                asyncActions: &asyncActions
             )
-            var observationEmitted = false
-            do {
-                try sink.emitObservationLog(logParams)
-                observationEmitted = true
-            } catch {
-                errors.append((binding, error))
-            }
-
-            let elapsedNs = clock.nowNs() &- startNs
-            outcomes.append(
-                DispatchOutcome(
-                    gesture: gesture,
-                    layerId: matchedLayerId,
-                    bindingId: binding.id,
-                    observationEmitted: observationEmitted,
-                    controlCallDispatched: controlDispatched,
-                    dispatchLatencyNs: elapsedNs
-                )
-            )
+            outcomes.append(outcome)
         }
 
         return outcomes
+    }
+
+    private func dispatchSingleBindingLocked(
+        binding: MacroBinding,
+        matchedLayerId: String?,
+        gesture: ResolvedGesture,
+        startNs: UInt64? = nil,
+        callStack: [String],
+        errors: inout [(MacroBinding, Error)],
+        asyncActions: inout [(MacroBinding, MacroAction)]
+    ) throws -> DispatchOutcome {
+        let t0 = startNs ?? clock.nowNs()
+        var controlDispatched = false
+        var rpcFailed = false
+
+        switch binding.action {
+        case .serviceCall(let targetService, let action, let arguments):
+            // Loop Guardrail #4: mirror `owod/src/registry.rs` — push `serviceId` only if not
+            // already pushed by `owod` on an incoming forwarded `service.call`, then validate
+            // `targetService` against cycles and depth >= 8.
+            let outgoingStack: [String]
+            if callStack.last == serviceId {
+                outgoingStack = callStack
+            } else {
+                outgoingStack = try validateCallStack(callStack, targetService: serviceId)
+            }
+            _ = try validateCallStack(outgoingStack, targetService: targetService)
+            let callParams = ServiceCallParams(
+                serviceId: targetService,
+                action: action,
+                arguments: arguments,
+                callStack: outgoingStack
+            )
+            do {
+                _ = try sink.invokeServiceCall(callParams)
+                controlDispatched = true
+            } catch {
+                // Isolate per-gesture RPC errors so an offline optional service never stalls
+                // remaining gestures in the same tick or subsequent key presses.
+                rpcFailed = true
+                errors.append((binding, error))
+            }
+
+        case .shellCommand, .clipboardText:
+            // Defer shell/clipboard work until after lock release so hot dispatch stays < 150 us.
+            asyncActions.append((binding, binding.action))
+            controlDispatched = true
+
+        case .observeOnly:
+            break
+        }
+
+        if rpcFailed {
+            let elapsedNs = clock.nowNs() &- t0
+            return DispatchOutcome(
+                gesture: gesture,
+                layerId: matchedLayerId,
+                bindingId: binding.id,
+                observationEmitted: false,
+                controlCallDispatched: false,
+                dispatchLatencyNs: elapsedNs
+            )
+        }
+
+        // Passive Observation path: `log.emit("macro.fired")` stamped with Unix epoch `ts_ms`,
+        // monotonic `ts_mono_ns`, and `origin_client_id` for self-log suppression.
+        var logPayload: [String: JSONValue] = [
+            "binding_id": .string(binding.id),
+            "key": .string(gesture.key),
+            "keys": .array(gesture.keys.map { .string($0) }),
+            "gesture": .string(gesture.kind.wireName),
+            "source": .string(gesture.source.rawValue),
+            "latency_ms": .int(Int64(clamping: gesture.latencyMs)),
+        ]
+        if let layerId = matchedLayerId {
+            logPayload["layer_id"] = .string(layerId)
+        }
+        if let cid = sink.clientId {
+            logPayload["origin_client_id"] = .string(cid)
+        }
+
+        let unixEpochMs = UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
+        let logParams = LogEmitParams(
+            tsMs: unixEpochMs,
+            tsMonoNs: t0,
+            level: .info,
+            service: serviceId,
+            kind: .event,
+            message: Self.macroFiredLogMessage,
+            payload: .object(logPayload)
+        )
+        var observationEmitted = false
+        do {
+            try sink.emitObservationLog(logParams)
+            observationEmitted = true
+        } catch {
+            errors.append((binding, error))
+        }
+
+        let elapsedNs = clock.nowNs() &- t0
+        return DispatchOutcome(
+            gesture: gesture,
+            layerId: matchedLayerId,
+            bindingId: binding.id,
+            observationEmitted: observationEmitted,
+            controlCallDispatched: controlDispatched,
+            dispatchLatencyNs: elapsedNs
+        )
+    }
+
+    private func executeAsyncActions(_ actions: [(MacroBinding, MacroAction)]) {
+        guard !actions.isEmpty else { return }
+        let errHandler = onDispatchError
+        for (binding, action) in actions {
+            switch action {
+            case .shellCommand(let command, let args, let cwd):
+                actionExecutor.executeShellCommand(command: command, args: args, cwd: cwd) { result in
+                    if case .failure(let err) = result {
+                        errHandler?(binding, err)
+                    }
+                }
+            case .clipboardText(let text, let autoPaste):
+                actionExecutor.executeClipboardText(text: text, autoPaste: autoPaste) { result in
+                    if case .failure(let err) = result {
+                        errHandler?(binding, err)
+                    }
+                }
+            case .serviceCall, .observeOnly:
+                break
+            }
+        }
     }
 
     private func resolveBinding(for gesture: ResolvedGesture) -> (String?, MacroBinding?) {
@@ -737,7 +1418,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 return (layer.layerId, hit)
             }
         }
-        if let baseHit = baseBindings.first(where: { $0.matches(gesture) }) {
+        if let baseHit = _baseBindings.first(where: { $0.matches(gesture) }) {
             return (nil, baseHit)
         }
         return (activeLayers.first?.layerId, nil)

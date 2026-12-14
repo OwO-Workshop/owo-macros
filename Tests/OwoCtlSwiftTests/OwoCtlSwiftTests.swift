@@ -1079,4 +1079,73 @@ final class OwoCtlSwiftTests: XCTestCase {
         XCTAssertTrue(validClient.isHandshaken)
         XCTAssertEqual(validClient.peer.codeSigning, validTeamSig)
     }
+
+    func testConfigGetSetAndStatePublishHelpersRoundTripAndValidate() throws {
+        // Validation boundaries
+        XCTAssertThrowsError(try ConfigSetParams(entries: []).validate())
+        XCTAssertThrowsError(try ConfigSetParams(entries: [
+            ConfigSetEntry(key: "macros.chord_window_ms", value: .int(50)),
+            ConfigSetEntry(key: "macros.chord_window_ms", value: .int(60)),
+        ]).validate())
+        XCTAssertThrowsError(try ConfigSetEntry(key: "INVALID_UPPER", value: .int(1)).validate())
+        XCTAssertThrowsError(try StatePublishParams(
+            serviceId: "macros",
+            key: "macros.state",
+            payload: ["blob": .string(String(repeating: "a", count: MAX_STATE_PAYLOAD_BYTES + 10))]
+        ).validate())
+
+        let helloResult = HelloResult(
+            daemonVersion: "2.0.0",
+            sessionId: "ses_1122334455667788",
+            maxFrameBytes: UInt32(MAX_FRAME_BYTES),
+            pingIntervalMs: 0,
+            idleTimeoutMs: 45_000,
+            capabilities: ["registry", "config.get", "config.set", "state.publish"],
+            snapshot: HelloSnapshot(themePreset: "owo_brass", configRev: 2),
+            features: [],
+            clientId: "cli_cfg_test",
+            hubEpoch: 1
+        )
+        let f1 = try WireCodec.encodeEnvelope(.resOk(id: 1, result: try encodeToJSONObject(helloResult)))
+        let f2 = try WireCodec.encodeEnvelope(.resOk(id: 3, result: [
+            "config_rev": .int(2),
+            "config": .object(["macros.chord_window_ms": .int(55)]),
+        ]))
+        let f3 = try WireCodec.encodeEnvelope(.resOk(id: 5, result: [
+            "config_rev": .int(3),
+            "changed_keys": .array([.string("macros.seize_wooting_uwu")]),
+        ]))
+        let f4 = try WireCodec.encodeEnvelope(.resOk(id: 7, result: [
+            "service_id": .string("macros"),
+            "key": .string("macros.devices"),
+            "removed": .bool(false),
+        ]))
+
+        let transport = InMemoryTransport(incomingFrames: [f1, f2, f3, f4])
+        let token = try AuditToken(words: [0, 501, 20, 501, 20, 4242, 0, 1])
+        let peer = VerifiedPeer(euid: 501, egid: 20, pid: 4242, pidversion: 1, auditToken: token)
+        let client = OwoCtlClient(transport: transport, peer: peer)
+
+        _ = try client.handshake(HelloParams(
+            role: .product,
+            client: ClientIdentity(serviceId: "macros", version: "2.0.0", pid: 4242, instanceId: "cfg-test")
+        ))
+        let cfg = try client.getConfig(ConfigGetParams())
+        XCTAssertEqual(cfg["config_rev"]?.intValue, 2)
+        XCTAssertEqual(cfg["config"]?.objectValue?["macros.chord_window_ms"]?.intValue, 55)
+
+        let setRes = try client.setConfig(ConfigSetParams(
+            entries: [ConfigSetEntry(key: "macros.seize_wooting_uwu", value: .bool(true))],
+            clientId: "cli_cfg_test"
+        ))
+        XCTAssertEqual(setRes["config_rev"]?.intValue, 3)
+
+        let pubRes = try client.publishState(StatePublishParams(
+            serviceId: "macros",
+            key: "macros.devices",
+            summaryState: .idle,
+            payload: ["count": .int(1)]
+        ))
+        XCTAssertEqual(pubRes["service_id"]?.stringValue, "macros")
+    }
 }

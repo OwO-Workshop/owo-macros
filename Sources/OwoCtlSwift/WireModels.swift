@@ -1627,3 +1627,154 @@ public struct ComponentManifest: Codable, Sendable, Equatable {
         }
     }
 }
+
+// MARK: - Config & State Publish DTOs (`config.get`, `config.set`, `state.publish`)
+
+/// Maximum serialized UTF-8 byte size for `state.publish` payload (`crates/owo-ctl/src/model.rs`).
+public let MAX_STATE_PAYLOAD_BYTES = 4_096
+
+/// Validates a dotted `owod` config key (`^[a-z0-9][a-z0-9_.-]{0,127}$`).
+public func isValidConfigKey(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    guard !bytes.isEmpty && bytes.count <= 128 else { return false }
+    guard isAsciiLower(bytes[0]) || isAsciiDigit(bytes[0]) else { return false }
+    return bytes.dropFirst().allSatisfy { b in
+        isAsciiLower(b) || isAsciiDigit(b) || b == UInt8(ascii: "_")
+            || b == UInt8(ascii: ".") || b == UInt8(ascii: "-")
+    }
+}
+
+/// Request params for `config.get`.
+public struct ConfigGetParams: Codable, Sendable, Equatable {
+    public let file: String?
+    public let key: String?
+
+    public init(file: String? = nil, key: String? = nil) {
+        self.file = file
+        self.key = key
+    }
+
+    public func validate() throws {
+        if let key, !isValidConfigKey(key) {
+            throw OwoCtlError.invalidParams("invalid config key '\(key)'")
+        }
+        if let file, file.isEmpty || file.utf8.count > 64 {
+            throw OwoCtlError.invalidParams("invalid config file '\(file)'")
+        }
+    }
+}
+
+/// Single key/value mutation entry inside an atomic v2 `config.set` batch.
+public struct ConfigSetEntry: Codable, Sendable, Equatable {
+    public let key: String
+    public let value: JSONValue
+
+    public init(key: String, value: JSONValue) {
+        self.key = key
+        self.value = value
+    }
+
+    public func validate() throws {
+        guard isValidConfigKey(key) else {
+            throw OwoCtlError.invalidParams("invalid config key '\(key)'")
+        }
+    }
+}
+
+/// Request params for atomic v2 multi-key `config.set`.
+public struct ConfigSetParams: Codable, Sendable, Equatable {
+    public let entries: [ConfigSetEntry]
+    public let clientId: String?
+    public let expectedRev: UInt64?
+    public let batchId: String?
+    public let dryRun: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case entries
+        case clientId = "client_id"
+        case expectedRev = "expected_rev"
+        case batchId = "batch_id"
+        case dryRun = "dry_run"
+    }
+
+    public init(
+        entries: [ConfigSetEntry],
+        clientId: String? = nil,
+        expectedRev: UInt64? = nil,
+        batchId: String? = nil,
+        dryRun: Bool = false
+    ) {
+        self.entries = entries
+        self.clientId = clientId
+        self.expectedRev = expectedRev
+        self.batchId = batchId
+        self.dryRun = dryRun
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.entries = try c.decodeIfPresent([ConfigSetEntry].self, forKey: .entries) ?? []
+        self.clientId = try c.decodeIfPresent(String.self, forKey: .clientId)
+        self.expectedRev = try c.decodeIfPresent(UInt64.self, forKey: .expectedRev)
+        self.batchId = try c.decodeIfPresent(String.self, forKey: .batchId)
+        self.dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+    }
+
+    public func validate() throws {
+        if entries.isEmpty || entries.count > 128 {
+            throw OwoCtlError.invalidParams("config.set entries length must be 1..=128")
+        }
+        var seen = Set<String>()
+        seen.reserveCapacity(entries.count)
+        for entry in entries {
+            try entry.validate()
+            if !seen.insert(entry.key).inserted {
+                throw OwoCtlError.invalidParams("duplicate config.set entry key '\(entry.key)'")
+            }
+        }
+    }
+}
+
+/// Request params for `state.publish` (`state.schema.json#/$defs/statePublishParams`).
+public struct StatePublishParams: Codable, Sendable, Equatable {
+    public let serviceId: String
+    public let key: String
+    public let summaryState: SummaryState?
+    public let payload: [String: JSONValue]
+    public let hostId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case serviceId = "service_id"
+        case key
+        case summaryState = "summary_state"
+        case payload
+        case hostId = "host_id"
+    }
+
+    public init(
+        serviceId: String,
+        key: String,
+        summaryState: SummaryState? = nil,
+        payload: [String: JSONValue] = [:],
+        hostId: String? = nil
+    ) {
+        self.serviceId = serviceId
+        self.key = key
+        self.summaryState = summaryState
+        self.payload = payload
+        self.hostId = hostId
+    }
+
+    public func validate() throws {
+        guard isValidServiceId(serviceId) else {
+            throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
+        }
+        guard isValidStateKey(key) else {
+            throw OwoCtlError.invalidParams("invalid state key '\(key)'")
+        }
+        let encoded = try JSONValue.object(payload).encodeUTF8()
+        if encoded.count > MAX_STATE_PAYLOAD_BYTES {
+            throw OwoCtlError.frameTooLarge(len: encoded.count, max: MAX_STATE_PAYLOAD_BYTES)
+        }
+    }
+}

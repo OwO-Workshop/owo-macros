@@ -177,6 +177,28 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         return try decodeFromJSONObject(EventSubscribeResult.self, from: resultObj)
     }
 
+    /// Reads configuration entries from `owod` via `config.get`.
+    public func getConfig(_ params: ConfigGetParams = ConfigGetParams()) throws -> [String: JSONValue] {
+        try requireHandshaken()
+        try params.validate()
+        return try callTypedUnchecked(method: "config.get", params: params)
+    }
+
+    /// Atomically updates configuration entries on `owod` via `config.set`.
+    public func setConfig(_ params: ConfigSetParams) throws -> [String: JSONValue] {
+        try requireHandshaken()
+        try params.validate()
+        return try callTypedUnchecked(method: "config.set", params: params)
+    }
+
+    /// Publishes retained product state to `owod` via `state.publish`.
+    @discardableResult
+    public func publishState(_ params: StatePublishParams) throws -> [String: JSONValue] {
+        try requireHandshaken()
+        try params.validate()
+        return try callTypedUnchecked(method: "state.publish", params: params)
+    }
+
     /// Sends a response envelope back to `owod` (e.g. replying to an incoming `service.call`).
     public func sendEnvelope(_ envelope: WireEnvelope) throws {
         let bytes = try WireCodec.encodeEnvelope(envelope, maxFrameBytes: maxFrameBytes)
