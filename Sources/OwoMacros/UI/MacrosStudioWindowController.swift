@@ -840,6 +840,12 @@ private final class FlippedMacrosView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class StudioFieldCell: NSTextFieldCell {
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        super.drawingRect(forBounds: rect.insetBy(dx: 5, dy: 4))
+    }
+}
+
 /// Native AppKit Variant C — Minimal Pinnable Studio Window (`660x462`, `172px` left rail).
 ///
 /// Pure AppKit, zero SwiftUI, zero WebViews, zero network calls.
@@ -884,6 +890,7 @@ public final class MacrosStudioWindowController: NSObject {
     private var lastSyncedEditorRevision: UInt64 = 0
 
     public var windowFrame: NSRect { panel.frame }
+    var contentView: NSView { rootView }
     public var windowLevel: NSWindow.Level { panel.level }
     public var isVisible: Bool { viewModel.isVisible }
     public var currentTheme: MacrosBiomePalette { viewModel.theme }
@@ -1141,7 +1148,7 @@ public final class MacrosStudioWindowController: NSObject {
             fill: viewModel.isPaused ? theme.err.nsColor : theme.panel2.nsColor,
             border: viewModel.isPaused ? theme.err.nsColor : theme.border.nsColor,
             borderWidth: borderW,
-            textColor: viewModel.isPaused ? NSColor.white : theme.text.nsColor,
+            textColor: viewModel.isPaused ? theme.err.contrastingInk.nsColor : theme.text.nsColor,
             font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
             cornerRadius: controlRadius
         )
@@ -1153,7 +1160,7 @@ public final class MacrosStudioWindowController: NSObject {
         headerFeedbackLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
         if let err = viewModel.lastErrorMessage {
             headerFeedbackLabel.stringValue = err
-            headerFeedbackLabel.textColor = theme.err.nsColor
+            headerFeedbackLabel.textColor = theme.labelInk(theme.err, on: theme.panel).nsColor
         } else if let msg = viewModel.lastFeedbackMessage {
             headerFeedbackLabel.stringValue = msg
             headerFeedbackLabel.textColor = theme.ok.nsColor
@@ -1176,7 +1183,7 @@ public final class MacrosStudioWindowController: NSObject {
             fill: theme.panel2.nsColor,
             border: theme.border.nsColor,
             borderWidth: borderW,
-            textColor: theme.muted.nsColor,
+            textColor: theme.labelInk(theme.muted, on: theme.panel2).nsColor,
             font: Self.uiFont(size: 13, monospace: isFun, weight: .semibold),
             cornerRadius: controlRadius
         )
@@ -1324,7 +1331,7 @@ public final class MacrosStudioWindowController: NSObject {
 
         if viewModel.bindings.isEmpty {
             let empty = Self.makeLabel(frame: NSRect(x: 16, y: 14, width: rowW, height: 34))
-            empty.stringValue = "No macros configured. Add one below or reset Wooting UwU defaults in Keypad."
+            empty.stringValue = "Add a macro below or restore UwU defaults in Keypad."
             empty.font = Self.uiFont(size: 12, monospace: isFun, weight: .regular)
             empty.textColor = theme.muted.nsColor
             empty.maximumNumberOfLines = 2
@@ -1345,13 +1352,14 @@ public final class MacrosStudioWindowController: NSObject {
                 let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleToggleMacroEnabled(_:)))
                 check.frame = NSRect(x: 8, y: 18, width: 18, height: 18)
                 check.state = binding.enabled ? .on : .off
+                check.contentTintColor = theme.accent.nsColor
                 check.identifier = NSUserInterfaceItemIdentifier(binding.id)
                 row.addSubview(check)
 
                 let nameLabel = Self.makeLabel(frame: NSRect(x: 28, y: 7, width: 124, height: 18))
                 nameLabel.stringValue = binding.name
                 nameLabel.font = Self.uiFont(size: 12.5, monospace: isFun, weight: .semibold)
-                nameLabel.textColor = binding.enabled ? theme.text.nsColor : theme.muted.nsColor
+                nameLabel.textColor = binding.enabled ? theme.text.nsColor : theme.labelInk(theme.muted, on: theme.panel2).nsColor
                 nameLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(nameLabel)
 
@@ -1367,7 +1375,7 @@ public final class MacrosStudioWindowController: NSObject {
                 let badgeLabel = Self.makeLabel(frame: NSRect(x: 4, y: 2, width: 94, height: 15))
                 badgeLabel.stringValue = badgeText
                 badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
-                badgeLabel.textColor = theme.accent.nsColor
+                badgeLabel.textColor = theme.labelInk(theme.accent, on: theme.panel2).nsColor
                 badgeLabel.lineBreakMode = .byTruncatingTail
                 badgePill.addSubview(badgeLabel)
                 row.addSubview(badgePill)
@@ -1375,7 +1383,7 @@ public final class MacrosStudioWindowController: NSObject {
                 let actionLabel = Self.makeLabel(frame: NSRect(x: 28, y: 29, width: 230, height: 16))
                 actionLabel.stringValue = MacrosStudioViewModel.actionSummary(for: binding.action)
                 actionLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
-                actionLabel.textColor = theme.muted.nsColor
+                actionLabel.textColor = theme.labelInk(theme.muted, on: theme.panel2).nsColor
                 actionLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(actionLabel)
 
@@ -1451,7 +1459,7 @@ public final class MacrosStudioWindowController: NSObject {
                     fill: theme.panel2.nsColor,
                     border: theme.border.nsColor,
                     borderWidth: borderW,
-                    textColor: theme.err.nsColor,
+                    textColor: theme.labelInk(theme.err, on: theme.panel2).nsColor,
                     font: Self.uiFont(size: 12, monospace: isFun, weight: .bold),
                     cornerRadius: radius
                 )
@@ -1511,7 +1519,7 @@ public final class MacrosStudioWindowController: NSObject {
         let gesturePopup = NSPopUpButton(frame: NSRect(x: gestX, y: 7, width: gestW, height: 26), pullsDown: false)
         gesturePopup.addItems(withTitles: ["Tap", "Double", "Hold"])
         gesturePopup.selectItem(at: min(max(0, savedGestureIdx), 2))
-        gesturePopup.font = NSFont.systemFont(ofSize: 11)
+        Self.stylePopup(gesturePopup, theme: theme)
 
         if isEditing {
             let cancelBtn = Self.makeButton(title: "Cancel", frame: NSRect(x: rowW - 150, y: 8, width: 52, height: 24))
@@ -1522,7 +1530,7 @@ public final class MacrosStudioWindowController: NSObject {
                 fill: theme.panel2.nsColor,
                 border: theme.border.nsColor,
                 borderWidth: borderW,
-                textColor: theme.muted.nsColor,
+                textColor: theme.labelInk(theme.muted, on: theme.panel2).nsColor,
                 font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
                 cornerRadius: radius
             )
@@ -1549,7 +1557,7 @@ public final class MacrosStudioWindowController: NSObject {
         let actionPopup = NSPopUpButton(frame: NSRect(x: 8, y: 40, width: 114, height: 26), pullsDown: false)
         actionPopup.addItems(withTitles: MacroDraftActionKind.allCases.map(\.title))
         actionPopup.selectItem(at: selectedKind.rawValue)
-        actionPopup.font = NSFont.systemFont(ofSize: 11)
+        Self.stylePopup(actionPopup, theme: theme)
         actionPopup.target = self
         actionPopup.action = #selector(handleActionKindChanged(_:))
 
@@ -1666,7 +1674,7 @@ public final class MacrosStudioWindowController: NSObject {
             let pidHex = String(format: "0x%04X", uwu.productId)
             detail.stringValue = "\(uwu.productName) (PID \(pidHex)) · \(uwu.seized ? "Exclusively seized" : "Shared HID input")"
         } else {
-            detail.stringValue = "Plug in a Wooting UwU keypad via USB to trigger device-scoped bindings."
+            detail.stringValue = "Connect a Wooting UwU via USB to use keypad bindings."
         }
         detail.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
         detail.textColor = theme.muted.nsColor
@@ -1680,6 +1688,10 @@ public final class MacrosStudioWindowController: NSObject {
         seizeCheck.frame = NSRect(x: 12, y: 60, width: cardW - 24, height: 20)
         seizeCheck.state = viewModel.config.seizeWootingUwU ? .on : .off
         seizeCheck.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
+        seizeCheck.contentTintColor = theme.accent.nsColor
+        seizeCheck.attributedTitle = NSAttributedString(
+            string: seizeCheck.title, attributes: [.foregroundColor: theme.text.nsColor]
+        )
         deviceCard.addSubview(seizeCheck)
 
         contentHostView.addSubview(deviceCard)
@@ -1688,13 +1700,13 @@ public final class MacrosStudioWindowController: NSObject {
         // Reset Wooting UwU Defaults card
         let presetCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 52), theme: theme)
         let presetLabel = Self.makeLabel(frame: NSRect(x: 12, y: 17, width: cardW - 210, height: 18))
-        presetLabel.stringValue = "5-key preset (Speak, Next Session, Enter, ticket)"
+        presetLabel.stringValue = "UwU preset · 5 bindings"
         presetLabel.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
         presetLabel.textColor = theme.text.nsColor
         presetCard.addSubview(presetLabel)
 
         let resetBtn = Self.makeButton(
-            title: "Reset Wooting UwU Defaults",
+            title: "Reset UwU Defaults",
             frame: NSRect(x: cardW - 192, y: 12, width: 180, height: 28)
         )
         resetBtn.target = self
@@ -1903,6 +1915,7 @@ public final class MacrosStudioWindowController: NSObject {
             action: #selector(handleTimingSliderChanged(_:))
         )
         slider.frame = NSRect(x: 12, y: y + 22, width: width - 24, height: 20)
+        slider.trackFillColor = theme.accent.nsColor
         slider.isContinuous = false
         slider.tag = tag
         card.addSubview(slider)
@@ -2096,6 +2109,21 @@ public final class MacrosStudioWindowController: NSObject {
         return field
     }
 
+    private static func styleEditorSurface(_ view: NSView, theme: MacrosBiomePalette) {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = theme.panel2.cgColor
+        view.layer?.cornerRadius = theme.controlCornerRadius
+        view.layer?.borderColor = theme.border.cgColor
+        view.layer?.borderWidth = CGFloat(theme.borderPx)
+    }
+
+    private static func stylePopup(_ popup: NSPopUpButton, theme: MacrosBiomePalette) {
+        popup.isBordered = false
+        popup.font = uiFont(size: 11, monospace: theme.isFun, weight: .medium)
+        popup.contentTintColor = theme.text.nsColor
+        styleEditorSurface(popup, theme: theme)
+    }
+
     private static func makeTextField(
         placeholder: String,
         value: String,
@@ -2103,15 +2131,19 @@ public final class MacrosStudioWindowController: NSObject {
         theme: MacrosBiomePalette
     ) -> NSTextField {
         let field = NSTextField(frame: frame)
-        field.placeholderString = placeholder
+        field.cell = StudioFieldCell(textCell: "")
+        field.isEditable = true
+        field.isSelectable = true
+        field.usesSingleLineMode = true
+        field.placeholderAttributedString = NSAttributedString(
+            string: placeholder, attributes: [.foregroundColor: theme.labelInk(theme.muted, on: theme.panel2).nsColor]
+        )
         field.stringValue = value
-        field.font = NSFont.systemFont(ofSize: 11.5)
+        field.font = uiFont(size: 11.5, monospace: theme.isFun, weight: .regular)
         field.textColor = theme.text.nsColor
-        field.backgroundColor = theme.panel2.nsColor
-        field.drawsBackground = true
-        field.isBezeled = true
-        field.bezelStyle = .roundedBezel
-        field.focusRingType = .none
+        field.isBezeled = false
+        field.drawsBackground = false
+        styleEditorSurface(field, theme: theme)
         return field
     }
 
