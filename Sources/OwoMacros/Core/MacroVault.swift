@@ -148,7 +148,7 @@ public struct KeybindTrigger: Codable, Sendable, Equatable, Hashable {
 
 // MARK: - Asynchronous Action Executor (Off Hot Dispatch Path)
 
-/// Injectable executor running shell commands and clipboard actions off the hot `MacroDispatcher` lock.
+/// Injectable executor running shell commands, clipboard actions, and keystrokes off the hot `MacroDispatcher` lock.
 public protocol MacroActionExecutor: AnyObject, Sendable {
     func executeShellCommand(
         command: String,
@@ -160,6 +160,12 @@ public protocol MacroActionExecutor: AnyObject, Sendable {
     func executeClipboardText(
         text: String,
         autoPaste: Bool,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    )
+
+    func executeKeystroke(
+        key: String,
+        modifiers: [String],
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     )
 }
@@ -250,6 +256,47 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
                 vDown.post(tap: .cghidEventTap)
                 vUp.post(tap: .cghidEventTap)
             }
+            completion(.success(()))
+        }
+    }
+
+    public func executeKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        queue.async { [accessibilityChecker] in
+            guard accessibilityChecker() else {
+                completion(.failure(GlobalHotkeyError.accessibilityPermissionDenied))
+                return
+            }
+            let normalized = KeyCodeMap.normalizeKey(key)
+            guard let virtualKey = KeyCodeMap.macKeyCode(forCanonicalKey: normalized) else {
+                completion(.failure(OwoCtlError.invalidParams("unsupported keystroke key '\(key)'")))
+                return
+            }
+            var flags = CGEventFlags()
+            for mod in modifiers {
+                switch mod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "cmd", "command": flags.insert(.maskCommand)
+                case "shift": flags.insert(.maskShift)
+                case "alt", "option": flags.insert(.maskAlternate)
+                case "ctrl", "control": flags.insert(.maskControl)
+                default: break
+                }
+            }
+            // Use `.privateState` so physically held modifiers cannot bleed into synthetic keystrokes.
+            guard let source = CGEventSource(stateID: .privateState),
+                let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+                let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false)
+            else {
+                completion(.failure(GlobalHotkeyError.eventTapCreationFailed))
+                return
+            }
+            keyDown.flags = flags
+            keyUp.flags = flags
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
             completion(.success(()))
         }
     }
@@ -546,6 +593,19 @@ public final class MacroVault: Sendable {
         }
         let doc = try JSONDecoder().decode(MacroVaultDocument.self, from: data)
         return doc.bindings
+    }
+
+    /// Loads persisted bindings when `macros.json` exists, or seeds and atomically saves `0600`
+    /// default Wooting UwU bindings on first run without ever overwriting existing user files.
+    public func loadOrSeedDefaultBindings(
+        seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultWootingUwUBindings
+    ) throws -> [MacroBinding] {
+        if let existing = try loadBindings() {
+            return existing
+        }
+        let seeded = seedProvider()
+        try saveBindings(seeded)
+        return seeded
     }
 
     /// Atomically persists bindings to `macros.json` with `0700` dir and `0600` file permissions.

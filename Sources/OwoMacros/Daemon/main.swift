@@ -1,7 +1,9 @@
+import AppKit
 import Darwin
 import Foundation
 import OwoCtlSwift
 import OwoMacros
+import OwoMacrosUI
 
 private final class SelfCheckSink: ControlPlaneSink {
     let clientId: String? = "cli_selfcheck"
@@ -146,8 +148,7 @@ private func runSelfCheck() -> Int32 {
     }
 }
 
-/// Runs the live `owo-macrosd` daemon connected to `owod.sock` over `0600` `AF_UNIX`,
-/// falling back cleanly to standalone LKG mode when `owod.sock` is absent.
+/// Runs the live `owo-macrosd` daemon in headless mode (no AppKit/WindowServer initialization).
 private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
     do {
         let resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
@@ -175,48 +176,346 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
     }
 }
 
+private final class ShutdownFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = true
+
+    func isRunning() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        lock.unlock()
+    }
+}
+
+/// `@MainActor` UI coordinator hosting the top-bar `NSStatusItem` and Variant C Pinnable Studio Window.
+@MainActor
+private final class MacrosWindowSession {
+    let vault: MacroVault
+    let bridge: MacroDaemonRuntimeBridge
+    let hidSource: IOHIDManagerKeypadSource
+    let shutdownFlag: ShutdownFlag
+    let statusItemController: MacrosStatusItemController
+
+    private var studioViewModel: MacrosStudioViewModel?
+    private var studioWindowController: MacrosStudioWindowController?
+    private var pendingOpen = false
+    private var pendingTab: MacrosPanelTab?
+    private var stopped = false
+
+    init(
+        vault: MacroVault,
+        bridge: MacroDaemonRuntimeBridge,
+        hidSource: IOHIDManagerKeypadSource,
+        shutdownFlag: ShutdownFlag
+    ) {
+        self.vault = vault
+        self.bridge = bridge
+        self.hidSource = hidSource
+        self.shutdownFlag = shutdownFlag
+        self.statusItemController = MacrosStatusItemController(installStatusItem: true)
+
+        statusItemController.onToggleStudioWindow = { [weak self] in
+            self?.toggleWindow()
+        }
+        statusItemController.onOpenStudioWindow = { [weak self] in
+            self?.openWindow(tab: nil)
+        }
+        statusItemController.onTogglePause = { [weak self] in
+            self?.togglePause()
+        }
+        statusItemController.onQuit = { [weak self] in
+            self?.stopApp()
+        }
+    }
+
+    func attach(dispatcher: MacroDispatcher) {
+        let vm = MacrosStudioViewModel(
+            dispatcher: dispatcher,
+            vault: vault,
+            initialConfig: bridge.latestConfig,
+            isSyncedToOwod: bridge.isSyncedToOwod,
+            onUpdateSetting: { [bridge, vault, hidSource, weak dispatcher] key, value in
+                try bridge.applyLocalSetting(
+                    key: key,
+                    value: value,
+                    vault: vault,
+                    dispatcher: dispatcher,
+                    hidSource: hidSource
+                )
+            }
+        )
+        vm.onStatusSummaryChanged = { [weak self] isPaused, isRecording, wootingConnected in
+            self?.statusItemController.apply(
+                isPaused: isPaused,
+                isRecording: isRecording,
+                wootingConnected: wootingConnected
+            )
+        }
+        let controller = MacrosStudioWindowController(viewModel: vm)
+        self.studioViewModel = vm
+        self.studioWindowController = controller
+
+        statusItemController.apply(
+            isPaused: vm.isPaused,
+            isRecording: vm.isRecording,
+            wootingConnected: vm.isWootingConnected
+        )
+
+        if pendingOpen {
+            pendingOpen = false
+            let tab = pendingTab
+            pendingTab = nil
+            controller.open(tab: tab, activateApp: true)
+        }
+    }
+
+    func openWindow(tab: MacrosPanelTab?) {
+        if let controller = studioWindowController {
+            controller.open(tab: tab, activateApp: true)
+        } else {
+            pendingOpen = true
+            pendingTab = tab
+        }
+    }
+
+    func closeWindow() {
+        pendingOpen = false
+        studioWindowController?.close()
+    }
+
+    func toggleWindow() {
+        if let controller = studioWindowController {
+            controller.toggle(activateApp: true)
+        } else {
+            pendingOpen.toggle()
+        }
+    }
+
+    func togglePause() {
+        studioViewModel?.togglePaused()
+    }
+
+    func applyBindings(_ bindings: [MacroBinding]) {
+        studioViewModel?.applyBindings(bindings)
+    }
+
+    func applyDevices(_ devices: [HidDeviceInfo]) {
+        studioViewModel?.applyDevices(devices)
+        if studioViewModel == nil {
+            let hasUwU = devices.contains(where: \.isWootingUwU)
+            statusItemController.apply(isPaused: false, isRecording: false, wootingConnected: hasUwU)
+        }
+    }
+
+    func applyInputEvent(_ event: UnifiedInputEvent) {
+        studioViewModel?.recordObservedInput(event)
+    }
+
+    func applyConfig(_ config: MacroLKGConfig) {
+        studioViewModel?.applyConfig(config)
+    }
+
+    func applyConnection(_ synced: Bool) {
+        studioViewModel?.applyConnection(isSynced: synced)
+    }
+
+    func stopApp() {
+        guard !stopped else { return }
+        stopped = true
+        shutdownFlag.stop()
+        studioWindowController?.close()
+        statusItemController.remove()
+        let app = NSApplication.shared
+        if app.isRunning {
+            app.stop(nil)
+            if let wakeup = NSEvent.otherEvent(
+                with: .applicationDefined,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 0,
+                data1: 0,
+                data2: 0
+            ) {
+                app.postEvent(wakeup, atStart: true)
+            }
+        }
+    }
+}
+
+/// Runs `OwO Macros` as a native `LSUIElement` AppKit menu-bar app with the Variant C Studio Window
+/// while running `MacroDaemonRunner` cleanly on a background worker thread.
+@MainActor
+private func runWindowMode(socketArg: String?) -> Int32 {
+    let resolvedPath: String
+    do {
+        resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
+    } catch let err as OwoCtlError {
+        printJSON([
+            "ok": .bool(false),
+            "code": .string(err.errorCode.rawValue),
+            "error": .string(err.description),
+        ], toStderr: true)
+        return 1
+    } catch {
+        printJSON([
+            "ok": .bool(false),
+            "code": .string(ErrorCode.unavailable.rawValue),
+            "error": .string("\(error)"),
+        ], toStderr: true)
+        return 1
+    }
+
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let vault = MacroVault()
+    let bridge = MacroDaemonRuntimeBridge()
+    let hidSource = IOHIDManagerKeypadSource()
+    let shutdownFlag = ShutdownFlag()
+    let session = MacrosWindowSession(
+        vault: vault,
+        bridge: bridge,
+        hidSource: hidSource,
+        shutdownFlag: shutdownFlag
+    )
+
+    // Hop all background daemon callbacks to MainActor via `Task { @MainActor in ... }`
+    // (never `MainActor.assumeIsolated` from background threads).
+    bridge.onBindingsChanged = { bindings in
+        Task { @MainActor in
+            session.applyBindings(bindings)
+        }
+    }
+    bridge.onDevicesChanged = { devices in
+        Task { @MainActor in
+            session.applyDevices(devices)
+        }
+    }
+    bridge.onInputObserved = { event in
+        Task { @MainActor in
+            session.applyInputEvent(event)
+        }
+    }
+    bridge.onConfigUpdated = { config in
+        Task { @MainActor in
+            session.applyConfig(config)
+        }
+    }
+    bridge.onConnectionChanged = { synced in
+        Task { @MainActor in
+            session.applyConnection(synced)
+        }
+    }
+
+    let daemonGroup = DispatchGroup()
+    daemonGroup.enter()
+    let workerThread = Thread {
+        defer { daemonGroup.leave() }
+        _ = MacroDaemonRunner.run(
+            socketPath: resolvedPath,
+            once: false,
+            hidSource: hidSource,
+            vault: vault,
+            standaloneFallback: true,
+            reconnectOnDisconnect: true,
+            syncConfigOnConnect: true,
+            seedWootingDefaultsIfMissing: true,
+            onPanelOpenTab: { rawTab in
+                let tab = MacrosPanelTab.parse(rawTab)
+                Task { @MainActor in
+                    session.openWindow(tab: tab)
+                }
+                return true
+            },
+            onPanelClose: {
+                Task { @MainActor in
+                    session.closeWindow()
+                }
+                return true
+            },
+            runtimeBridge: bridge,
+            shouldContinue: { shutdownFlag.isRunning() },
+            onDispatcherReady: { dispatcher in
+                Task { @MainActor in
+                    session.attach(dispatcher: dispatcher)
+                }
+            }
+        )
+    }
+    workerThread.name = "dev.owo.macrosd.runner"
+    workerThread.start()
+
+    Darwin.signal(SIGINT, SIG_IGN)
+    Darwin.signal(SIGTERM, SIG_IGN)
+    let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+    let sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    sigint.setEventHandler {
+        Task { @MainActor in session.stopApp() }
+    }
+    sigterm.setEventHandler {
+        Task { @MainActor in session.stopApp() }
+    }
+    sigint.resume()
+    sigterm.resume()
+
+    app.run()
+
+    sigint.cancel()
+    sigterm.cancel()
+    session.stopApp()
+    daemonGroup.wait()
+    return 0
+}
+
+@MainActor
 private func runMain() -> Int32 {
     // Defense-in-depth: ignore SIGPIPE so closed Unix sockets/pipes return EPIPE instead of terminating.
     Darwin.signal(SIGPIPE, SIG_IGN)
-    let args = Array(CommandLine.arguments.dropFirst())
-    if args.isEmpty || args.contains("--help") || args.contains("-h") {
+
+    let mode: MacrosCLIOptions
+    do {
+        mode = try MacrosCLIOptions.parse(CommandLine.arguments)
+    } catch let err as MacrosCLIParseError {
+        printJSON([
+            "ok": .bool(false),
+            "error": .string(err.description),
+        ], toStderr: true)
+        return 2
+    } catch {
+        printJSON([
+            "ok": .bool(false),
+            "error": .string("\(error)"),
+        ], toStderr: true)
+        return 2
+    }
+
+    switch mode {
+    case .help:
         printJSON([
             "ok": .bool(true),
-            "usage": .string("owo-macrosd [--socket <path> [--once] | --validate-manifest <path> | --doctor | --self-check]"),
+            "usage": .string("owo-macrosd [--window [--socket <path>] | --headless [--socket <path>] [--once] | --socket <path> [--once] | --validate-manifest <path> | --doctor | --self-check]"),
         ])
         return 0
-    }
-    if let idx = args.firstIndex(of: "--validate-manifest") {
-        guard idx + 1 < args.count else {
-            printJSON([
-                "ok": .bool(false),
-                "error": .string("--validate-manifest requires a file path"),
-            ], toStderr: true)
-            return 2
-        }
-        return runValidateManifest(path: args[idx + 1])
-    }
-    if args.contains("--doctor") {
+    case .validateManifest(let path):
+        return runValidateManifest(path: path)
+    case .doctor:
         return runDoctor()
-    }
-    if args.contains("--self-check") {
+    case .selfCheck:
         return runSelfCheck()
+    case .headless(let socketArg, let once):
+        return runDaemon(socketArg: socketArg, once: once)
+    case .window(let socketArg):
+        return runWindowMode(socketArg: socketArg)
     }
-    if let idx = args.firstIndex(of: "--socket") {
-        guard idx + 1 < args.count else {
-            printJSON([
-                "ok": .bool(false),
-                "error": .string("--socket requires a socket path"),
-            ], toStderr: true)
-            return 2
-        }
-        return runDaemon(socketArg: args[idx + 1], once: args.contains("--once"))
-    }
-    printJSON([
-        "ok": .bool(false),
-        "error": .string("unknown arguments: \(args.joined(separator: " "))"),
-    ], toStderr: true)
-    return 2
 }
 
 exit(runMain())
