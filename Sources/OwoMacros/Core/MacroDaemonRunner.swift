@@ -439,6 +439,7 @@ private final class DaemonInputLoop: @unchecked Sendable {
 /// dynamic `service.discover` `macro_layers[]` registration, and live `config.changed` hot-reload.
 public enum MacroDaemonRunner {
     public static let configChangedTopic = "config.changed"
+    public static let themeChangedTopic = "owo.theme.changed"
     public typealias ErrorLogger = @Sendable (String, Error, [String: JSONValue]) -> Void
 
     public static func printJSON(_ value: [String: JSONValue], toStderr: Bool = false) {
@@ -470,6 +471,7 @@ public enum MacroDaemonRunner {
 
     private struct ConnectedSession {
         let client: OwoCtlClient<UnixSocketStream>
+        let hello: HelloResult
         let reg: RegisterResult
         let watchSnapshot: [StateEntry]
     }
@@ -481,7 +483,7 @@ public enum MacroDaemonRunner {
         let client = try OwoCtlClient.connect(path: socketPath)
         do {
             let pid = UInt32(Darwin.getpid())
-            _ = try client.handshake(HelloParams(
+            let hello = try client.handshake(HelloParams(
                 role: .product,
                 client: ClientIdentity(
                     serviceId: MacroDispatcher.canonicalServiceId,
@@ -504,13 +506,54 @@ public enum MacroDaemonRunner {
             _ = try client.subscribeEvents(EventSubscribeParams(topics: [
                 HwInputKeyParser.topicName,
                 configChangedTopic,
+                themeChangedTopic,
             ]))
             let watchRes = try client.watchState(StateWatchParams())
-            return ConnectedSession(client: client, reg: reg, watchSnapshot: watchRes.snapshot)
+            return ConnectedSession(client: client, hello: hello, reg: reg, watchSnapshot: watchRes.snapshot)
         } catch {
             client.close()
             throw error
         }
+    }
+
+    /// Applies an incoming `owo.theme.changed` payload dictionary onto `baseConfig`.
+    public static func applyThemeChangedPayload(
+        _ payload: [String: JSONValue],
+        baseConfig: MacroLKGConfig
+    ) -> MacroLKGConfig {
+        let mode = payload["mode"]?.stringValue
+            ?? payload["display.mode"]?.stringValue
+            ?? payload["appearance.mode"]?.stringValue
+        let biome = payload["biome"]?.stringValue
+            ?? payload["display.biome"]?.stringValue
+            ?? payload["appearance.biome"]?.stringValue
+        let palette = payload["palette"]?.stringValue
+            ?? payload["display.palette"]?.stringValue
+            ?? payload["appearance.palette"]?.stringValue
+        return baseConfig.withDisplayTheme(
+            mode: mode,
+            biome: biome,
+            palette: palette
+        )
+    }
+
+    /// Applies an optional `HelloSnapshot.themePreset` hint when `owod` `config.get` did not supply display keys.
+    public static func applyHelloThemeHint(
+        _ themePreset: String?,
+        to config: MacroLKGConfig
+    ) -> MacroLKGConfig {
+        guard let raw = themePreset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty,
+              raw != "owo_brass",
+              raw != "default"
+        else {
+            return config
+        }
+        let boringSlugs: Set<String> = ["slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast"]
+        if boringSlugs.contains(raw) {
+            return config.withDisplayTheme(palette: raw)
+        }
+        return config.withDisplayTheme(biome: raw)
     }
 
     /// Hydrates `config.get` from `owod`, reconciles `macros.*` `standalone_dirty_keys` via `config.set`,
@@ -611,7 +654,15 @@ public enum MacroDaemonRunner {
         let initialBindings: [MacroBinding]
         do {
             if let vault {
-                initialLKG = try vault.loadLKGConfig() ?? .default
+                var loadedLKG = try vault.loadLKGConfig() ?? .default
+                if let globalTheme = vault.loadGlobalDisplayConfig() {
+                    loadedLKG = loadedLKG.withDisplayTheme(
+                        mode: globalTheme.mode,
+                        biome: globalTheme.biome,
+                        palette: globalTheme.palette
+                    )
+                }
+                initialLKG = loadedLKG
                 if seedWootingDefaultsIfMissing {
                     initialBindings = try vault.loadOrSeedDefaultBindings()
                 } else {
@@ -748,6 +799,11 @@ public enum MacroDaemonRunner {
                     logError: logError
                 )
                 runtimeBridge?.recordConfigFromDaemon(synced)
+            } else {
+                let hinted = applyHelloThemeHint(session.hello.snapshot.themePreset, to: initialLKG)
+                if hinted != initialLKG {
+                    runtimeBridge?.recordConfigFromDaemon(hinted)
+                }
             }
             runtimeBridge?.recordConnectionChanged(true)
 
@@ -950,6 +1006,23 @@ public enum MacroDaemonRunner {
                     } catch {
                         logError("hw_input_error", error, [:])
                     }
+                } else if ev.topic == themeChangedTopic {
+                    let base = runtimeBridge?.latestConfig ?? initialLKG
+                    let patched = applyThemeChangedPayload(ev.payload, baseConfig: base)
+                    if patched != base {
+                        runtimeBridge?.recordConfigFromDaemon(patched)
+                        if let vault {
+                            try? vault.saveLKGConfig(patched)
+                        }
+                    } else if let synced = try? syncConfigWithOwod(
+                        client: client,
+                        vault: vault,
+                        dispatcher: dispatcher,
+                        hidSource: hidSource,
+                        logError: logError
+                    ) {
+                        runtimeBridge?.recordConfigFromDaemon(synced)
+                    }
                 } else if ev.topic == configChangedTopic {
                     let changedKeys = ev.payload["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                     do {
@@ -980,6 +1053,24 @@ public enum MacroDaemonRunner {
                         }
                         return 0
                     }
+                }
+
+            case .control(.notify(themeChangedTopic, _, _, let params)):
+                let base = runtimeBridge?.latestConfig ?? initialLKG
+                let patched = applyThemeChangedPayload(params, baseConfig: base)
+                if patched != base {
+                    runtimeBridge?.recordConfigFromDaemon(patched)
+                    if let vault {
+                        try? vault.saveLKGConfig(patched)
+                    }
+                } else if let synced = try? syncConfigWithOwod(
+                    client: client,
+                    vault: vault,
+                    dispatcher: dispatcher,
+                    hidSource: hidSource,
+                    logError: logError
+                ) {
+                    runtimeBridge?.recordConfigFromDaemon(synced)
                 }
 
             case .control(.notify(configChangedTopic, _, _, let params)):
@@ -1106,13 +1197,14 @@ public enum MacroDaemonRunner {
             errorEvent: "config_changed_discover_error",
             logError: logError
         )
-        let hasMacrosTimingChange = changedKeys.contains { key in
+        let hasRelevantConfigChange = changedKeys.isEmpty || changedKeys.contains { key in
             key == MacroLKGConfig.chordWindowKey
                 || key == MacroLKGConfig.doubleTapWindowKey
                 || key == MacroLKGConfig.holdThresholdKey
                 || key == MacroLKGConfig.seizeWootingUwUKey
+                || MacroLKGConfig.isDisplayOrAppearanceKey(key)
         }
-        if hasMacrosTimingChange {
+        if hasRelevantConfigChange {
             let synced = try syncConfigWithOwod(
                 client: client,
                 vault: vault,

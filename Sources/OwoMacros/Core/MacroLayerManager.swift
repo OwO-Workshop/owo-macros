@@ -7,12 +7,53 @@ public enum MacroAction: Sendable, Equatable {
     case serviceCall(serviceId: String, action: String, arguments: [String: JSONValue])
     /// Async synthetic keystroke synthesized via `CGEvent` when Accessibility is granted.
     case sendKeystroke(key: String, modifiers: [String] = [])
-    /// Async shell command executed off the hot dispatch path via `MacroActionExecutor`.
-    case shellCommand(command: String, args: [String] = [], cwd: String? = nil)
+    /// Async shell command or shell script executed off the hot dispatch path via `MacroActionExecutor`.
+    /// When `script` is non-empty, execution runs `/bin/zsh -lc <script>` while preserving legacy `command` + `args`.
+    case shellCommand(command: String, args: [String] = [], cwd: String? = nil, script: String? = nil)
     /// Async clipboard text write (with optional `Cmd+V` auto-paste when Accessibility trusted).
     case clipboardText(text: String, autoPaste: Bool = false)
     /// Passive Observation-only macro (`log.emit("macro.fired")` without RPC).
     case observeOnly(label: String)
+    /// Convenience factory for a multi-line / piped `/bin/zsh -lc` shell script action.
+    public static func shellScript(_ script: String, cwd: String? = nil) -> MacroAction {
+        .shellCommand(command: "/bin/zsh", args: ["-lc", script], cwd: cwd, script: script)
+    }
+
+    /// Resolves a `.shellCommand` action into the concrete executable, arguments, and optional cwd.
+    public var resolvedShellInvocation: (command: String, args: [String], cwd: String?)? {
+        guard case .shellCommand(let command, let args, let cwd, let script) = self else {
+            return nil
+        }
+        if let script, !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ("/bin/zsh", ["-lc", script], cwd)
+        }
+        return (command, args, cwd)
+    }
+
+    /// Returns the human-editable shell script/command string for Studio UI editing.
+    public var editableShellText: String? {
+        guard case .shellCommand(let command, let args, _, let script) = self else {
+            return nil
+        }
+        if let script, !script.isEmpty {
+            return script
+        }
+        if (command == "/bin/zsh" || command == "/bin/sh" || command == "/bin/bash"),
+           args.count == 2,
+           (args[0] == "-lc" || args[0] == "-c")
+        {
+            return args[1]
+        }
+        return ([command] + args).joined(separator: " ")
+    }
+
+    /// Returns the optional working directory for `.shellCommand` actions.
+    public var shellWorkingDirectory: String? {
+        guard case .shellCommand(_, _, let cwd, _) = self else {
+            return nil
+        }
+        return cwd
+    }
 }
 
 extension MacroAction: Codable {
@@ -26,6 +67,7 @@ extension MacroAction: Codable {
         case command
         case args
         case cwd
+        case script
         case text
         case autoPaste = "auto_paste"
         case label
@@ -47,11 +89,22 @@ extension MacroAction: Codable {
                 modifiers: try c.decodeIfPresent([String].self, forKey: .modifiers) ?? []
             )
         case "shell_command":
-            self = .shellCommand(
-                command: try c.decode(String.self, forKey: .command),
-                args: try c.decodeIfPresent([String].self, forKey: .args) ?? [],
-                cwd: try c.decodeIfPresent(String.self, forKey: .cwd)
-            )
+            let rawScript = try c.decodeIfPresent(String.self, forKey: .script)
+            let rawCommand = try c.decodeIfPresent(String.self, forKey: .command)
+            let rawArgs = try c.decodeIfPresent([String].self, forKey: .args)
+            let cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+            if let script = rawScript {
+                guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw OwoCtlError.invalidParams("shell_command script must be non-empty")
+                }
+                let command = rawCommand.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? "/bin/zsh"
+                let args = rawArgs ?? ["-lc", script]
+                self = .shellCommand(command: command, args: args, cwd: cwd, script: script)
+            } else if let command = rawCommand, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self = .shellCommand(command: command, args: rawArgs ?? [], cwd: cwd, script: nil)
+            } else {
+                throw OwoCtlError.invalidParams("shell_command requires non-empty 'script' or 'command'")
+            }
         case "clipboard_text":
             self = .clipboardText(
                 text: try c.decode(String.self, forKey: .text),
@@ -76,11 +129,12 @@ extension MacroAction: Codable {
             try c.encode("send_keystroke", forKey: .kind)
             try c.encode(key, forKey: .key)
             try c.encode(modifiers, forKey: .modifiers)
-        case .shellCommand(let command, let args, let cwd):
+        case .shellCommand(let command, let args, let cwd, let script):
             try c.encode("shell_command", forKey: .kind)
             try c.encode(command, forKey: .command)
             try c.encode(args, forKey: .args)
             try c.encodeIfPresent(cwd, forKey: .cwd)
+            try c.encodeIfPresent(script, forKey: .script)
         case .clipboardText(let text, let autoPaste):
             try c.encode("clipboard_text", forKey: .kind)
             try c.encode(text, forKey: .text)
