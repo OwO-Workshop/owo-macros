@@ -90,6 +90,13 @@ public final class GestureEngine {
         self.config = newConfig
     }
 
+    /// A gesture begun before pause must never fire after resume.
+    func cancelPendingInput() {
+        activePresses.removeAll()
+        pendingSingleTaps.removeAll()
+        chordOrder.removeAll()
+    }
+
     private static func trackingKey(for event: UnifiedInputEvent) -> String {
         guard let vid = event.deviceVid else {
             return event.key

@@ -101,6 +101,22 @@ public enum MacrosCLIOptions: Sendable, Equatable {
     }
 }
 
+/// Use a separate client role so the daemon stays free to handle the forwarded request.
+public func callMacrosControl(_ call: ServiceCallParams, socketPath: String? = nil) async throws -> [String: JSONValue] {
+    try await Task.detached(priority: .userInitiated) {
+        let client = try OwoCtlClient.connect(path: socketPath)
+        defer { client.close() }
+        _ = try client.handshake(HelloParams(
+            role: .client,
+            client: ClientIdentity(
+                serviceId: nil, version: "2.0.0", pid: UInt32(Darwin.getpid()),
+                instanceId: "macros-studio-\(UUID().uuidString.lowercased())"
+            )
+        ))
+        return try client.callService(call)
+    }.value
+}
+
 /// Thread-safe bridge connecting the background `MacroDaemonRunner` poll loop to an optional UI host
 /// without ever touching `OwoCtlClient` off the daemon thread or calling `MainActor.assumeIsolated`
 /// from background threads.
@@ -110,6 +126,8 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
     private var _latestConfig: MacroLKGConfig = .default
     private var _isSyncedToOwod: Bool = false
 
+    public var onPauseChanged: (@Sendable (Bool) -> Void)?
+    public var onCaptured: KeybindCaptureController.CaptureHandler?
     public var onBindingsChanged: (@Sendable ([MacroBinding]) -> Void)?
     public var onDevicesChanged: (@Sendable ([HidDeviceInfo]) -> Void)?
     public var onInputObserved: (@Sendable (UnifiedInputEvent) -> Void)?
@@ -476,8 +494,15 @@ public enum MacroDaemonRunner {
         let watchSnapshot: [StateEntry]
     }
 
+    private static func publishPause(_ paused: Bool, to client: OwoCtlClient<UnixSocketStream>) throws {
+        _ = try client.publishState(StatePublishParams(
+            serviceId: MacroDispatcher.canonicalServiceId, key: "macros.paused", payload: ["paused": .bool(paused)]
+        ))
+    }
+
     private static func connectAndRegister(
         socketPath: String,
+        dispatcher: MacroDispatcher,
         capabilities: [String] = ["commands", "events", "state"]
     ) throws -> ConnectedSession {
         let client = try OwoCtlClient.connect(path: socketPath)
@@ -503,6 +528,7 @@ public enum MacroDaemonRunner {
                 abilities: manifest
             ))
 
+            try publishPause(dispatcher.isPaused, to: client)
             _ = try client.subscribeEvents(EventSubscribeParams(topics: [
                 HwInputKeyParser.topicName,
                 configChangedTopic,
@@ -730,6 +756,7 @@ public enum MacroDaemonRunner {
             sink: switchableSink,
             actionExecutor: actionExecutor,
             vault: vault,
+            onCaptured: runtimeBridge?.onCaptured,
             onPanelOpen: onPanelOpen,
             onPanelClose: onPanelClose,
             onDispatchError: { binding, error in
@@ -761,7 +788,7 @@ public enum MacroDaemonRunner {
         // Attempt initial connection to `owod.sock`.
         do {
             reconnectMachine.onConnectStart()
-            let session = try connectAndRegister(socketPath: socketPath)
+            let session = try connectAndRegister(socketPath: socketPath, dispatcher: dispatcher)
             reconnectMachine.onHandshakeComplete()
             activeClient = session.client
             switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
@@ -907,7 +934,7 @@ public enum MacroDaemonRunner {
                 if !reconnectMachine.isSecurityHalted && clock.nowMs() >= nextReconnectAtMs {
                     reconnectMachine.onConnectStart()
                     do {
-                        let session = try connectAndRegister(socketPath: socketPath)
+                        let session = try connectAndRegister(socketPath: socketPath, dispatcher: dispatcher)
                         reconnectMachine.onHandshakeComplete()
                         activeClient = session.client
                         switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
@@ -1133,6 +1160,11 @@ public enum MacroDaemonRunner {
                         arguments: call.arguments,
                         callStack: call.callStack
                     )
+                    if call.action == "set_paused" {
+                        let paused = dispatcher.isPaused
+                        runtimeBridge?.onPauseChanged?(paused)
+                        try publishPause(paused, to: client)
+                    }
                     try client.sendEnvelope(.resOk(id: id, result: result))
                 } catch let err as OwoCtlError {
                     do {

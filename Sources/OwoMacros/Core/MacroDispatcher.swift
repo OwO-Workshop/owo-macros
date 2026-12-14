@@ -138,6 +138,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     public let captureController: KeybindCaptureController
     private let sink: ControlPlaneSink
     private let actionExecutor: MacroActionExecutor
+    private let onCaptured: KeybindCaptureController.CaptureHandler?
     private let vault: MacroVault?
     private let onDispatchError: DispatchErrorHandler?
     private let lock = NSLock()
@@ -158,7 +159,12 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     public var isPaused: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _isPaused }
-        set { lock.lock(); _isPaused = newValue; lock.unlock() }
+        set {
+            lock.lock()
+            if newValue { gestureEngine.cancelPendingInput() }
+            _isPaused = newValue
+            lock.unlock()
+        }
     }
 
     public func setPaused(_ paused: Bool) {
@@ -246,6 +252,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         actionExecutor: MacroActionExecutor = SystemMacroActionExecutor(),
         captureController: KeybindCaptureController = KeybindCaptureController(),
         vault: MacroVault? = nil,
+        onCaptured: KeybindCaptureController.CaptureHandler? = nil,
         onPanelOpen: PanelHook? = nil,
         onPanelClose: PanelHook? = nil,
         onDispatchError: DispatchErrorHandler? = nil
@@ -259,6 +266,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         self.actionExecutor = actionExecutor
         self.captureController = captureController
         self.vault = vault
+        self.onCaptured = onCaptured
         self._onPanelOpen = onPanelOpen
         self._onPanelClose = onPanelClose
         self.onDispatchError = onDispatchError
@@ -668,7 +676,13 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     /// Builds the v2 `AbilityManifest` for `service_id: "macros"` with Draft 2020-12 satisfiable schemas.
     public static func defaultAbilityManifest() -> AbilityManifest {
-        AbilityManifest(
+        let pauseSchema: [String: JSONValue] = [
+            "type": .string("object"),
+            "required": .array([.string("paused")]),
+            "additionalProperties": .bool(false),
+            "properties": .object(["paused": .object(["type": .string("boolean")])]),
+        ]
+        return AbilityManifest(
             commands: [
                 CommandSpec(
                     name: "macros.inject",
@@ -722,6 +736,32 @@ public final class MacroDispatcher: @unchecked Sendable {
                     idempotent: true
                 ),
                 CommandSpec(
+                    name: "macros.set_paused",
+                    description: "Suspend or resume input gestures without changing bindings.",
+                    inputSchema: pauseSchema,
+                    outputSchema: pauseSchema,
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.reset_wooting",
+                    description: "Replace all bindings with the default Wooting UwU preset.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("total")]),
+                        "properties": .object(["total": .object(["type": .string("integer")])]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
                     name: "macros.status",
                     description: "Return read-only health, TCC trust, device count, and loop-guardrail telemetry for owo-macrosd.",
                     inputSchema: [
@@ -739,6 +779,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                             "suppressed_self_logs": .object(["type": .string("integer"), "minimum": .int(0)]),
                             "binding_count": .object(["type": .string("integer"), "minimum": .int(0)]),
                             "connected_devices": .object(["type": .string("integer"), "minimum": .int(0)]),
+                            "paused": .object(["type": .string("boolean")]),
                             "capturing": .object(["type": .string("boolean")]),
                             "accessibility_trusted": .object(["type": .string("boolean")]),
                             "input_monitoring_trusted": .object(["type": .string("boolean")]),
@@ -1043,6 +1084,17 @@ public final class MacroDispatcher: @unchecked Sendable {
             let ids = layerManager.activeLayers().map { JSONValue.string($0.layerId) }
             return ["layers": .array(ids)]
 
+        case "set_paused":
+            guard let paused = arguments["paused"]?.boolValue else {
+                throw OwoCtlError.invalidParams("macros.set_paused requires boolean 'paused'")
+            }
+            setPaused(paused)
+            return ["paused": .bool(paused)]
+
+        case "reset_wooting":
+            let bindings = try resetBindings(Self.defaultWootingUwUBindings())
+            return ["total": .int(Int64(bindings.count))]
+
         case "status":
             let activeCount = layerManager.activeLayers().count
             let devices = devicesProvider?() ?? []
@@ -1053,6 +1105,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 "suppressed_self_logs": .int(Int64(clamping: suppressedSelfLogCount)),
                 "binding_count": .int(Int64(currentBindings().count)),
                 "connected_devices": .int(Int64(devices.count)),
+                "paused": .bool(isPaused),
                 "capturing": .bool(captureController.isCapturing),
                 "accessibility_trusted": .bool(trust.accessibility),
                 "input_monitoring_trusted": .bool(trust.inputMonitoring),
@@ -1110,7 +1163,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         case "capture_start":
             let timeoutMs = arguments["timeout_ms"]?.uintValue ?? KeybindCaptureController.defaultTimeoutMs
             let boundedTimeout = max(500, min(60_000, timeoutMs))
-            let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout)
+            let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout, onCaptured: onCaptured)
             var out: [String: JSONValue] = ["active": .bool(status.active)]
             if let started = status.startedAtMs {
                 out["started_at_ms"] = .int(Int64(clamping: started))
@@ -1337,11 +1390,6 @@ public final class MacroDispatcher: @unchecked Sendable {
             return []
         }
 
-        // Paused state suppresses normal macro dispatch while leaving capture usable.
-        if isPaused {
-            return []
-        }
-
         var dispatchErrors: [(MacroBinding, Error)] = []
         var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
         defer {
@@ -1354,6 +1402,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
         lock.lock()
         defer { lock.unlock() }
+        guard !_isPaused else { return [] }
         let zeroDownLag = layerManager.requiresZeroDownLag(
             forKey: event.key,
             modifiers: event.modifiers,

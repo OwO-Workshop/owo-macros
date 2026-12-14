@@ -44,11 +44,18 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 
 - **Menu-Bar `NSStatusItem` & Variant C Studio Window**: Monochrome top-bar status item (with connected/paused/recording indicators) and a minimal pinnable `660x462` Studio Window with three tabs (`Macros`, `Keypad`, `Settings`) plus press-to-record keybind capture.
 - **Hardened `MacroVault`**: Stores `macros.json` and `lkg-config.json` under `~/.owo/products/macros/` using `0700` directories, `0600` atomic writes, `O_NOFOLLOW`, and ancestor symlink refusal.
-- **12 `macros.*` RPCs** (exposed over `owod` `service_id: "macros"`):
+- **14 `macros.*` RPCs** (exposed over `owod` `service_id: "macros"`):
   - `macros.status`, `macros.list`, `macros.upsert`, `macros.delete`, `macros.trigger`
+  - `macros.set_paused`, `macros.reset_wooting`
   - `macros.devices`, `macros.list_layers`, `macros.inject`
   - `macros.capture_start`, `macros.capture_stop`, `macros.panel_open`, `macros.panel_close`
 - **Standalone & Reconnect Resilience**: Includes `ReconnectMachine` (deterministic jittered exponential backoff with terminal fail-closed `.securityHalted` on host-security errors) so macros continue operating standalone when `owod` is offline and reconcile cleanly on reconnect.
+
+### Studio and Control
+
+Connected Studio sends edits, resets, triggers, capture and pause requests to the macro owner through `owod` using a separate client connection. In standalone mode it uses the same owner actions locally. Failed connected requests report an error and never retry locally.
+
+Run `owo macros set_paused paused=true` to suspend gesture recognition and `owo macros set_paused paused=false` to resume. Repeated values are safe. The owner reports `paused` in `owo macros status` and publishes the `macros.paused` state on registration, reconnect and pause requests. Pause clears pending gestures. Explicit triggers and press-to-record remain available. The `reset_wooting` action replaces all bindings with Wooting defaults.
 
 ## Shared `OwoCtlSwift` Library
 

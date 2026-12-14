@@ -716,7 +716,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
         XCTAssertEqual(delRes["deleted"]?.boolValue, true)
         XCTAssertEqual(try vault.loadBindings()?.count, 1)
 
-        // 9. Verify AbilityManifest v2 exposes all 12 commands cleanly
+        // 9. Verify AbilityManifest v2 exposes all 14 commands cleanly
         let manifest = MacroDispatcher.defaultAbilityManifest()
         try manifest.validate()
         let cmdNames = Set(manifest.commands.map(\.name))
@@ -860,6 +860,12 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
                 ))))
                 guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
                 try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
+                guard case .req(let publishId, "state.publish", let stateParams) = try recv(),
+                      stateParams["key"] == .string("macros.paused"),
+                      stateParams["payload"]?.objectValue?["paused"] == .bool(false) else {
+                    throw OwoCtlError.invalidFrame("expected initial pause state")
+                }
+                try send(.resOk(id: publishId, result: [:]))
                 guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
                 try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                 guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
@@ -905,6 +911,24 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
                         "macros.seize_wooting_uwu": .bool(false),
                     ]),
                 ]))
+
+                for (offset, paused) in [true, true, false].enumerated() {
+                    let id = UInt64(10 + offset)
+                    try send(.req(id: id, method: "service.call", params: [
+                        "service_id": .string("macros"),
+                        "action": .string("set_paused"),
+                        "arguments": .object(["paused": .bool(paused)]),
+                    ]))
+                    guard case .req(let pub, "state.publish", let params) = try recv(),
+                          params["payload"]?.objectValue?["paused"] == .bool(paused) else {
+                        throw OwoCtlError.invalidFrame("expected published pause state")
+                    }
+                    try send(.resOk(id: pub, result: [:]))
+                    guard case .resOk(let replyId, let result) = try recv(), replyId == id,
+                          result["paused"] == .bool(paused) else {
+                        throw OwoCtlError.invalidFrame("expected pause acknowledgement")
+                    }
+                }
 
                 // Confirm RPC parity live over socket (`macros.list`) before ending.
                 try send(.req(id: 2, method: "service.call", params: [

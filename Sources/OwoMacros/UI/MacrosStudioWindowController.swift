@@ -141,6 +141,9 @@ public final class MacrosStudioViewModel {
     public private(set) var lastFeedbackMessage: String?
     public private(set) var lastErrorMessage: String?
 
+    public typealias ControlCall = @MainActor (ServiceCallParams) async throws -> [String: JSONValue]
+    private let controlCall: ControlCall
+    private(set) var pendingCommand: Task<Void, Never>?
     private let copyToClipboard: @MainActor (String) -> Bool
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> MacroLKGConfig
     private let onOpenSystemSettingsAction: @MainActor (MacrosSystemSettingsPane) -> Void
@@ -156,6 +159,7 @@ public final class MacrosStudioViewModel {
         vault: MacroVault = MacroVault(),
         initialConfig: MacroLKGConfig = .default,
         isSyncedToOwod: Bool = false,
+        controlCall: @escaping ControlCall = { try await callMacrosControl($0) },
         funModeEnabled: Bool = true,
         copyToClipboard: @escaping @MainActor (String) -> Bool = MacrosStudioViewModel.defaultCopyToClipboard,
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> MacroLKGConfig = { key, val in
@@ -170,6 +174,7 @@ public final class MacrosStudioViewModel {
         self.config = initialConfig
         self.theme = MacrosBiomePalette.resolve(from: initialConfig, funModeEnabled: funModeEnabled)
         self.isSyncedToOwod = isSyncedToOwod
+        self.controlCall = controlCall
         self.isPaused = dispatcher.isPaused
         self.copyToClipboard = copyToClipboard
         self.onUpdateSettingAction = onUpdateSetting
@@ -314,27 +319,79 @@ public final class MacrosStudioViewModel {
         onDidChange?()
     }
 
-    public func beginRecording(forBindingId bindingId: String?) {
-        recordingTargetBindingId = bindingId
-        isRecording = true
-        lastErrorMessage = nil
-        lastFeedbackMessage = bindingId == nil ? "Press keybind…" : "Press new key…"
-        _ = dispatcher.captureController.startCapture(nowMs: dispatcher.clock.nowMs()) { [weak self] _ in
-            Task { @MainActor in
-                self?.syncCaptureCompletionIfNeeded()
+    /// Standalone and connected requests enter the same owner handler. A failed RPC is never replayed.
+    @discardableResult
+    private func submit(
+        _ action: String,
+        arguments: [String: JSONValue] = [:],
+        success: @escaping @MainActor ([String: JSONValue]) -> Void
+    ) -> Bool {
+        guard pendingCommand == nil else {
+            lastErrorMessage = "Wait for the current macro action to finish."
+            onDidChange?()
+            return false
+        }
+        func failed(_ error: Error) {
+            lastErrorMessage = "Macro \(action) failed: \(error)"
+            onDidChange?()
+        }
+        func finish(_ result: [String: JSONValue]) {
+            bindings = dispatcher.currentBindings()
+            lastErrorMessage = nil
+            success(result)
+            onDidChange?()
+        }
+        if !isSyncedToOwod {
+            do {
+                let result = try dispatcher.handleServiceCall(action: action, arguments: arguments)
+                finish(result)
+                return result["deleted"]?.boolValue ?? true
+            } catch {
+                failed(error)
+                return false
             }
         }
-        notifyStatusSummary()
-        onDidChange?()
+        let call = ServiceCallParams(serviceId: MacroDispatcher.canonicalServiceId, action: action, arguments: arguments)
+        pendingCommand = Task {
+            do {
+                let result = try await controlCall(call)
+                pendingCommand = nil
+                finish(result)
+            } catch {
+                pendingCommand = nil
+                failed(error)
+            }
+        }
+        return true
+    }
+
+    private func upsert(_ binding: MacroBinding, success: @escaping @MainActor () -> Void) -> Bool {
+        do {
+            return submit("upsert", arguments: try encodeToJSONObject(binding)) { _ in success() }
+        } catch {
+            lastErrorMessage = "Save failed: \(error)"
+            onDidChange?()
+            return false
+        }
+    }
+
+    public func beginRecording(forBindingId bindingId: String?) {
+        submit("capture_start") { [self] _ in
+            recordingTargetBindingId = bindingId
+            isRecording = true
+            lastFeedbackMessage = bindingId == nil ? "Press keybind…" : "Press new key…"
+            notifyStatusSummary()
+            syncCaptureCompletionIfNeeded(notify: false)
+        }
     }
 
     public func stopRecording() {
-        _ = dispatcher.captureController.stopCapture()
-        isRecording = false
-        recordingTargetBindingId = nil
-        lastFeedbackMessage = nil
-        notifyStatusSummary()
-        onDidChange?()
+        submit("capture_stop") { [self] _ in
+            isRecording = false
+            recordingTargetBindingId = nil
+            lastFeedbackMessage = nil
+            notifyStatusSummary()
+        }
     }
 
     public func toggleDockRecording() {
@@ -373,12 +430,8 @@ public final class MacrosStudioViewModel {
                     trigger: updatedTrigger,
                     action: existing.action
                 )
-                do {
-                    bindings = try dispatcher.upsertBinding(updatedBinding)
+                _ = upsert(updatedBinding) { [self] in
                     lastFeedbackMessage = "Bound \(updatedTrigger.displayLabel)"
-                    lastErrorMessage = nil
-                } catch {
-                    lastErrorMessage = "Rebind failed: \(error)"
                 }
             } else {
                 draftTrigger = captured
@@ -408,31 +461,14 @@ public final class MacrosStudioViewModel {
             trigger: existing.trigger,
             action: existing.action
         )
-        do {
-            bindings = try dispatcher.upsertBinding(updated)
-            lastErrorMessage = nil
-            onDidChange?()
-            return true
-        } catch {
-            lastErrorMessage = "Toggle failed: \(error)"
-            onDidChange?()
-            return false
-        }
+        return upsert(updated) {}
     }
 
     @discardableResult
     public func runMacro(id: String) -> Bool {
-        do {
-            _ = try dispatcher.triggerBinding(id: id)
-            let name = bindings.first(where: { $0.id == id })?.name ?? id
+        let name = bindings.first(where: { $0.id == id })?.name ?? id
+        return submit("trigger", arguments: ["id": .string(id)]) { [self] _ in
             lastFeedbackMessage = "Ran \(name)"
-            lastErrorMessage = nil
-            onDidChange?()
-            return true
-        } catch {
-            lastErrorMessage = "Run failed: \(error)"
-            onDidChange?()
-            return false
         }
     }
 
@@ -454,19 +490,8 @@ public final class MacrosStudioViewModel {
 
     @discardableResult
     public func deleteMacro(id: String) -> Bool {
-        do {
-            let deleted = try dispatcher.deleteBinding(id: id)
-            bindings = dispatcher.currentBindings()
-            if deleted {
-                lastFeedbackMessage = "Deleted"
-            }
-            lastErrorMessage = nil
-            onDidChange?()
-            return deleted
-        } catch {
-            lastErrorMessage = "Delete failed: \(error)"
-            onDidChange?()
-            return false
+        submit("delete", arguments: ["id": .string(id)]) { [self] result in
+            if result["deleted"]?.boolValue == true { lastFeedbackMessage = "Deleted" }
         }
     }
 
@@ -599,8 +624,9 @@ public final class MacrosStudioViewModel {
             action: action
         )
 
-        do {
-            bindings = try dispatcher.upsertBinding(binding)
+        let revision = editorRevision
+        let accepted = upsert(binding) { [self] in
+            guard revision == editorRevision else { return }
             let wasEditing = existingEdit != nil
             editingBindingId = nil
             draftName = ""
@@ -611,13 +637,8 @@ public final class MacrosStudioViewModel {
             lastFeedbackMessage = wasEditing ? "Saved \(trimmedName)" : "Added \(trimmedName)"
             lastErrorMessage = nil
             editorRevision &+= 1
-            onDidChange?()
-            return binding
-        } catch {
-            lastErrorMessage = "Save failed: \(error)"
-            onDidChange?()
-            return nil
         }
+        return accepted ? binding : nil
     }
 
     @discardableResult
@@ -677,27 +698,25 @@ public final class MacrosStudioViewModel {
         }
     }
 
-    public func togglePaused() {
-        let next = !isPaused
-        isPaused = next
-        dispatcher.setPaused(next)
-        lastFeedbackMessage = next ? "Macros Paused" : "Macros Active"
+    public func applyPause(_ paused: Bool) {
+        isPaused = paused
         notifyStatusSummary()
         onDidChange?()
     }
 
+    public func togglePaused() {
+        submit("set_paused", arguments: ["paused": .bool(!dispatcher.isPaused)]) { [self] result in
+            if let paused = result["paused"]?.boolValue {
+                applyPause(paused)
+                lastFeedbackMessage = paused ? "Macros Paused" : "Macros Active"
+            }
+        }
+    }
+
     @discardableResult
     public func resetWootingUwUDefaults() -> Bool {
-        do {
-            bindings = try dispatcher.resetBindings(MacroDispatcher.defaultWootingUwUBindings())
+        submit("reset_wooting") { [self] _ in
             lastFeedbackMessage = "Reset Wooting UwU defaults"
-            lastErrorMessage = nil
-            onDidChange?()
-            return true
-        } catch {
-            lastErrorMessage = "Reset failed: \(error)"
-            onDidChange?()
-            return false
         }
     }
 
@@ -1985,19 +2004,18 @@ public final class MacrosStudioWindowController: NSObject {
         }
         let cwd = addShellCwdField?.stringValue ?? ""
 
-        if viewModel.saveEditedBinding(
+        viewModel.draftName = name
+        viewModel.draftGesture = gesture
+        viewModel.draftActionTarget = target
+        viewModel.draftShellCwd = cwd
+        _ = viewModel.saveEditedBinding(
             name: name,
             trigger: viewModel.draftTrigger,
             gesture: gesture,
             actionKind: actionKind,
             actionTarget: target,
             shellCwd: cwd
-        ) != nil {
-            addNameField?.stringValue = ""
-            addActionTargetField?.stringValue = ""
-            addShellCwdField?.stringValue = ""
-            addShellScriptView?.string = ""
-        }
+        )
     }
 
     @objc private func handleSeizeToggle(_ sender: NSButton) {
