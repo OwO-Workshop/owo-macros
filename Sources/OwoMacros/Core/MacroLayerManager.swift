@@ -275,6 +275,13 @@ public struct MacroBinding: Codable, Sendable, Equatable {
                 if let reqPid = trigger.devicePid, resolved.devicePid != reqPid {
                     return false
                 }
+                // The built-in UwU preset covers multiple models without claiming the vendor's other keyboards.
+                if trigger.deviceVid == HidDeviceInfo.wootingVendorId, trigger.devicePid == nil,
+                   trigger.deviceName == "Wooting UwU" {
+                    guard let pid = resolved.devicePid, HidDeviceInfo.wootingUwUProductIds.contains(pid) else {
+                        return false
+                    }
+                }
                 if trigger.deviceVid == nil, let reqName = trigger.deviceName, resolved.deviceName != reqName {
                     return false
                 }

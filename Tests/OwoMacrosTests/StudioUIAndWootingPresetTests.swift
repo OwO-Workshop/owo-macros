@@ -105,7 +105,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             [
                 "uwu_left_speak_tap",
                 "uwu_left_speak_double",
-                "uwu_middle_session_next",
+                "uwu_middle_tab",
                 "uwu_right_enter",
                 "uwu_bottom_left_ticket",
             ]
@@ -127,13 +127,13 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         XCTAssertEqual(seeded[1].gesture, .doubleTap)
         XCTAssertEqual(seeded[1].action, .serviceCall(serviceId: "speak", action: "dictation_start", arguments: [:]))
 
-        // 3. Next Mux Session
-        XCTAssertEqual(seeded[2].name, "Next Mux Session")
+        // 3. Tab
+        XCTAssertEqual(seeded[2].name, "Tab")
         XCTAssertEqual(seeded[2].trigger?.scope, .device)
         XCTAssertEqual(seeded[2].trigger?.deviceVid, HidDeviceInfo.wootingVendorId)
         XCTAssertEqual(seeded[2].key, "x")
         XCTAssertEqual(seeded[2].gesture, .singleTap)
-        XCTAssertEqual(seeded[2].action, .serviceCall(serviceId: "mux", action: "session_next", arguments: [:]))
+        XCTAssertEqual(seeded[2].action, .sendKeystroke(key: "tab", modifiers: []))
 
         // 4. Enter
         XCTAssertEqual(seeded[3].name, "Enter")
@@ -171,6 +171,84 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         // Even an explicitly empty user list must not be overwritten.
         try vault.saveBindings([])
         XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), [])
+    }
+
+    func testUwUTriggersRecognizeSupportedModelsAndRespectExplicitProductIds() throws {
+        let tab = try XCTUnwrap(MacroDispatcher.defaultWootingUwUBindings().first { $0.key == "x" })
+        let custom = MacroBinding(
+            id: "custom", name: "Custom",
+            trigger: KeybindTrigger(scope: .device, deviceVid: 0x31E3, devicePid: 0x9999, deviceName: "Wooting UwU", key: "x"),
+            action: .observeOnly(label: "custom")
+        )
+        for product: UInt16? in [0x1500, 0x1510, 0x1512, 0x9999, nil] {
+            let tap = ResolvedGesture(
+                key: "x", keys: ["x"], modifiers: [], kind: .singleTap, source: .hidKeypad,
+                resolvedAtMs: 200, latencyMs: 200, deviceVid: 0x31E3, devicePid: product
+            )
+            XCTAssertEqual(tab.matches(tap), product != nil && product != 0x9999)
+            XCTAssertEqual(custom.matches(tap), product == 0x9999)
+        }
+    }
+
+    func testUwUResetPreservesCustomBindingsAndDispatchesOneEffectPerTap() throws {
+        let dir = try makeTempDir(prefix: "uwu-reset")
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        let vault = MacroVault(directoryURL: dir)
+        let old = MacroBinding(
+            id: "uwu_middle_session_next", name: "Next Mux Session",
+            trigger: KeybindTrigger(scope: .device, deviceVid: HidDeviceInfo.wootingVendorId, devicePid: 0x1512, key: "x"),
+            action: .serviceCall(serviceId: "mux", action: "session_next", arguments: [:])
+        )
+        let custom = MacroBinding(id: "user-key", key: "f18", gesture: .singleTap, action: .observeOnly(label: "custom"))
+        let overlap = MacroBinding(
+            id: "user-x", name: "Custom", trigger: try XCTUnwrap(old.trigger), action: .observeOnly(label: "custom")
+        )
+        let initial = [custom, overlap, old]
+        try vault.saveBindings(initial)
+        XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), initial)
+        let clock = ManualClock(initialMs: 1_000)
+        let sink = PresetSpySink()
+        let executor = MockKeystrokeActionExecutor()
+        let owner = MacroDispatcher(
+            clock: clock, baseBindings: initial, sink: sink, actionExecutor: executor, vault: vault
+        )
+        let expected = MacroDispatcher.defaultWootingUwUBindings() + [custom, overlap]
+        for _ in 0..<2 {
+            let result = try owner.handleServiceCall(action: "reset_wooting", arguments: [:])
+            XCTAssertEqual(result["total"], .int(7))
+            XCTAssertEqual(owner.currentBindings(), expected)
+            XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), expected)
+        }
+
+        clock.advance(ms: 1_000)
+        XCTAssertTrue(try owner.tick().isEmpty)
+        XCTAssertTrue(sink.snapshot().0.isEmpty)
+        XCTAssertTrue(executor.snapshotKeystrokes().isEmpty)
+        let devices: [(UInt16, UInt16)] = [(0x0001, 0x1512), (0x31E3, 0x9999), (0x31E3, 0x1512)]
+        for (vendor, product) in devices {
+            for usage in [UInt32(0x1D), 0x1B, 0x06] {
+                let key = try XCTUnwrap(KeyCodeMap.canonicalKey(usagePage: 0x07, usage: usage))
+                for phase in [KeyEventPhase.down, .up] {
+                    _ = try owner.handleHidKeypadEvent(UnifiedInputEvent(
+                        source: .hidKeypad, key: key, phase: phase, timestampMs: clock.nowMs(),
+                        deviceVid: vendor, devicePid: product, deviceName: "UwU"
+                    ))
+                    clock.advance(ms: 20)
+                }
+                clock.advance(ms: 400)
+                _ = try owner.tick()
+                if vendor != HidDeviceInfo.wootingVendorId || product != 0x1512 {
+                    XCTAssertTrue(sink.snapshot().0.isEmpty)
+                    XCTAssertTrue(executor.snapshotKeystrokes().isEmpty)
+                }
+            }
+        }
+        let calls = sink.snapshot().0
+        XCTAssertEqual(calls.map(\.serviceId), ["speak"])
+        XCTAssertEqual(calls.map(\.action), ["dictation_toggle"])
+        let strokes = executor.snapshotKeystrokes()
+        XCTAssertEqual(strokes.map(\.key), ["tab", "return"])
+        XCTAssertTrue(strokes.allSatisfy { $0.modifiers.isEmpty })
     }
 
     // MARK: - 2. .sendKeystroke Action Codable & Dispatch via Mock Executor

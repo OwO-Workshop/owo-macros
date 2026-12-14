@@ -7,8 +7,8 @@ import IOKit.hid
 public struct HidDeviceInfo: Codable, Sendable, Equatable, Hashable {
     /// Wooting USB Vendor ID (`0x31E3`).
     public static let wootingVendorId: UInt16 = 0x31E3
-    /// Known Wooting UwU Product IDs (`0x1500` UwU, `0x1510` UwU RGB).
-    public static let wootingUwUProductIds: Set<UInt16> = [0x1500, 0x1510]
+    /// Known Wooting UwU Product IDs (`0x1500` UwU, `0x1510` and `0x1512` UwU RGB).
+    public static let wootingUwUProductIds: Set<UInt16> = [0x1500, 0x1510, 0x1512]
 
     public let vendorId: UInt16
     public let productId: UInt16
