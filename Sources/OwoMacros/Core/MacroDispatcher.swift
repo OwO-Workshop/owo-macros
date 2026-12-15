@@ -138,6 +138,12 @@ public final class MacroDispatcher: @unchecked Sendable {
     public let captureController: KeybindCaptureController
     private let sink: ControlPlaneSink
     private let actionExecutor: MacroActionExecutor
+
+    /// Off-lock work for a fired binding. `passThroughShortcut` is the swallowed global key the
+    /// action may hand back by exiting with `passThroughExitCode`; `nil` when no key press fired it.
+    private typealias PendingAsyncAction = (
+        binding: MacroBinding, action: MacroAction, passThroughShortcut: GlobalShortcutMatch?
+    )
     private let onCaptured: KeybindCaptureController.CaptureHandler?
     private let vault: MacroVault?
     private let onDispatchError: DispatchErrorHandler?
@@ -396,16 +402,27 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     /// A swallowed global press that no binding used goes back to the focused app, once.
     private func repostIfSwallowedLocked(_ gesture: ResolvedGesture) {
-        guard gesture.source == .globalHotkey,
-            gesture.kind == .singleTap || gesture.kind == .hold,
-            Self.swallowedShortcuts(in: _baseBindings)
-                .contains(GlobalShortcutMatch(key: gesture.key, modifiers: gesture.modifiers))
+        guard let shortcut = Self.passThroughShortcut(for: gesture),
+            Self.swallowedShortcuts(in: _baseBindings).contains(shortcut)
         else { return }
-        actionExecutor.repostKeystroke(key: gesture.key, modifiers: gesture.modifiers.sorted()) { result in
+        Self.repost(shortcut, with: actionExecutor)
+    }
+
+    private static func repost(_ shortcut: GlobalShortcutMatch, with executor: MacroActionExecutor) {
+        executor.repostKeystroke(key: shortcut.key, modifiers: shortcut.modifiers.sorted()) { result in
             if case .failure(let error) = result {
-                MacroDaemonRunner.logDaemonError("repost_failed", error, extra: ["key": .string(gesture.key)])
+                MacroDaemonRunner.logDaemonError("repost_failed", error, extra: ["key": .string(shortcut.key)])
             }
         }
+    }
+
+    /// A key-press-fired global single tap or hold whose shell action exits with this code
+    /// (or cannot launch) gives the swallowed key back to the focused app.
+    public static let passThroughExitCode: Int32 = 3
+
+    private static func passThroughShortcut(for gesture: ResolvedGesture) -> GlobalShortcutMatch? {
+        guard gesture.source == .globalHotkey, gesture.kind == .singleTap || gesture.kind == .hold else { return nil }
+        return GlobalShortcutMatch(key: gesture.key, modifiers: gesture.modifiers)
     }
 
     /// Directly fires a binding by `id` (used by `macros.trigger` RPC and UI "Run Now" buttons).
@@ -417,7 +434,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         try enforceReactionDepthGuard(reactionDepth)
 
         var dispatchErrors: [(MacroBinding, Error)] = []
-        var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
+        var pendingAsyncActions: [PendingAsyncAction] = []
         defer {
             executeAsyncActions(pendingAsyncActions)
             if let onDispatchError {
@@ -556,34 +573,77 @@ public final class MacroDispatcher: @unchecked Sendable {
         ]
     }
 
-    /// Bindings written to `macros.json` on first run: the UwU preset plus the global ⌘O compare toggle.
+    /// Bindings written to `macros.json` on first run: the UwU preset plus the global ⌘O compare bindings.
     public static func defaultFirstRunBindings() -> [MacroBinding] {
-        defaultWootingUwUBindings() + [defaultCompareWisprBinding()]
+        defaultWootingUwUBindings() + defaultCompareWisprBindings()
     }
 
-    /// Global ⌘O double tap runs `compare-wispr toggle` (OwO-Workshop/owo-speak#43).
-    /// A single ⌘O is given back to the focused app once the double-tap window closes.
+    /// ⌘O ×2 starts a Speak-vs-Wispr compare run; a single ⌘O stops it (OwO-Workshop/owo-speak#43).
+    public static func defaultCompareWisprBindings() -> [MacroBinding] {
+        [defaultCompareWisprBinding(), defaultCompareWisprStopBinding()]
+    }
+
+    /// Finds compare-wispr in $OWO_COMPARE_WISPR, then PATH, then the OwO Speak app, into `$compare_wispr`.
+    private static let compareWisprLookupScript = """
+        compare_wispr="${OWO_COMPARE_WISPR:-$(command -v compare-wispr)}"
+        for speak_app in "/Applications/OwO Speak.app" "$HOME/Applications/OwO Speak.app"; do
+          [ -f "$compare_wispr" ] && [ -x "$compare_wispr" ] && break
+          compare_wispr="$speak_app/Contents/Resources/scripts/compare-wispr"
+        done
+        """
+
+    /// Global ⌘O double tap runs `compare-wispr start`.
     public static func defaultCompareWisprBinding() -> MacroBinding {
         let script = """
-            # Double-tap ⌘O to start or stop a Speak-vs-Wispr compare run.
-            # A single ⌘O still reaches the focused app, \(DEFAULT_DOUBLE_TAP_WINDOW_MS) ms late (the double-tap window).
-            # Looks for compare-wispr in $OWO_COMPARE_WISPR, then PATH, then the OwO Speak app.
-            compare_wispr="${OWO_COMPARE_WISPR:-$(command -v compare-wispr)}"
-            for speak_app in "/Applications/OwO Speak.app" "$HOME/Applications/OwO Speak.app"; do
-              [ -f "$compare_wispr" ] && [ -x "$compare_wispr" ] && break
-              compare_wispr="$speak_app/Contents/Resources/scripts/compare-wispr"
-            done
+            # Double-tap ⌘O to start a Speak-vs-Wispr compare run. A single ⌘O stops it.
+            # A single ⌘O with no run reaches the focused app, \(DEFAULT_DOUBLE_TAP_WINDOW_MS) ms late (the double-tap window).
+            \(compareWisprLookupScript)
             if [ ! -f "$compare_wispr" ] || [ ! -x "$compare_wispr" ]; then
               osascript -e 'display notification "Install OwO Speak with compare-wispr, or set OWO_COMPARE_WISPR to its path." with title "compare-wispr is not installed"'
               exit 1
             fi
-            exec "$compare_wispr" toggle
+            # Detached: the action queue is serial, and start can take seconds.
+            ( "$compare_wispr" start || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr start failed"' ) &!
             """
         return MacroBinding(
             id: "global_cmd_o_compare_wispr",
-            name: "Compare Wispr (⌘O ×2)",
+            name: "Compare Wispr start (⌘O ×2)",
             enabled: true,
             trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .doubleTap),
+            action: .shellScript(script)
+        )
+    }
+
+    /// Global single ⌘O stops an active compare run, or exits `passThroughExitCode` so ⌘O reaches the focused app.
+    public static func defaultCompareWisprStopBinding() -> MacroBinding {
+        let script = """
+            # Single ⌘O: stop the active compare run. With no run, exit \(passThroughExitCode) and ⌘O reaches the focused app.
+            \(compareWisprLookupScript)
+            if [ ! -f "$compare_wispr" ] || [ ! -x "$compare_wispr" ]; then
+              logger -t owo-macros "compare-wispr is not installed; passing ⌘O through"
+              exit \(passThroughExitCode)
+            fi
+            # status reads one state file: 0 = run active, 3 = no run. Give it 100 ms, then let ⌘O through.
+            "$compare_wispr" status >/dev/null 2>&1 &
+            status_pid=$!
+            ( sleep 0.1; kill $status_pid 2>/dev/null ) >/dev/null 2>&1 &
+            watchdog_pid=$!
+            wait $status_pid
+            status_exit=$?
+            kill $watchdog_pid 2>/dev/null
+            if [ $status_exit -ne 0 ]; then
+              [ $status_exit -eq 3 ] || logger -t owo-macros "compare-wispr status failed or timed out (exit $status_exit); passing ⌘O through"
+              exit \(passThroughExitCode)
+            fi
+            # Detached: the action queue is serial, and stop can take minutes while it saves.
+            ( "$compare_wispr" stop || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr stop failed"' ) &!
+            exit 0
+            """
+        return MacroBinding(
+            id: "global_cmd_o_compare_wispr_stop",
+            name: "Compare Wispr stop (⌘O)",
+            enabled: true,
+            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .singleTap),
             action: .shellScript(script)
         )
     }
@@ -1449,7 +1509,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
 
         var dispatchErrors: [(MacroBinding, Error)] = []
-        var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
+        var pendingAsyncActions: [PendingAsyncAction] = []
         defer {
             executeAsyncActions(pendingAsyncActions)
             if let onDispatchError {
@@ -1491,7 +1551,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     ) throws -> [DispatchOutcome] {
         try enforceReactionDepthGuard(reactionDepth)
         var dispatchErrors: [(MacroBinding, Error)] = []
-        var pendingAsyncActions: [(MacroBinding, MacroAction)] = []
+        var pendingAsyncActions: [PendingAsyncAction] = []
         defer {
             executeAsyncActions(pendingAsyncActions)
             if let onDispatchError {
@@ -1560,7 +1620,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         _ gestures: [ResolvedGesture],
         callStack: [String],
         errors: inout [(MacroBinding, Error)],
-        asyncActions: inout [(MacroBinding, MacroAction)]
+        asyncActions: inout [PendingAsyncAction]
     ) throws -> [DispatchOutcome] {
         var outcomes: [DispatchOutcome] = []
         outcomes.reserveCapacity(gestures.count)
@@ -1608,7 +1668,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         startNs: UInt64? = nil,
         callStack: [String],
         errors: inout [(MacroBinding, Error)],
-        asyncActions: inout [(MacroBinding, MacroAction)]
+        asyncActions: inout [PendingAsyncAction]
     ) throws -> DispatchOutcome {
         let t0 = startNs ?? clock.nowNs()
         var controlDispatched = false
@@ -1644,7 +1704,7 @@ public final class MacroDispatcher: @unchecked Sendable {
 
         case .shellCommand, .clipboardText, .sendKeystroke:
             // Defer shell/clipboard/keystroke work until after lock release so hot dispatch stays < 150 us.
-            asyncActions.append((binding, binding.action))
+            asyncActions.append((binding, binding.action, Self.passThroughShortcut(for: gesture)))
             controlDispatched = true
 
         case .observeOnly:
@@ -1709,10 +1769,10 @@ public final class MacroDispatcher: @unchecked Sendable {
         )
     }
 
-    private func executeAsyncActions(_ actions: [(MacroBinding, MacroAction)]) {
+    private func executeAsyncActions(_ actions: [PendingAsyncAction]) {
         guard !actions.isEmpty else { return }
         let errHandler = onDispatchError
-        for (binding, action) in actions {
+        for (binding, action, passThroughShortcut) in actions {
             switch action {
             case .shellCommand:
                 if let invocation = action.resolvedShellInvocation {
@@ -1720,9 +1780,17 @@ public final class MacroDispatcher: @unchecked Sendable {
                         command: invocation.command,
                         args: invocation.args,
                         cwd: invocation.cwd
-                    ) { result in
-                        if case .failure(let err) = result {
+                    ) { [actionExecutor] result in
+                        let passesKeyThrough: Bool
+                        switch result {
+                        case .success(let exitCode):
+                            passesKeyThrough = exitCode == Self.passThroughExitCode
+                        case .failure(let err):
                             errHandler?(binding, err)
+                            passesKeyThrough = true
+                        }
+                        if passesKeyThrough, let passThroughShortcut {
+                            Self.repost(passThroughShortcut, with: actionExecutor)
                         }
                     }
                 }

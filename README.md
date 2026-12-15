@@ -26,7 +26,7 @@ This builds `.build/release/owo-macrosd` and assembles `.build/release/OwO Macro
 
 - **Wooting UwU USB HID Keypad (`VID 0x31E3`)**: Native `IOHIDManager` listener supporting Wooting UwU (`0x1500` / `0x1510` / `0x1512`) and other USB HID keypads, with optional exclusive device seize (`kIOHIDOptionsTypeSeizeDevice`, controlled by `macros.seize_wooting_uwu`) so bound keys trigger macros without typing stray characters into focused apps.
 - **Global Hotkeys (`CGEventTap`)**: Selective macOS `CGEventTap` interception for host-wide keybinds.
-- A bound global shortcut is swallowed. If no binding uses a press (for example a single ⌘O when only ⌘O ×2 is bound), it is sent back to the focused app once the 280 ms double-tap window closes.
+- A bound global shortcut is swallowed. If no binding uses a press (for example a single ⌘O when only ⌘O ×2 is bound), it is sent back to the focused app once the 280 ms double-tap window closes. A global single-tap or hold shell macro can also give its press back: exit with code 3 and the key goes to the focused app.
 - **Hardware Chords & Gestures**: Converged gesture engine (`single_tap`, `double_tap`, `hold`, and multi-key `chord` windows) across USB HID keypads, `CGEventTap`, `hw.input.key` events over `owod`, and in-process `macros.inject` batches.
 - A USB keypad tap fires on release unless the same key also has a double-tap binding. A longer press still counts as a tap when no matching hold or chord consumes it.
 
@@ -42,7 +42,12 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 | Right | `c` | Single tap | `sendKeystroke("return")` (Enter) |
 | Bottom-Left | `f13` | Single tap | `"ticket"` placeholder (`observeOnly`) |
 
-First run also seeds a global ⌘O double-tap binding, **Compare Wispr (⌘O ×2)**, that runs `compare-wispr toggle` (OwO Speak). It finds the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app (nothing installs it there until OwO-Workshop/owo-speak#43 does), and shows a notification if none is installed. Edit the script in Studio to change the path. Reset UwU Defaults leaves it alone.
+First run also seeds two global ⌘O bindings for OwO Speak's `compare-wispr` (OwO-Workshop/owo-speak#43):
+
+- **Compare Wispr start (⌘O ×2)** runs `compare-wispr start`, and shows a notification if the script isn't installed.
+- **Compare Wispr stop (⌘O)** runs `compare-wispr status` after the 280 ms double-tap window. With a run active it swallows the press and runs `compare-wispr stop` in the background. With no run, a missing script, an error or no answer within 100 ms, it exits 3 and ⌘O reaches the focused app as Open. Errors and timeouts go to the system log under `owo-macros`.
+
+Both find the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app. Edit the scripts in Studio to change the path. Reset UwU Defaults leaves them alone. An existing `macros.json` from before these bindings (schema 1) gains both once on the next launch; every other binding stays, and deleting them afterwards sticks. A #31 `toggle` binding (same id) is replaced, including any path edit made to it.
 
 ## Menu-Bar UI, Vault & RPC Surface
 
