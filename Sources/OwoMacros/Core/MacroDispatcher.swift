@@ -402,12 +402,10 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     /// A swallowed global press that no binding used goes back to the focused app, once.
     private func repostIfSwallowedLocked(_ gesture: ResolvedGesture) {
-        guard gesture.source == .globalHotkey,
-            gesture.kind == .singleTap || gesture.kind == .hold,
-            Self.swallowedShortcuts(in: _baseBindings)
-                .contains(GlobalShortcutMatch(key: gesture.key, modifiers: gesture.modifiers))
+        guard let shortcut = Self.passThroughShortcut(for: gesture),
+            Self.swallowedShortcuts(in: _baseBindings).contains(shortcut)
         else { return }
-        Self.repost(GlobalShortcutMatch(key: gesture.key, modifiers: gesture.modifiers), with: actionExecutor)
+        Self.repost(shortcut, with: actionExecutor)
     }
 
     private static func repost(_ shortcut: GlobalShortcutMatch, with executor: MacroActionExecutor) {
@@ -604,7 +602,8 @@ public final class MacroDispatcher: @unchecked Sendable {
               osascript -e 'display notification "Install OwO Speak with compare-wispr, or set OWO_COMPARE_WISPR to its path." with title "compare-wispr is not installed"'
               exit 1
             fi
-            exec "$compare_wispr" start
+            # Detached: the action queue is serial, and start can take seconds.
+            ( "$compare_wispr" start || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr start failed"' ) &!
             """
         return MacroBinding(
             id: "global_cmd_o_compare_wispr",
@@ -636,7 +635,8 @@ public final class MacroDispatcher: @unchecked Sendable {
               [ $status_exit -eq 3 ] || logger -t owo-macros "compare-wispr status failed or timed out (exit $status_exit); passing ⌘O through"
               exit \(passThroughExitCode)
             fi
-            "$compare_wispr" stop || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr stop failed"'
+            # Detached: the action queue is serial, and stop can take minutes while it saves.
+            ( "$compare_wispr" stop || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr stop failed"' ) &!
             exit 0
             """
         return MacroBinding(

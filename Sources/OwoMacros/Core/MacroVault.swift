@@ -343,8 +343,9 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
 
 /// Persisted `macros.json` schema inside `~/.owo/products/macros/`.
 public struct MacroVaultDocument: Codable, Sendable, Equatable {
-    /// 2: existing installs gain the global ⌘O compare bindings once (#32).
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = compareWisprBindingsSchemaVersion
+    /// Existing installs below this version gain the global ⌘O compare bindings once (#32).
+    public static let compareWisprBindingsSchemaVersion = 2
 
     public let schemaVersion: Int
     public let bindings: [MacroBinding]
@@ -715,11 +716,14 @@ public final class MacroVault: Sendable {
 
     /// Loads persisted bindings from `macros.json`. Returns `nil` only when `macros.json` does not exist (`ENOENT`).
     public func loadBindings() throws -> [MacroBinding]? {
+        try loadDocument()?.bindings
+    }
+
+    private func loadDocument() throws -> MacroVaultDocument? {
         guard let data = try readFile0600NoFollow(at: macrosFileURL) else {
             return nil
         }
-        let doc = try JSONDecoder().decode(MacroVaultDocument.self, from: data)
-        return doc.bindings
+        return try JSONDecoder().decode(MacroVaultDocument.self, from: data)
     }
 
     /// Loads persisted bindings when `macros.json` exists, upgrading a schema 1 file once, or seeds
@@ -727,9 +731,8 @@ public final class MacroVault: Sendable {
     public func loadOrSeedDefaultBindings(
         seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultFirstRunBindings
     ) throws -> [MacroBinding] {
-        if let data = try readFile0600NoFollow(at: macrosFileURL) {
-            let doc = try JSONDecoder().decode(MacroVaultDocument.self, from: data)
-            guard doc.schemaVersion < 2 else { return doc.bindings }
+        if let doc = try loadDocument() {
+            guard doc.schemaVersion < MacroVaultDocument.compareWisprBindingsSchemaVersion else { return doc.bindings }
             let upgraded = Self.addingCompareWisprBindings(to: doc.bindings)
             try saveBindings(upgraded)
             return upgraded

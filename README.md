@@ -45,9 +45,9 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 First run also seeds two global ⌘O bindings for OwO Speak's `compare-wispr` (OwO-Workshop/owo-speak#43):
 
 - **Compare Wispr start (⌘O ×2)** runs `compare-wispr start`, and shows a notification if the script isn't installed.
-- **Compare Wispr stop (⌘O)** runs `compare-wispr status` after the 280 ms double-tap window. With a run active it swallows the press and runs `compare-wispr stop`. With no run, a missing script, an error or no answer within 100 ms, it exits 3 and ⌘O reaches the focused app as Open. Errors and timeouts go to the system log under `owo-macros`.
+- **Compare Wispr stop (⌘O)** runs `compare-wispr status` after the 280 ms double-tap window. With a run active it swallows the press and runs `compare-wispr stop` in the background. With no run, a missing script, an error or no answer within 100 ms, it exits 3 and ⌘O reaches the focused app as Open. Errors and timeouts go to the system log under `owo-macros`.
 
-Both find the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app. Edit the scripts in Studio to change the path. Reset UwU Defaults leaves them alone. An existing `macros.json` from before these bindings (schema 1) gains both once on the next launch; every other binding stays, and deleting them afterwards sticks.
+Both find the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app. Edit the scripts in Studio to change the path. Reset UwU Defaults leaves them alone. An existing `macros.json` from before these bindings (schema 1) gains both once on the next launch; every other binding stays, and deleting them afterwards sticks. A #31 `toggle` binding (same id) is replaced, including any path edit made to it.
 
 ## Menu-Bar UI, Vault & RPC Surface
 
