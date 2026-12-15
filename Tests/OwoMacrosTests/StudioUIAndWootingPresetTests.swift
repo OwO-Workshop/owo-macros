@@ -99,7 +99,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         XCTAssertNil(try vault.loadBindings())
 
         let seeded = try vault.loadOrSeedDefaultBindings()
-        XCTAssertEqual(seeded.count, 5, "Default Wooting UwU preset must seed exactly 5 bindings")
+        XCTAssertEqual(seeded.count, 6, "First run seeds the 5 UwU preset bindings plus the global ⌘O compare binding")
         XCTAssertEqual(
             seeded.map(\.id),
             [
@@ -108,6 +108,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
                 "uwu_middle_tab",
                 "uwu_right_enter",
                 "uwu_bottom_left_ticket",
+                "global_cmd_o_compare_wispr",
             ]
         )
 
@@ -458,8 +459,8 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             actionTarget: "tab"
         )
         XCTAssertNotNil(added)
-        XCTAssertEqual(vm.bindings.count, 6)
-        XCTAssertEqual(try vault.loadBindings()?.count, 6)
+        XCTAssertEqual(vm.bindings.count, 7)
+        XCTAssertEqual(try vault.loadBindings()?.count, 7)
 
         // Record Keybind onto an existing macro.
         vm.beginRecording(forBindingId: "uwu_bottom_left_ticket")
@@ -490,7 +491,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         // Delete Macro.
         if let addedId = added?.id {
             XCTAssertTrue(vm.deleteMacro(id: addedId))
-            XCTAssertEqual(vm.bindings.count, 5)
+            XCTAssertEqual(vm.bindings.count, 6)
         }
 
         // Pause / Resume suppresses normal input dispatch while leaving capture usable.
@@ -511,9 +512,9 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         XCTAssertFalse(vm.isPaused)
         XCTAssertFalse(dispatcher.isPaused)
 
-        // Reset Wooting UwU Defaults restores exact 5 defaults (including f13 on ticket).
+        // Reset Wooting UwU Defaults restores the 5 UwU defaults (including f13 on ticket) and keeps the ⌘O binding.
         XCTAssertTrue(vm.resetWootingUwUDefaults())
-        XCTAssertEqual(vm.bindings.count, 5)
+        XCTAssertEqual(vm.bindings.count, 6)
         XCTAssertEqual(vm.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f13")
 
         // Settings update syncs through callback.
