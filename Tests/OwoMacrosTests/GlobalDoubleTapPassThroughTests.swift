@@ -70,6 +70,23 @@ private final class RepostSpyExecutor: MacroActionExecutor, @unchecked Sendable 
     }
 }
 
+private final class LockedSwallowSets: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sets: [Set<GlobalShortcutMatch>] = []
+
+    func append(_ set: Set<GlobalShortcutMatch>) {
+        lock.lock()
+        sets.append(set)
+        lock.unlock()
+    }
+
+    func snapshot() -> [Set<GlobalShortcutMatch>] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sets
+    }
+}
+
 final class GlobalDoubleTapPassThroughTests: XCTestCase {
     private let doubleTapWindowMs = DEFAULT_DOUBLE_TAP_WINDOW_MS
 
@@ -123,6 +140,44 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
         XCTAssertEqual(executor.shellCommandCount(), 1)
     }
 
+    func testLongCommandOPressRepostsExactlyOneCommandO() throws {
+        let executor = RepostSpyExecutor()
+        let dispatcher = makeDispatcher(executor: executor)
+
+        _ = try dispatcher.processInput(
+            UnifiedInputEvent(source: .globalHotkey, key: "o", modifiers: ["cmd"], phase: .down, timestampMs: 0)
+        )
+        _ = try dispatcher.tick(atMs: DEFAULT_HOLD_THRESHOLD_MS)
+        XCTAssertEqual(executor.repostedKeys(), ["cmd+o"])
+
+        // Key repeat while held, then release: still one re-post.
+        _ = try dispatcher.processInput(
+            UnifiedInputEvent(source: .globalHotkey, key: "o", modifiers: ["cmd"], phase: .down, timestampMs: 700)
+        )
+        _ = try dispatcher.processInput(
+            UnifiedInputEvent(source: .globalHotkey, key: "o", modifiers: ["cmd"], phase: .up, timestampMs: 900)
+        )
+        _ = try dispatcher.tick(atMs: 5_000)
+        XCTAssertEqual(executor.repostedKeys(), ["cmd+o"])
+        XCTAssertEqual(executor.shellCommandCount(), 0)
+    }
+
+    func testPauseStopsSwallowingSoCommandOReachesTheAppAtOnce() throws {
+        let dispatcher = makeDispatcher(executor: RepostSpyExecutor())
+        let commandO = GlobalShortcutMatch(key: "o", modifiers: ["cmd"])
+        let pushedSets = LockedSwallowSets()
+        dispatcher.onBindingsChanged = { [weak dispatcher] _ in
+            pushedSets.append(dispatcher?.globalSwallowedShortcuts() ?? [])
+        }
+
+        dispatcher.setPaused(true)
+        XCTAssertEqual(dispatcher.globalSwallowedShortcuts(), [])
+        dispatcher.setPaused(true)
+        dispatcher.setPaused(false)
+        XCTAssertEqual(dispatcher.globalSwallowedShortcuts(), [commandO])
+        XCTAssertEqual(pushedSets.snapshot(), [[], [commandO]], "the tap hears each pause change once")
+    }
+
     func testUnboundKeysAreNeverSwallowedOrReposted() throws {
         let executor = RepostSpyExecutor()
         let dispatcher = makeDispatcher(executor: executor)
@@ -141,7 +196,7 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
 
     func testFirstRunSeedIncludesTheCompareWisprBindingButResetUwUDoesNot() throws {
         let root = URL(fileURLWithPath: "/private/tmp/owo-compare-seed-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
 
         let seeded = try vault.loadOrSeedDefaultBindings()
@@ -183,7 +238,7 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
 
     func testMissingCompareWisprShowsAClearNoticeAndExitsNonZero() throws {
         let root = URL(fileURLWithPath: "/private/tmp/owo-compare-missing-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let bin = root.appendingPathComponent("bin", isDirectory: true)
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         try writeExecutable(bin.appendingPathComponent("osascript"), body: "echo \"notice: $*\"")
@@ -197,7 +252,7 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
 
     func testConfiguredCompareWisprPathRunsToggle() throws {
         let root = URL(fileURLWithPath: "/private/tmp/owo-compare-found-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let fakeCompareWispr = root.appendingPathComponent("compare-wispr")
         try writeExecutable(fakeCompareWispr, body: "echo \"ran $*\"")

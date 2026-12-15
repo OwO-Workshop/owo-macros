@@ -42,7 +42,7 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 | Right | `c` | Single tap | `sendKeystroke("return")` (Enter) |
 | Bottom-Left | `f13` | Single tap | `"ticket"` placeholder (`observeOnly`) |
 
-First run also seeds a global ⌘O double-tap binding, **Compare Wispr (⌘O ×2)**, that runs `compare-wispr toggle` (OwO Speak). It finds the script in `$OWO_COMPARE_WISPR`, then `PATH`, then the OwO Speak app bundle, and shows a notification if none is installed. Edit the script in Studio to change the path. Reset UwU Defaults leaves it alone.
+First run also seeds a global ⌘O double-tap binding, **Compare Wispr (⌘O ×2)**, that runs `compare-wispr toggle` (OwO Speak). It finds the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app (nothing installs it there until OwO-Workshop/owo-speak#43 does), and shows a notification if none is installed. Edit the script in Studio to change the path. Reset UwU Defaults leaves it alone.
 
 ## Menu-Bar UI, Vault & RPC Surface
 
