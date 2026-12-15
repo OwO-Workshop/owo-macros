@@ -1567,6 +1567,7 @@ public final class MacroDispatcher: @unchecked Sendable {
 
             // Loop Guardrail #3: wildcard unmatched gestures return nil (zero fallback RPC mutations).
             guard let binding = matchedBinding else {
+                repostIfSwallowedLocked(gesture)
                 let elapsedNs = clock.nowNs() &- startNs
                 outcomes.append(
                     DispatchOutcome(
