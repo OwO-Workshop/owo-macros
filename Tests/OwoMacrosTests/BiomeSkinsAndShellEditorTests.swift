@@ -398,7 +398,7 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         )
         XCTAssertNotNil(saved)
         XCTAssertEqual(saved?.id, "uwu_bottom_left_ticket", "In-place edit must preserve existing binding id")
-        XCTAssertEqual(vm.bindings.count, 6, "Editing must not create a duplicate binding")
+        XCTAssertEqual(vm.bindings.count, 7, "Editing must not create a duplicate binding")
         XCTAssertFalse(vm.isEditing)
         XCTAssertEqual(controller.primarySubmitButtonTitle, "Add")
         XCTAssertFalse(controller.hasCancelEditButton)
