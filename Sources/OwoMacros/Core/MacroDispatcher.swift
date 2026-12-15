@@ -162,8 +162,12 @@ public final class MacroDispatcher: @unchecked Sendable {
         set {
             lock.lock()
             if newValue { gestureEngine.cancelPendingInput() }
+            let changed = _isPaused != newValue
             _isPaused = newValue
+            let bindings = _baseBindings
             lock.unlock()
+            // Observers push `globalSwallowedShortcuts()` to the tap, so a paused daemon swallows nothing.
+            if changed { notifyBindingsObservers(bindings) }
         }
     }
 
@@ -380,7 +384,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     public func globalSwallowedShortcuts() -> Set<GlobalShortcutMatch> {
         lock.lock()
         defer { lock.unlock() }
-        return Self.swallowedShortcuts(in: _baseBindings)
+        return _isPaused ? [] : Self.swallowedShortcuts(in: _baseBindings)
     }
 
     private static func swallowedShortcuts(in bindings: [MacroBinding]) -> Set<GlobalShortcutMatch> {
