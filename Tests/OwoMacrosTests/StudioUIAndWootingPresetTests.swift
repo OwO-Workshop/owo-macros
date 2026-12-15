@@ -251,6 +251,65 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         XCTAssertTrue(strokes.allSatisfy { $0.modifiers.isEmpty })
     }
 
+    func testUwUTimingUsesOnlyAssignedGesturesOnThatDevice() throws {
+        let clock = ManualClock(initialMs: 1000)
+        let sink = PresetSpySink()
+        func binding(_ id: String, _ gesture: GestureKind, pid: UInt16 = 0x1512, enabled: Bool = true) -> MacroBinding {
+            MacroBinding(
+                id: id, name: id, enabled: enabled,
+                trigger: KeybindTrigger(scope: .device, deviceVid: 0x31E3, devicePid: pid, key: "f13", gesture: gesture),
+                action: .serviceCall(serviceId: "speak", action: id, arguments: [:])
+            )
+        }
+        let single = binding("dictation_toggle", .singleTap)
+        let owner = MacroDispatcher(clock: clock, baseBindings: [
+            single, binding("other", .hold, pid: 0x9999), binding("disabled", .doubleTap, enabled: false)
+        ], sink: sink)
+        func send(_ phase: KeyEventPhase, key: String = "f13", delay: UInt64 = 0) throws {
+            clock.advance(ms: delay)
+            _ = try owner.handleHidKeypadEvent(UnifiedInputEvent(
+                source: .hidKeypad, key: key, phase: phase, timestampMs: clock.nowMs(),
+                deviceVid: 0x31E3, devicePid: 0x1512, deviceName: "UwU"
+            ))
+        }
+        func settle() throws {
+            clock.advance(ms: 1000)
+            _ = try owner.tick()
+        }
+        func actions() -> [String] { sink.snapshot().0.map(\.action) }
+
+        // With no second gesture assigned, every release resolves immediately, including repeats and holds.
+        for duration: UInt64 in [20, 20, 850] {
+            let count = actions().count
+            try send(.down)
+            try send(.down, delay: duration)
+            try send(.up)
+            XCTAssertEqual(actions().count, count + 1)
+        }
+        try settle()
+        XCTAssertEqual(actions(), Array(repeating: "dictation_toggle", count: 3))
+
+        owner.replaceBaseBindings([single, binding("double", .doubleTap)])
+        try send(.down)
+        try send(.up, delay: 850)
+        try settle()
+        XCTAssertEqual(actions().count, 4)
+        try send(.down)
+        try send(.up, delay: 20)
+        try send(.down, delay: 40)
+        try send(.up, delay: 20)
+        try settle()
+        XCTAssertEqual(Array(actions().dropFirst(3)), ["dictation_toggle", "double"])
+
+        owner.replaceBaseBindings([single, binding("held", .hold), binding("combo", .chord(keys: ["f13", "x", "c"]))])
+        try send(.down)
+        try send(.up, delay: 850)
+        for key in ["f13", "x", "c"] { try send(.down, key: key, delay: 10) }
+        for key in ["f13", "x", "c"] { try send(.up, key: key) }
+        try settle()
+        XCTAssertEqual(Array(actions().dropFirst(5)), ["held", "combo"])
+    }
+
     // MARK: - 2. .sendKeystroke Action Codable & Dispatch via Mock Executor
 
     func testSendKeystrokeActionCodableAndDispatch() throws {
@@ -300,7 +359,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             devicePid: 0x1510,
             deviceName: "UwU"
         ))
-        _ = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
+        let outcomes = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
             source: .hidKeypad,
             key: "c",
             phase: .up,
@@ -310,18 +369,20 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             deviceName: "UwU"
         ))
         clock.advance(ms: 400)
-        let outcomes = try dispatcher.tick()
+        XCTAssertTrue(try dispatcher.tick().isEmpty)
         wait(for: [keystrokeExpectation], timeout: 2.0)
 
         XCTAssertEqual(outcomes.count, 1)
-        XCTAssertEqual(outcomes[0].bindingId, "uwu_right_enter")
-        XCTAssertTrue(outcomes[0].controlCallDispatched)
-        XCTAssertTrue(outcomes[0].observationEmitted)
+        let outcome = try XCTUnwrap(outcomes.first)
+        XCTAssertEqual(outcome.bindingId, "uwu_right_enter")
+        XCTAssertTrue(outcome.controlCallDispatched)
+        XCTAssertTrue(outcome.observationEmitted)
 
         let strokes = executor.snapshotKeystrokes()
         XCTAssertEqual(strokes.count, 1)
-        XCTAssertEqual(strokes[0].key, "return")
-        XCTAssertEqual(strokes[0].modifiers, [])
+        let stroke = try XCTUnwrap(strokes.first)
+        XCTAssertEqual(stroke.key, "return")
+        XCTAssertEqual(stroke.modifiers, [])
 
         // SystemMacroActionExecutor fails closed when Accessibility is denied.
         let deniedExecutor = SystemMacroActionExecutor(accessibilityChecker: { false })
