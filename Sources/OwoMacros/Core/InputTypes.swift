@@ -227,6 +227,9 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
     private var retainedBox: Unmanaged<CallbackBox>?
     private var swallowedShortcuts: Set<GlobalShortcutMatch> = []
 
+    /// Tags keys we re-post so this tap never treats them as a new press.
+    public static let repostedEventMarker: Int64 = 0x4F774F52
+
     private final class CallbackBox: @unchecked Sendable {
         let clock: MacroClock
         let handler: @Sendable (UnifiedInputEvent) -> Void
@@ -329,7 +332,9 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
                 }
                 return Unmanaged.passUnretained(event)
             }
-            if type == .keyDown || type == .keyUp {
+            if type == .keyDown || type == .keyUp,
+                event.getIntegerValueField(.eventSourceUserData) != CGEventTapHotkeySource.repostedEventMarker
+            {
                 let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
                 let rawVkKey = "vk_\(keyCode)"
                 let canonicalKey = UInt16(exactly: keyCode)

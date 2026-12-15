@@ -379,17 +379,29 @@ public final class MacroDispatcher: @unchecked Sendable {
     /// Computes the set of explicitly bound global shortcuts eligible for selective `CGEventTap` swallowing.
     public func globalSwallowedShortcuts() -> Set<GlobalShortcutMatch> {
         lock.lock()
-        let snapshot = _baseBindings
-        lock.unlock()
+        defer { lock.unlock() }
+        return Self.swallowedShortcuts(in: _baseBindings)
+    }
 
-        var matches = Set<GlobalShortcutMatch>()
-        for binding in snapshot where binding.enabled {
-            guard let trigger = binding.trigger, trigger.scope == .global else {
-                continue
+    private static func swallowedShortcuts(in bindings: [MacroBinding]) -> Set<GlobalShortcutMatch> {
+        Set(bindings.compactMap { binding in
+            guard binding.enabled, let trigger = binding.trigger, trigger.scope == .global else { return nil }
+            return GlobalShortcutMatch(key: trigger.key, modifiers: trigger.modifiers)
+        })
+    }
+
+    /// A swallowed global press that no binding used goes back to the focused app, once.
+    private func repostIfSwallowedLocked(_ gesture: ResolvedGesture) {
+        guard gesture.source == .globalHotkey,
+            gesture.kind == .singleTap || gesture.kind == .hold,
+            Self.swallowedShortcuts(in: _baseBindings)
+                .contains(GlobalShortcutMatch(key: gesture.key, modifiers: gesture.modifiers))
+        else { return }
+        actionExecutor.repostKeystroke(key: gesture.key, modifiers: gesture.modifiers.sorted()) { result in
+            if case .failure(let error) = result {
+                MacroDaemonRunner.logDaemonError("repost_failed", error, extra: ["key": .string(gesture.key)])
             }
-            matches.insert(GlobalShortcutMatch(key: trigger.key, modifiers: trigger.modifiers))
         }
-        return matches
     }
 
     /// Directly fires a binding by `id` (used by `macros.trigger` RPC and UI "Run Now" buttons).
@@ -538,6 +550,38 @@ public final class MacroDispatcher: @unchecked Sendable {
                 action: .observeOnly(label: "ticket")
             ),
         ]
+    }
+
+    /// Bindings written to `macros.json` on first run: the UwU preset plus the global ⌘O compare toggle.
+    public static func defaultFirstRunBindings() -> [MacroBinding] {
+        defaultWootingUwUBindings() + [defaultCompareWisprBinding()]
+    }
+
+    /// Global ⌘O double tap runs `compare-wispr toggle` (OwO-Workshop/owo-speak#43).
+    /// A single ⌘O is given back to the focused app once the double-tap window closes.
+    public static func defaultCompareWisprBinding() -> MacroBinding {
+        let script = """
+            # Double-tap ⌘O to start or stop a Speak-vs-Wispr compare run.
+            # A single ⌘O still reaches the focused app, \(DEFAULT_DOUBLE_TAP_WINDOW_MS) ms late (the double-tap window).
+            # Looks for compare-wispr in $OWO_COMPARE_WISPR, then PATH, then the OwO Speak app.
+            compare_wispr="${OWO_COMPARE_WISPR:-$(command -v compare-wispr)}"
+            for speak_app in "/Applications/OwO Speak.app" "$HOME/Applications/OwO Speak.app"; do
+              [ -f "$compare_wispr" ] && [ -x "$compare_wispr" ] && break
+              compare_wispr="$speak_app/Contents/Resources/scripts/compare-wispr"
+            done
+            if [ ! -f "$compare_wispr" ] || [ ! -x "$compare_wispr" ]; then
+              osascript -e 'display notification "Install OwO Speak with compare-wispr, or set OWO_COMPARE_WISPR to its path." with title "compare-wispr is not installed"'
+              exit 1
+            fi
+            exec "$compare_wispr" toggle
+            """
+        return MacroBinding(
+            id: "global_cmd_o_compare_wispr",
+            name: "Compare Wispr (⌘O ×2)",
+            enabled: true,
+            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .doubleTap),
+            action: .shellScript(script)
+        )
     }
 
     /// Default hardware `K1`/`K2`/`K3` macro bindings routed over `owod` `service.call`.

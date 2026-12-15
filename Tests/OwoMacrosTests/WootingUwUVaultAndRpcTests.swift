@@ -72,6 +72,14 @@ private final class SpyMacroActionExecutor: MacroActionExecutor, @unchecked Send
         completion(.success(()))
     }
 
+    func repostKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        completion(.success(()))
+    }
+
     func snapshot() -> ([(command: String, args: [String], cwd: String?)], [(text: String, autoPaste: Bool)]) {
         lock.lock()
         defer { lock.unlock() }

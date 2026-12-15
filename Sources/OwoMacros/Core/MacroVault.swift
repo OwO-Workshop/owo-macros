@@ -168,6 +168,13 @@ public protocol MacroActionExecutor: AnyObject, Sendable {
         modifiers: [String],
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     )
+
+    /// Gives a swallowed global shortcut back to the focused app, past every session event tap.
+    func repostKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    )
 }
 
 /// Production `MacroActionExecutor` backed by `Foundation.Process`, `NSPasteboard`, and fail-closed `Cmd+V`.
@@ -269,6 +276,31 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
         modifiers: [String],
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
+        postKeystroke(key: key, modifiers: modifiers, tapLocation: .cghidEventTap, completion: completion)
+    }
+
+    public func repostKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        // After session taps, so neither our tap nor another app's re-swallows the key.
+        postKeystroke(
+            key: key,
+            modifiers: modifiers,
+            tapLocation: .cgAnnotatedSessionEventTap,
+            sourceUserData: CGEventTapHotkeySource.repostedEventMarker,
+            completion: completion
+        )
+    }
+
+    private func postKeystroke(
+        key: String,
+        modifiers: [String],
+        tapLocation: CGEventTapLocation,
+        sourceUserData: Int64 = 0,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
         queue.async { [accessibilityChecker] in
             guard accessibilityChecker() else {
                 completion(.failure(GlobalHotkeyError.accessibilityPermissionDenied))
@@ -297,10 +329,11 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
                 completion(.failure(GlobalHotkeyError.eventTapCreationFailed))
                 return
             }
-            keyDown.flags = flags
-            keyUp.flags = flags
-            keyDown.post(tap: .cghidEventTap)
-            keyUp.post(tap: .cghidEventTap)
+            for event in [keyDown, keyUp] {
+                event.flags = flags
+                event.setIntegerValueField(.eventSourceUserData, value: sourceUserData)
+                event.post(tap: tapLocation)
+            }
             completion(.success(()))
         }
     }
@@ -689,9 +722,9 @@ public final class MacroVault: Sendable {
     }
 
     /// Loads persisted bindings when `macros.json` exists, or seeds and atomically saves `0600`
-    /// default Wooting UwU bindings on first run without ever overwriting existing user files.
+    /// first-run default bindings without ever overwriting existing user files.
     public func loadOrSeedDefaultBindings(
-        seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultWootingUwUBindings
+        seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultFirstRunBindings
     ) throws -> [MacroBinding] {
         if let existing = try loadBindings() {
             return existing

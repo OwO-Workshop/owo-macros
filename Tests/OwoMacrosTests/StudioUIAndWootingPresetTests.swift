@@ -75,6 +75,14 @@ private final class MockKeystrokeActionExecutor: MacroActionExecutor, @unchecked
         completion(.success(()))
     }
 
+    func repostKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        completion(.success(()))
+    }
+
     func snapshotKeystrokes() -> [(key: String, modifiers: [String])] {
         lock.lock()
         defer { lock.unlock() }
