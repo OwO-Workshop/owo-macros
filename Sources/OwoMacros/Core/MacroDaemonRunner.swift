@@ -675,7 +675,7 @@ public enum MacroDaemonRunner {
         }
 
         // Load persisted vault state (fail closed on symlink / permission tampering).
-        // When `macros.json` does not exist yet in a vault-backed run, seed the default 5-binding Wooting UwU layout.
+        // When `macros.json` does not exist yet in a vault-backed run, seed the UwU preset plus the global ⌘O compare binding.
         let initialLKG: MacroLKGConfig
         let initialBindings: [MacroBinding]
         do {

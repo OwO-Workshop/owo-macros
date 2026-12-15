@@ -26,6 +26,7 @@ This builds `.build/release/owo-macrosd` and assembles `.build/release/OwO Macro
 
 - **Wooting UwU USB HID Keypad (`VID 0x31E3`)**: Native `IOHIDManager` listener supporting Wooting UwU (`0x1500` / `0x1510` / `0x1512`) and other USB HID keypads, with optional exclusive device seize (`kIOHIDOptionsTypeSeizeDevice`, controlled by `macros.seize_wooting_uwu`) so bound keys trigger macros without typing stray characters into focused apps.
 - **Global Hotkeys (`CGEventTap`)**: Selective macOS `CGEventTap` interception for host-wide keybinds.
+- A bound global shortcut is swallowed. If no binding uses a press (for example a single ⌘O when only ⌘O ×2 is bound), it is sent back to the focused app once the 280 ms double-tap window closes.
 - **Hardware Chords & Gestures**: Converged gesture engine (`single_tap`, `double_tap`, `hold`, and multi-key `chord` windows) across USB HID keypads, `CGEventTap`, `hw.input.key` events over `owod`, and in-process `macros.inject` batches.
 - A USB keypad tap fires on release unless the same key also has a double-tap binding. A longer press still counts as a tap when no matching hold or chord consumes it.
 
@@ -40,6 +41,8 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 | Middle | `x` | Single tap | `sendKeystroke("tab")` (Tab) |
 | Right | `c` | Single tap | `sendKeystroke("return")` (Enter) |
 | Bottom-Left | `f13` | Single tap | `"ticket"` placeholder (`observeOnly`) |
+
+First run also seeds a global ⌘O double-tap binding, **Compare Wispr (⌘O ×2)**, that runs `compare-wispr toggle` (OwO Speak). It finds the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app (nothing installs it there until OwO-Workshop/owo-speak#43 does), and shows a notification if none is installed. Edit the script in Studio to change the path. Reset UwU Defaults leaves it alone.
 
 ## Menu-Bar UI, Vault & RPC Surface
 
