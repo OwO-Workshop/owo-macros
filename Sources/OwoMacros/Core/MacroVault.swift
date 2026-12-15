@@ -343,7 +343,8 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
 
 /// Persisted `macros.json` schema inside `~/.owo/products/macros/`.
 public struct MacroVaultDocument: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 1
+    /// 2: existing installs gain the global ⌘O compare bindings once (#32).
+    public static let currentSchemaVersion = 2
 
     public let schemaVersion: Int
     public let bindings: [MacroBinding]
@@ -721,17 +722,28 @@ public final class MacroVault: Sendable {
         return doc.bindings
     }
 
-    /// Loads persisted bindings when `macros.json` exists, or seeds and atomically saves `0600`
-    /// first-run default bindings without ever overwriting existing user files.
+    /// Loads persisted bindings when `macros.json` exists, upgrading a schema 1 file once, or seeds
+    /// and atomically saves `0600` first-run default bindings. User bindings are never dropped.
     public func loadOrSeedDefaultBindings(
         seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultFirstRunBindings
     ) throws -> [MacroBinding] {
-        if let existing = try loadBindings() {
-            return existing
+        if let data = try readFile0600NoFollow(at: macrosFileURL) {
+            let doc = try JSONDecoder().decode(MacroVaultDocument.self, from: data)
+            guard doc.schemaVersion < 2 else { return doc.bindings }
+            let upgraded = Self.addingCompareWisprBindings(to: doc.bindings)
+            try saveBindings(upgraded)
+            return upgraded
         }
         let seeded = seedProvider()
         try saveBindings(seeded)
         return seeded
+    }
+
+    /// Schema 1 to 2: the ⌘O compare bindings replace any with the same id (#31's `toggle`) or are appended.
+    static func addingCompareWisprBindings(to bindings: [MacroBinding]) -> [MacroBinding] {
+        let compareBindings = MacroDispatcher.defaultCompareWisprBindings()
+        let compareIds = Set(compareBindings.map(\.id))
+        return bindings.filter { !compareIds.contains($0.id) } + compareBindings
     }
 
     /// Atomically persists bindings to `macros.json` with `0700` dir and `0600` file permissions.

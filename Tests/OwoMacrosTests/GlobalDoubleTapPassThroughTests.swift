@@ -352,10 +352,15 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         try writeExecutable(bin.appendingPathComponent("osascript"), body: "echo \"notice: $*\"")
         try writeExecutable(bin.appendingPathComponent("logger"), body: "echo \"logged: $*\"")
-        try writeExecutable(
-            bin.appendingPathComponent("compare-wispr"),
-            body: "echo \"ran $1\"\nif [ \"$1\" = status ]; then \(statusBody); fi"
-        )
+        let fakeCompareWispr = bin.appendingPathComponent("compare-wispr")
+        try writeExecutable(fakeCompareWispr, body: "echo \"ran $1\"\nif [ \"$1\" = status ]; then \(statusBody); fi")
+        // macOS checks a new executable on its first run (~150 ms), past the 100 ms status budget.
+        let warmUp = Process()
+        warmUp.executableURL = fakeCompareWispr
+        warmUp.arguments = ["warm-up"]
+        warmUp.standardOutput = FileHandle.nullDevice
+        try warmUp.run()
+        warmUp.waitUntilExit()
         return (root, ["HOME": root.path, "PATH": "\(bin.path):/usr/bin:/bin"])
     }
 
