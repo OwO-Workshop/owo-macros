@@ -259,51 +259,75 @@ public struct MacroBinding: Codable, Sendable, Equatable {
         try c.encode(action, forKey: .action)
     }
 
-    public func matches(_ resolved: ResolvedGesture) -> Bool {
+    private func accepts(_ source: InputSource, vid: UInt16?, pid: UInt16?, name: String?) -> Bool {
         guard enabled else { return false }
 
         if let trigger {
             switch trigger.scope {
             case .device:
                 // Device-scoped bindings (e.g. Wooting UwU) NEVER match untagged/main keyboard events.
-                guard resolved.deviceVid != nil || resolved.deviceName != nil else {
+                guard vid != nil || name != nil else {
                     return false
                 }
-                if let reqVid = trigger.deviceVid, resolved.deviceVid != reqVid {
+                if let reqVid = trigger.deviceVid, vid != reqVid {
                     return false
                 }
-                if let reqPid = trigger.devicePid, resolved.devicePid != reqPid {
+                if let reqPid = trigger.devicePid, pid != reqPid {
                     return false
                 }
                 // The built-in UwU preset covers multiple models without claiming the vendor's other keyboards.
                 if trigger.deviceVid == HidDeviceInfo.wootingVendorId, trigger.devicePid == nil,
                    trigger.deviceName == "Wooting UwU" {
-                    guard let pid = resolved.devicePid, HidDeviceInfo.wootingUwUProductIds.contains(pid) else {
+                    guard let pid, HidDeviceInfo.wootingUwUProductIds.contains(pid) else {
                         return false
                     }
                 }
-                if trigger.deviceVid == nil, let reqName = trigger.deviceName, resolved.deviceName != reqName {
+                if trigger.deviceVid == nil, let reqName = trigger.deviceName, name != reqName {
                     return false
                 }
             case .global:
                 // Global shortcuts do not hijack dedicated USB HID keypad presses.
-                if resolved.source == .hidKeypad {
+                if source == .hidKeypad {
                     return false
                 }
             }
         }
 
-        if modifiers != resolved.modifiers {
-            return false
+        return true
+    }
+
+    /// Only assigned gestures may delay or consume a tap on this device.
+    func capability(for event: UnifiedInputEvent) -> KeyCapabilityMask {
+        guard accepts(event.source, vid: event.deviceVid, pid: event.devicePid, name: event.deviceName) else {
+            return .none
         }
+        if case .chord(let keys) = gesture {
+            // A chord combines the modifiers of all participating presses.
+            return keys.contains(event.key) && event.modifiers.isSubset(of: modifiers) ? .chord : .none
+        }
+        guard modifiers == event.modifiers, matchesKey(event.key) else { return .none }
+        switch gesture {
+        case .singleTap: return .singleTap
+        case .doubleTap: return .doubleTap
+        case .hold: return .hold
+        case .keyDown: return .immediateDown
+        case .chord: return .none
+        }
+    }
+
+    private func matchesKey(_ other: String) -> Bool {
+        key == other || KeyCodeMap.normalizeKey(key) == KeyCodeMap.normalizeKey(other)
+    }
+
+    public func matches(_ resolved: ResolvedGesture) -> Bool {
+        guard modifiers == resolved.modifiers,
+              accepts(resolved.source, vid: resolved.deviceVid, pid: resolved.devicePid, name: resolved.deviceName)
+        else { return false }
         switch (gesture, resolved.kind) {
         case (.chord(let expected), .chord(let actual)):
             return expected.sorted() == actual.sorted()
         case (.keyDown, .keyDown), (.singleTap, .singleTap), (.doubleTap, .doubleTap), (.hold, .hold):
-            if key == resolved.key {
-                return true
-            }
-            return KeyCodeMap.normalizeKey(key) == KeyCodeMap.normalizeKey(resolved.key)
+            return matchesKey(resolved.key)
         default:
             return false
         }

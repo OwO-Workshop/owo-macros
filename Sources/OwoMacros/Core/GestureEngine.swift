@@ -116,17 +116,22 @@ public final class GestureEngine {
         _ event: UnifiedInputEvent,
         zeroDownLag: Bool = false
     ) -> [ResolvedGesture] {
-        var emitted = tick(nowMs: event.timestampMs)
-        let mask = capabilityMask(forKey: event.key)
-        guard !mask.isEmpty else {
-            return emitted
-        }
+        process(event, zeroDownLag: zeroDownLag, assignedGestures: .allGestures)
+    }
 
+    func process(
+        _ event: UnifiedInputEvent,
+        zeroDownLag: Bool,
+        assignedGestures: KeyCapabilityMask
+    ) -> [ResolvedGesture] {
+        var emitted = tick(nowMs: event.timestampMs)
         switch event.phase {
         case .down:
+            let mask = capabilityMask(forKey: event.key).intersection(assignedGestures.union(.immediateDown))
+            guard !mask.isEmpty else { return emitted }
             emitted.append(contentsOf: handleKeyDown(event, mask: mask, zeroDownLag: zeroDownLag))
         case .up:
-            emitted.append(contentsOf: handleKeyUp(event, mask: mask))
+            emitted.append(contentsOf: handleKeyUp(event))
         }
         return emitted
     }
@@ -382,10 +387,7 @@ public final class GestureEngine {
         return emitted
     }
 
-    private func handleKeyUp(
-        _ event: UnifiedInputEvent,
-        mask: KeyCapabilityMask
-    ) -> [ResolvedGesture] {
+    private func handleKeyUp(_ event: UnifiedInputEvent) -> [ResolvedGesture] {
         let trackKey = Self.trackingKey(for: event)
         chordOrder.removeAll { $0 == trackKey }
         guard let press = activePresses.removeValue(forKey: trackKey) else {
@@ -398,6 +400,7 @@ public final class GestureEngine {
             return []
         }
 
+        let mask = press.mask
         // If `.doubleTap` is enabled, wait up to `280 ms` before resolving `.singleTap`.
         if mask.contains(.doubleTap) {
             pendingSingleTaps[trackKey] = PendingSingleTap(

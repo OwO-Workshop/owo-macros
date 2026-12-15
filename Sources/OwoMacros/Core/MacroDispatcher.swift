@@ -1418,7 +1418,15 @@ public final class MacroDispatcher: @unchecked Sendable {
             modifiers: event.modifiers,
             nowMs: event.timestampMs
         )
-        let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag)
+        var gestures = KeyCapabilityMask.allGestures
+        if event.source == .hidKeypad, event.phase == .down, !zeroDownLag {
+            let layers = layerManager.activeLayers(nowMs: event.timestampMs)
+            let assigned = (layers.flatMap(\.bindings) + _baseBindings).reduce(into: KeyCapabilityMask.none) {
+                $0.formUnion($1.capability(for: event))
+            }
+            if assigned.contains(.singleTap) { gestures = assigned }
+        }
+        let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag, assignedGestures: gestures)
         return try dispatchResolvedLocked(
             resolved,
             callStack: callStack,
