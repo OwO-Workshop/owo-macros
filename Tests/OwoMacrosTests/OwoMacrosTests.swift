@@ -834,8 +834,8 @@ final class OwoMacrosTests: XCTestCase {
                 )
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: hId, result: try encodeToJSONObject(hRes))))
 
-                guard case .req(let rId, "register", _) = try recv() else {
-                    throw OwoCtlError.invalidFrame("expected register")
+                guard case .req(let rId, "service.register", _) = try recv() else {
+                    throw OwoCtlError.invalidFrame("expected service.register")
                 }
                 let rRes = RegisterResult(registered: true, serviceId: "macros", registryRev: 1)
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: rId, result: try encodeToJSONObject(rRes))))
@@ -846,8 +846,8 @@ final class OwoMacrosTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: publishId, result: [:])))
-                guard case .req(let sId, "event.subscribe", _) = try recv() else {
-                    throw OwoCtlError.invalidFrame("expected event.subscribe")
+                guard case .req(let sId, "events.subscribe", _) = try recv() else {
+                    throw OwoCtlError.invalidFrame("expected events.subscribe")
                 }
                 let sRes = EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1)
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: sId, result: try encodeToJSONObject(sRes))))
@@ -1250,7 +1250,7 @@ final class OwoMacrosTests: XCTestCase {
                     daemonVersion: "2.0.0", sessionId: "ses_1111222233334444",
                     pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_live", hubEpoch: 1
                 ))))
-                guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                guard case .req(let rId, "service.register", _) = try recv() else { throw OwoCtlError.invalidFrame("service.register") }
                 try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
                 guard case .req(let publishId, "state.publish", let stateParams) = try recv(),
                       stateParams["key"] == .string("macros.paused"),
@@ -1258,7 +1258,7 @@ final class OwoMacrosTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try send(.resOk(id: publishId, result: [:]))
-                guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                 try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                 guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
                 try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
@@ -1454,7 +1454,7 @@ final class OwoMacrosTests: XCTestCase {
                     daemonVersion: "2.0.0", sessionId: "ses_aaaa000011112222",
                     pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_dyn", hubEpoch: 1
                 ))))
-                guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                guard case .req(let rId, "service.register", _) = try recv() else { throw OwoCtlError.invalidFrame("service.register") }
                 try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
 
                 guard case .req(let publishId, "state.publish", let stateParams) = try recv(),
@@ -1463,7 +1463,7 @@ final class OwoMacrosTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try send(.resOk(id: publishId, result: [:]))
-                guard case .req(let sId, "event.subscribe", let subParams) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                guard case .req(let sId, "events.subscribe", let subParams) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                 let topics = subParams["topics"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                 state.setTopics(topics)
                 try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: topics, hubEpoch: 1, seq: 1))))
@@ -1763,7 +1763,7 @@ final class OwoMacrosTests: XCTestCase {
                         daemonVersion: "2.0.0", sessionId: "ses_bbbb000011112222",
                         pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_hk", hubEpoch: 1
                     ))))
-                    guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                    guard case .req(let rId, "service.register", _) = try recv() else { throw OwoCtlError.invalidFrame("service.register") }
                     try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
                     guard case .req(let publishId, "state.publish", let stateParams) = try recv(),
                           stateParams["key"] == .string("macros.paused"),
@@ -1771,7 +1771,7 @@ final class OwoMacrosTests: XCTestCase {
                         throw OwoCtlError.invalidFrame("expected initial pause state")
                     }
                     try send(.resOk(id: publishId, result: [:]))
-                    guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                    guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                     try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                     guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
                     try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
@@ -1880,7 +1880,7 @@ final class OwoMacrosTests: XCTestCase {
                         daemonVersion: "2.0.0", sessionId: "ses_cccc000011112222",
                         pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_den", hubEpoch: 1
                     ))))
-                    guard case .req(let rId, "register", _) = try recv() else { throw OwoCtlError.invalidFrame("register") }
+                    guard case .req(let rId, "service.register", _) = try recv() else { throw OwoCtlError.invalidFrame("service.register") }
                     try send(.resOk(id: rId, result: try encodeToJSONObject(RegisterResult(registered: true, serviceId: "macros", registryRev: 1))))
                     guard case .req(let publishId, "state.publish", let stateParams) = try recv(),
                           stateParams["key"] == .string("macros.paused"),
@@ -1888,7 +1888,7 @@ final class OwoMacrosTests: XCTestCase {
                         throw OwoCtlError.invalidFrame("expected initial pause state")
                     }
                     try send(.resOk(id: publishId, result: [:]))
-                    guard case .req(let sId, "event.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("subscribe") }
+                    guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                     try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                     guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
                     try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
