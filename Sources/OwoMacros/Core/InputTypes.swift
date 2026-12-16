@@ -284,6 +284,21 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
         self.accessibilityPrompter = accessibilityPrompter
     }
 
+    /// Mock-safe initializer: callers injecting a custom `trustChecker` default `accessibilityPrompter`
+    /// to `trustChecker` so headless tests can never trigger a live OS TCC prompt.
+    public convenience init(
+        clock: MacroClock = UptimeClock(),
+        trustChecker: @escaping TrustChecker,
+        inputMonitoringChecker: @escaping TrustChecker = { CGPreflightListenEventAccess() }
+    ) {
+        self.init(
+            clock: clock,
+            trustChecker: trustChecker,
+            inputMonitoringChecker: inputMonitoringChecker,
+            accessibilityPrompter: trustChecker
+        )
+    }
+
     deinit {
         stop()
     }

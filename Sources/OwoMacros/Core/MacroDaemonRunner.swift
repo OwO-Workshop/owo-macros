@@ -125,7 +125,6 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingConfigUpdates: [String: JSONValue] = [:]
     private var _latestConfig: MacroLKGConfig = .default
-    private var _latestPermissions: MacroPermissionsSnapshot?
     private var _isSyncedToOwod: Bool = false
 
     public var onPauseChanged: (@Sendable (Bool) -> Void)?
@@ -143,12 +142,6 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _latestConfig
-    }
-
-    public var latestPermissions: MacroPermissionsSnapshot? {
-        lock.lock()
-        defer { lock.unlock() }
-        return _latestPermissions
     }
 
     public var isSyncedToOwod: Bool {
@@ -204,7 +197,6 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
 
     func recordPermissionsFromDaemon(_ snapshot: MacroPermissionsSnapshot) {
         lock.lock()
-        _latestPermissions = snapshot
         let cb = onPermissionsUpdated
         lock.unlock()
         cb?(snapshot)
@@ -278,7 +270,10 @@ final class SocketDirWatcher: @unchecked Sendable {
     private var stopped = false
 
     init(socketPath: String, onDirEvent: @escaping @Sendable () -> Void) {
-        self.targetDirPath = URL(fileURLWithPath: socketPath).deletingLastPathComponent().path
+        self.targetDirPath = URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .standardizedFileURL
+            .path
         self.onDirEvent = onDirEvent
     }
 
@@ -292,7 +287,7 @@ final class SocketDirWatcher: @unchecked Sendable {
             lock.unlock()
             return
         }
-        installWatchLocked()
+        installWatchLocked(forceReopen: false)
         lock.unlock()
     }
 
@@ -306,12 +301,17 @@ final class SocketDirWatcher: @unchecked Sendable {
         src?.cancel()
     }
 
-    private func resolveWatchableDirectory() -> String? {
+    /// Walks up from `targetDirPath` opening each candidate directly with `O_EVTONLY` (no `fileExists` TOCTOU).
+    private func openWatchableDirectory() -> (path: String, fd: Int32)? {
         var current = URL(fileURLWithPath: targetDirPath, isDirectory: true).standardizedFileURL
         for _ in 0..<16 {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: current.path, isDirectory: &isDir), isDir.boolValue {
-                return current.path
+            let fd = Darwin.open(current.path, O_EVTONLY)
+            if fd >= 0 {
+                var st = stat()
+                if Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                    return (current.path, fd)
+                }
+                _ = Darwin.close(fd)
             }
             let parent = current.deletingLastPathComponent()
             if parent.path == current.path {
@@ -322,18 +322,20 @@ final class SocketDirWatcher: @unchecked Sendable {
         return nil
     }
 
-    private func installWatchLocked() {
-        guard !stopped, let path = resolveWatchableDirectory() else { return }
-        if watchedPath == path && source != nil { return }
+    private func installWatchLocked(forceReopen: Bool) {
+        guard !stopped else { return }
+        if !forceReopen, watchedPath == targetDirPath, source != nil {
+            return
+        }
+        guard let opened = openWatchableDirectory() else { return }
+        if !forceReopen, watchedPath == opened.path, source != nil {
+            _ = Darwin.close(opened.fd)
+            return
+        }
 
         let oldSource = source
-        source = nil
-        watchedPath = nil
-        oldSource?.cancel()
-
-        let fd = Darwin.open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
+        let fd = opened.fd
+        let path = opened.path
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .link, .delete],
@@ -341,15 +343,16 @@ final class SocketDirWatcher: @unchecked Sendable {
         )
         src.setEventHandler { [weak self] in
             guard let self else { return }
+            let eventData = src.data
             self.onDirEvent()
             self.lock.lock()
+            defer { self.lock.unlock() }
+            guard !self.stopped, self.source === src else { return }
+            let mustReopen = eventData.contains(.rename) || eventData.contains(.delete)
             let needsUpgrade = self.watchedPath != self.targetDirPath
-                || src.data.contains(.rename)
-                || src.data.contains(.delete)
-            if needsUpgrade && !self.stopped {
-                self.installWatchLocked()
+            if mustReopen || needsUpgrade {
+                self.installWatchLocked(forceReopen: mustReopen)
             }
-            self.lock.unlock()
         }
         src.setCancelHandler {
             _ = Darwin.close(fd)
@@ -357,6 +360,7 @@ final class SocketDirWatcher: @unchecked Sendable {
         self.source = src
         self.watchedPath = path
         src.resume()
+        oldSource?.cancel()
     }
 }
 
@@ -369,6 +373,12 @@ final class DaemonInputLoop: @unchecked Sendable {
     typealias ArmingStateHandler = @Sendable (_ hotkeyArmed: Bool, _ hidArmed: Bool, _ hidRequiresRestart: Bool) -> Void
     static let accessibilityNotificationName = Notification.Name("com.apple.accessibility.api")
 
+    private final class DistributedNotificationTarget: NSObject, @unchecked Sendable {
+        let onFire: @Sendable () -> Void
+        init(onFire: @escaping @Sendable () -> Void) { self.onFire = onFire }
+        @objc func handleNotification(_ note: Notification) { onFire() }
+    }
+
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         let startedSem = DispatchSemaphore(value: 0)
@@ -379,6 +389,7 @@ final class DaemonInputLoop: @unchecked Sendable {
         let onEvent: @Sendable (UnifiedInputEvent) -> Void
         let onDevicesChanged: @Sendable ([HidDeviceInfo]) -> Void
         let onArmingStateChanged: ArmingStateHandler?
+        let onArmingPassCompleted: (@Sendable () -> Void)?
         let onError: ErrorLogger
         var runLoop: CFRunLoop?
         var unarmedTimer: CFRunLoopTimer?
@@ -397,6 +408,7 @@ final class DaemonInputLoop: @unchecked Sendable {
             onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
             onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
             onArmingStateChanged: ArmingStateHandler?,
+            onArmingPassCompleted: (@Sendable () -> Void)?,
             onError: @escaping ErrorLogger
         ) {
             self.hotkeySource = hotkeySource
@@ -405,6 +417,7 @@ final class DaemonInputLoop: @unchecked Sendable {
             self.onEvent = onEvent
             self.onDevicesChanged = onDevicesChanged
             self.onArmingStateChanged = onArmingStateChanged
+            self.onArmingPassCompleted = onArmingPassCompleted
             self.onError = onError
         }
     }
@@ -414,6 +427,7 @@ final class DaemonInputLoop: @unchecked Sendable {
     private let appNotificationCenter: NotificationCenter?
     private let observerLock = NSLock()
     private var axObserverToken: NSObjectProtocol?
+    private var axDistributedTarget: DistributedNotificationTarget?
     private var appActiveObserverToken: NSObjectProtocol?
 
     init(
@@ -425,6 +439,7 @@ final class DaemonInputLoop: @unchecked Sendable {
         onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
         onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
         onArmingStateChanged: ArmingStateHandler? = nil,
+        onArmingPassCompleted: (@Sendable () -> Void)? = nil,
         onError: @escaping ErrorLogger
     ) {
         self.state = State(
@@ -434,6 +449,7 @@ final class DaemonInputLoop: @unchecked Sendable {
             onEvent: onEvent,
             onDevicesChanged: onDevicesChanged,
             onArmingStateChanged: onArmingStateChanged,
+            onArmingPassCompleted: onArmingPassCompleted,
             onError: onError
         )
         self.distributedNotificationCenter = distributedNotificationCenter
@@ -524,17 +540,30 @@ final class DaemonInputLoop: @unchecked Sendable {
     private func installObservers() {
         observerLock.lock()
         defer { observerLock.unlock() }
-        if let distCenter = distributedNotificationCenter, axObserverToken == nil {
+        let handleAccessibilityChange: @Sendable () -> Void = { [weak self] in
+            self?.rearmNow()
+            // macOS posts com.apple.accessibility.api slightly before AXIsProcessTrusted() flips.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                self?.rearmNow()
+            }
+        }
+        if let distCenter = distributedNotificationCenter as? DistributedNotificationCenter, axDistributedTarget == nil {
+            let target = DistributedNotificationTarget(onFire: handleAccessibilityChange)
+            distCenter.addObserver(
+                target,
+                selector: #selector(DistributedNotificationTarget.handleNotification(_:)),
+                name: Self.accessibilityNotificationName,
+                object: nil,
+                suspensionBehavior: .deliverImmediately
+            )
+            axDistributedTarget = target
+        } else if let distCenter = distributedNotificationCenter, axObserverToken == nil {
             axObserverToken = distCenter.addObserver(
                 forName: Self.accessibilityNotificationName,
                 object: nil,
                 queue: nil
-            ) { [weak self] _ in
-                self?.rearmNow()
-                // macOS posts com.apple.accessibility.api slightly before AXIsProcessTrusted() flips.
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
-                    self?.rearmNow()
-                }
+            ) { _ in
+                handleAccessibilityChange()
             }
         }
         if let appCenter = appNotificationCenter, appActiveObserverToken == nil {
@@ -551,10 +580,15 @@ final class DaemonInputLoop: @unchecked Sendable {
     private func removeObservers() {
         observerLock.lock()
         let axTok = axObserverToken
+        let axTarget = axDistributedTarget
         let appTok = appActiveObserverToken
         axObserverToken = nil
+        axDistributedTarget = nil
         appActiveObserverToken = nil
         observerLock.unlock()
+        if let axTarget {
+            distributedNotificationCenter?.removeObserver(axTarget)
+        }
         if let axTok {
             distributedNotificationCenter?.removeObserver(axTok)
         }
@@ -578,6 +612,13 @@ final class DaemonInputLoop: @unchecked Sendable {
         var lastHotkeyErr = state.lastHotkeyErrorEvent
         var lastHidErr = state.lastHidErrorEvent
         state.lock.unlock()
+
+        // Detect live permission revocation so the loop tears down dead taps and resumes auto-rearming.
+        if hotkeyArmed && !state.hotkeySource.isAccessibilityTrusted() {
+            state.hotkeySource.stop()
+            hotkeyArmed = false
+            lastHotkeyErr = nil
+        }
 
         if !hotkeyArmed {
             do {
@@ -604,32 +645,40 @@ final class DaemonInputLoop: @unchecked Sendable {
             }
         }
 
-        if let hidSource = state.hidSource, !hidArmed {
-            do {
-                try hidSource.start(onEvent: state.onEvent, onDevicesChanged: state.onDevicesChanged)
-                hidArmed = true
+        if let hidSource = state.hidSource {
+            if hidArmed && hidSource.inputMonitoringAccessStatus() != .granted {
+                hidSource.stop()
+                hidArmed = false
                 hidRequiresRestart = false
                 lastHidErr = nil
-            } catch let err as HidKeypadError {
-                let eventName: String
-                switch err {
-                case .inputMonitoringPermissionDenied:
-                    eventName = "input_monitoring_denied"
-                    // macOS 15 can cache an earlier Input Monitoring denial even after TCC reports granted.
-                    if hidSource.inputMonitoringAccessStatus() == .granted {
-                        hidRequiresRestart = true
+            }
+            if !hidArmed {
+                do {
+                    try hidSource.start(onEvent: state.onEvent, onDevicesChanged: state.onDevicesChanged)
+                    hidArmed = true
+                    hidRequiresRestart = false
+                    lastHidErr = nil
+                } catch let err as HidKeypadError {
+                    let eventName: String
+                    switch err {
+                    case .inputMonitoringPermissionDenied:
+                        eventName = "input_monitoring_denied"
+                        // macOS 15 can cache an earlier Input Monitoring denial even after TCC reports granted.
+                        if hidSource.inputMonitoringAccessStatus() == .granted {
+                            hidRequiresRestart = true
+                        }
+                    case .hidManagerOpenFailed:
+                        eventName = "hid_open_failed"
                     }
-                case .hidManagerOpenFailed:
-                    eventName = "hid_open_failed"
-                }
-                if lastHidErr != eventName {
-                    lastHidErr = eventName
-                    state.onError(eventName, err, [:])
-                }
-            } catch {
-                if lastHidErr != "hid_start_error" {
-                    lastHidErr = "hid_start_error"
-                    state.onError("hid_start_error", error, [:])
+                    if lastHidErr != eventName {
+                        lastHidErr = eventName
+                        state.onError(eventName, err, [:])
+                    }
+                } catch {
+                    if lastHidErr != "hid_start_error" {
+                        lastHidErr = "hid_start_error"
+                        state.onError("hid_start_error", error, [:])
+                    }
                 }
             }
         }
@@ -669,6 +718,7 @@ final class DaemonInputLoop: @unchecked Sendable {
         if hotkeyArmed != prevHotkeyArmed || hidArmed != prevHidArmed || hidRequiresRestart != prevHidRequiresRestart {
             state.onArmingStateChanged?(hotkeyArmed, hidArmed, hidRequiresRestart)
         }
+        state.onArmingPassCompleted?()
     }
 
     private static func runWorker(state: State) {
@@ -843,6 +893,14 @@ public enum MacroDaemonRunner {
         func set(_ snapshot: MacroPermissionsSnapshot) {
             lock.lock()
             pending = snapshot
+            lock.unlock()
+        }
+
+        func setIfEmpty(_ snapshot: MacroPermissionsSnapshot) {
+            lock.lock()
+            if pending == nil {
+                pending = snapshot
+            }
             lock.unlock()
         }
 
@@ -1133,7 +1191,7 @@ public enum MacroDaemonRunner {
         rearmIntervalSec: TimeInterval = 1.0,
         distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
         appNotificationCenter: NotificationCenter? = NotificationCenter.default,
-        wakeNotificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter,
+        wakeNotificationCenter: NotificationCenter? = nil,
         onPanelOpen: MacroDispatcher.PanelHook? = nil,
         onPanelOpenTab: MacroDispatcher.PanelOpenTabHook? = nil,
         onPanelClose: MacroDispatcher.PanelHook? = nil,
@@ -1338,8 +1396,6 @@ public enum MacroDaemonRunner {
                 return 0
             }
         } catch let err as OwoCtlError {
-            activeClient = nil
-            switchableSink.replace(with: StandaloneControlPlaneSink())
             if !once && standaloneFallback && !isSecurityError(err) {
                 startedInStandalone = true
                 runtimeBridge?.recordConnectionChanged(false)
@@ -1355,8 +1411,6 @@ public enum MacroDaemonRunner {
                 return 1
             }
         } catch {
-            activeClient = nil
-            switchableSink.replace(with: StandaloneControlPlaneSink())
             printJSON([
                 "ok": .bool(false),
                 "code": .string(ErrorCode.unavailable.rawValue),
@@ -1386,11 +1440,15 @@ public enum MacroDaemonRunner {
                     dispatcher?.retryPendingPermissionActionsIfTrusted()
                 }
             },
+            onArmingPassCompleted: {
+                _ = permissionCoordinator.refreshAndNotifyIfChanged()
+            },
             onError: logError
         )
-        permissionCoordinator.setRearmHandler {
-            inputLoop.rearmNow()
+        permissionCoordinator.setRearmHandler { [weak inputLoop] in
+            inputLoop?.rearmNow()
         }
+        defer { permissionCoordinator.setRearmHandler(nil) }
         inputLoop.start()
         defer { inputLoop.stop() }
         if let hidSource {
@@ -1462,9 +1520,15 @@ public enum MacroDaemonRunner {
             if let client = activeClient, let updatedPermissions = pendingPermissions.take() {
                 do {
                     try publishPermissions(updatedPermissions, to: client)
+                } catch OwoCtlError.remoteError(let errObj) {
+                    logError("permissions_publish_error", OwoCtlError.remoteError(errObj), [:])
                 } catch {
-                    pendingPermissions.set(updatedPermissions)
+                    pendingPermissions.setIfEmpty(updatedPermissions)
                     logError("permissions_publish_error", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        continue
+                    }
                 }
             }
 
@@ -1502,16 +1566,12 @@ public enum MacroDaemonRunner {
                         runtimeBridge?.recordConnectionChanged(true)
                         continue
                     } catch let err as OwoCtlError {
-                        activeClient = nil
-                        switchableSink.replace(with: StandaloneControlPlaneSink())
                         if let delayMs = reconnectMachine.onError(err) {
                             nextReconnectAtMs = clock.nowMs() &+ delayMs
                         } else {
                             logError("reconnect_security_halted", err, [:])
                         }
                     } catch {
-                        activeClient = nil
-                        switchableSink.replace(with: StandaloneControlPlaneSink())
                         let delayMs = reconnectMachine.onFailure()
                         nextReconnectAtMs = clock.nowMs() &+ delayMs
                     }
@@ -1526,7 +1586,7 @@ public enum MacroDaemonRunner {
             } catch {
                 logError("transport_closed", error, [:])
                 if reconnectOnDisconnect || startedInStandalone {
-                    demoteToStandalone(closing: client)
+                    demoteToStandalone(closing: client, error: error as? OwoCtlError)
                     continue
                 }
                 return 0
@@ -1543,7 +1603,7 @@ public enum MacroDaemonRunner {
                 } catch {
                     logError("pong_error", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client)
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
                         continue
                     }
                     return 0
@@ -1600,7 +1660,7 @@ public enum MacroDaemonRunner {
                     } catch {
                         logError("transport_closed", error, [:])
                         if reconnectOnDisconnect || startedInStandalone {
-                            demoteToStandalone(closing: client)
+                            demoteToStandalone(closing: client, error: error as? OwoCtlError)
                             continue
                         }
                         return 0
@@ -1645,7 +1705,7 @@ public enum MacroDaemonRunner {
                 } catch {
                     logError("transport_closed", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client)
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
                         continue
                     }
                     return 0
@@ -1715,7 +1775,7 @@ public enum MacroDaemonRunner {
                 } catch {
                     logError("service_call_reply_error", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client)
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
                         continue
                     }
                     return 0

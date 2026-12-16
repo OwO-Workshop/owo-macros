@@ -7,7 +7,6 @@ VERSION_OVERRIDE=""
 BUNDLE_VERSION_OVERRIDE=""
 NO_SIGN=0
 DRY_RUN_SIGN=0
-SIGN_IDENTITY_OVERRIDE=""
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
@@ -44,22 +43,6 @@ while [ "$#" -gt 0 ]; do
       fi
       shift
       ;;
-    --sign-identity)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        echo "ERROR: --sign-identity requires a non-empty signing identity" >&2
-        exit 2
-      fi
-      SIGN_IDENTITY_OVERRIDE="$2"
-      shift 2
-      ;;
-    --sign-identity=*)
-      SIGN_IDENTITY_OVERRIDE="${1#--sign-identity=}"
-      if [ -z "$SIGN_IDENTITY_OVERRIDE" ]; then
-        echo "ERROR: --sign-identity requires a non-empty signing identity" >&2
-        exit 2
-      fi
-      shift
-      ;;
     --no-sign)
       NO_SIGN=1
       shift
@@ -69,7 +52,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: bash scripts/bundle-app.sh [--version <VER>] [--bundle-version <VER>] [--sign-identity <ID>] [--no-sign] [--dry-run-sign] [BINARY_PATH] [OUT_DIR]"
+      echo "Usage: bash scripts/bundle-app.sh [--version <VER>] [--bundle-version <VER>] [--no-sign] [--dry-run-sign] [BINARY_PATH] [OUT_DIR]"
       exit 0
       ;;
     --)
@@ -94,44 +77,78 @@ BINARY_PATH="${POSITIONAL[0]:-$ROOT_DIR/.build/release/owo-macrosd}"
 OUT_DIR="${POSITIONAL[1]:-$ROOT_DIR/.build/release}"
 BUNDLE_DIR="$OUT_DIR/OwO Macros.app"
 
+is_sha1_hex() {
+  printf '%s\n' "$1" | grep -Eq '^[0-9A-Fa-f]{40}$'
+}
+
+validate_team_id() {
+  printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9]{10}$'
+}
+
+# Resolves signing target as "<sign_arg>\t<display_cn>" preferring Developer ID Application -> Apple Development.
 resolve_signing_identity() {
-  if [ -n "$SIGN_IDENTITY_OVERRIDE" ]; then
-    printf '%s\n' "$SIGN_IDENTITY_OVERRIDE"
-    return 0
-  fi
+  local raw=""
   if [ -n "${OWO_CODESIGN_IDENTITY:-}" ]; then
-    printf '%s\n' "$OWO_CODESIGN_IDENTITY"
-    return 0
+    raw="$OWO_CODESIGN_IDENTITY"
+  elif [ -n "${OWO_DEV_CERT:-}" ]; then
+    raw="$OWO_DEV_CERT"
   fi
-  if [ -n "${OWO_DEV_CERT:-}" ]; then
-    printf '%s\n' "$OWO_DEV_CERT"
-    return 0
-  fi
-  local identities dev_id apple_dev
+
+  local identities line sha cn
   identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-  dev_id="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-  if [ -n "$dev_id" ]; then
-    printf '%s\n' "$dev_id"
+
+  if [ -n "$raw" ]; then
+    if is_sha1_hex "$raw"; then
+      cn="$(printf '%s\n' "$identities" | grep -i "$raw" | sed -n 's/.*"\([^"]*\)".*/\1/p' | head -n 1)"
+      printf '%s\t%s\n' "$raw" "${cn:-$raw}"
+      return 0
+    fi
+    printf '%s\t%s\n' "$raw" "$raw"
     return 0
   fi
-  apple_dev="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
-  if [ -n "$apple_dev" ]; then
-    printf '%s\n' "$apple_dev"
+
+  line="$(printf '%s\n' "$identities" | grep 'Developer ID Application:' | head -n 1 || true)"
+  if [ -z "$line" ]; then
+    line="$(printf '%s\n' "$identities" | grep 'Apple Development:' | head -n 1 || true)"
+  fi
+  if [ -n "$line" ]; then
+    sha="$(printf '%s\n' "$line" | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p')"
+    cn="$(printf '%s\n' "$line" | sed -n 's/.*"\([^"]*\)".*/\1/p')"
+    printf '%s\t%s\n' "${sha:-$cn}" "$cn"
     return 0
   fi
   return 1
 }
 
 resolve_team_id() {
-  local identity="$1"
+  local sign_arg="$1"
+  local display_cn="$2"
   if [ -n "${OWO_TEAM_ID:-}" ]; then
+    if ! validate_team_id "$OWO_TEAM_ID"; then
+      echo "ERROR: OWO_TEAM_ID must be a 10-character alphanumeric Apple Team ID, got '$OWO_TEAM_ID'" >&2
+      return 1
+    fi
     printf '%s\n' "$OWO_TEAM_ID"
     return 0
   fi
-  local subject ou
-  subject="$(security find-certificate -c "$identity" -p 2>/dev/null | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null || true)"
-  ou="$(printf '%s\n' "$subject" | tr ',' '\n' | sed -n 's/^[[:space:]]*OU=\([A-Za-z0-9]\{10\}\)[[:space:]]*$/\1/p' | head -n 1)"
-  if [ -n "$ou" ]; then
+
+  local pem="" subject="" ou=""
+  if is_sha1_hex "$sign_arg"; then
+    pem="$(security find-certificate -Z -a -p 2>/dev/null | awk -v sha="$(printf '%s' "$sign_arg" | tr '[:lower:]' '[:upper:]')" '
+      /SHA-1 hash:/ { match_sha = (toupper($0) ~ sha) }
+      match_sha && /-----BEGIN CERTIFICATE-----/ { in_pem = 1 }
+      in_pem { print }
+      in_pem && /-----END CERTIFICATE-----/ { exit }
+    ')"
+  fi
+  if [ -z "$pem" ]; then
+    pem="$(security find-certificate -c "$display_cn" -p 2>/dev/null || true)"
+  fi
+  if [ -n "$pem" ]; then
+    subject="$(printf '%s\n' "$pem" | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject=[[:space:]]*//' || true)"
+    ou="$(printf '%s\n' "$subject" | tr ',' '\n' | sed -n 's/^[[:space:]]*OU=\([A-Za-z0-9]\{10\}\)[[:space:]]*$/\1/p' | head -n 1)"
+  fi
+  if [ -n "$ou" ] && validate_team_id "$ou"; then
     printf '%s\n' "$ou"
     return 0
   fi
@@ -200,23 +217,25 @@ fi
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 
 if [ "$NO_SIGN" -eq 0 ]; then
-  if ! SIGN_IDENTITY="$(resolve_signing_identity)"; then
+  if ! RESOLVED_ID="$(resolve_signing_identity)"; then
     echo "ERROR: no Developer ID Application or Apple Development signing identity found in Keychain. Set OWO_CODESIGN_IDENTITY or pass --no-sign for CI." >&2
     exit 1
   fi
-  if [ "$SIGN_IDENTITY" = "-" ] || [ "$SIGN_IDENTITY" = "OwO Dev" ]; then
-    echo "ERROR: refusing ad-hoc or self-signed identity '$SIGN_IDENTITY' (breaks macOS TCC/PeerAuth stability). Use Developer ID Application / Apple Development or pass --no-sign for CI." >&2
+  SIGN_IDENTITY="${RESOLVED_ID%%	*}"
+  SIGN_DISPLAY_CN="${RESOLVED_ID#*	}"
+  if [ "$SIGN_IDENTITY" = "-" ] || [ "$SIGN_IDENTITY" = "OwO Dev" ] || [ "$SIGN_DISPLAY_CN" = "OwO Dev" ]; then
+    echo "ERROR: refusing ad-hoc or self-signed identity '$SIGN_DISPLAY_CN' (breaks macOS TCC/PeerAuth stability). Use Developer ID Application / Apple Development or pass --no-sign for CI." >&2
     exit 1
   fi
-  if ! TEAM_ID="$(resolve_team_id "$SIGN_IDENTITY")"; then
-    echo "ERROR: could not extract 10-character Apple Team ID (subject.OU) for identity '$SIGN_IDENTITY'. Set OWO_TEAM_ID or verify the certificate in Keychain." >&2
+  if ! TEAM_ID="$(resolve_team_id "$SIGN_IDENTITY" "$SIGN_DISPLAY_CN")"; then
+    echo "ERROR: could not extract valid 10-character Apple Team ID (subject.OU) for identity '$SIGN_DISPLAY_CN'. Set OWO_TEAM_ID or verify the certificate in Keychain." >&2
     exit 1
   fi
   DESIGNATED_REQ="$(build_designated_requirement "$CANONICAL_BUNDLE_ID" "$TEAM_ID")"
 
   # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
   CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime)
-  case "$SIGN_IDENTITY" in
+  case "$SIGN_DISPLAY_CN" in
     "Developer ID Application"*)
       CODESIGN_ARGS+=(--timestamp)
       ;;
@@ -237,13 +256,15 @@ if [ "$NO_SIGN" -eq 0 ]; then
     codesign --verify --deep --strict "$BUNDLE_DIR"
     DR_OUT="$(codesign -d -r - "$BUNDLE_DIR" 2>&1)"
     if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$CANONICAL_BUNDLE_ID\"" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "subject.OU" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "certificate leaf[subject.OU] = \"$TEAM_ID\"" \
       || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.6" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.1"; then
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.13" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.1" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.2"; then
       echo "ERROR: signed bundle Designated Requirement verification failed: $DR_OUT" >&2
       exit 1
     fi
-    echo "Signed $BUNDLE_DIR with '$SIGN_IDENTITY' (id=$CANONICAL_BUNDLE_ID, team=$TEAM_ID)"
+    echo "Signed $BUNDLE_DIR with '$SIGN_DISPLAY_CN' (id=$CANONICAL_BUNDLE_ID, team=$TEAM_ID)"
   fi
 else
   echo "Skipped codesigning (--no-sign)"

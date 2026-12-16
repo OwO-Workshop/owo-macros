@@ -250,11 +250,11 @@ public final class MacrosStudioViewModel {
     }
 
     public var missingPermissionBannerSummary: String {
-        if let hid = inputMonitoringPermissionItem, hid.requiresRestart {
-            return "Input Monitoring granted — restart OwO Macros to activate USB keypads."
+        guard let primary = primaryMissingPermission else { return "" }
+        if primary.requiresRestart {
+            return "\(primary.label) granted — restart OwO Macros to activate USB keypads."
         }
         let labels = missingPermissions.map(\.label)
-        guard !labels.isEmpty else { return "" }
         return "Permissions needed: \(labels.joined(separator: " & "))"
     }
 
@@ -790,10 +790,6 @@ public final class MacrosStudioViewModel {
             onDidChange?()
             return false
         }
-    }
-
-    public func openSystemSettings(pane: MacrosSystemSettingsPane) {
-        onOpenSystemSettingsAction(pane)
     }
 
     /// Requests, opens System Settings for, or rechecks a macOS TCC permission through the single
@@ -2015,7 +2011,7 @@ public final class MacrosStudioWindowController: NSObject {
             )
             card.addSubview(settingsBtn)
         } else {
-            let titleText = granted ? "Granted" : (requiresRestart ? "Restart" : "Settings")
+            let titleText = granted ? "Granted" : "Settings"
             let btn = Self.makeButton(title: titleText, frame: NSRect(x: width - 104, y: y + 1, width: 92, height: 26))
             btn.target = self
             btn.action = settingsAction

@@ -718,9 +718,10 @@ public final class MacroVault: Sendable {
             .appendingPathComponent("macros", isDirectory: true)
     }
 
-    /// Loads persisted bindings from `macros.json`. Returns `nil` only when `macros.json` does not exist (`ENOENT`).
+    /// Loads persisted bindings from `macros.json`, applying one-time schema < 3 cleanup of the legacy
+    /// auto-seeded global ⌘O compare bindings. Returns `nil` only when `macros.json` does not exist (`ENOENT`).
     public func loadBindings() throws -> [MacroBinding]? {
-        try loadDocument()?.bindings
+        try loadAndMigrateDocument()?.bindings
     }
 
     private func loadDocument() throws -> MacroVaultDocument? {
@@ -730,18 +731,33 @@ public final class MacroVault: Sendable {
         return try JSONDecoder().decode(MacroVaultDocument.self, from: data)
     }
 
+    private func loadAndMigrateDocument() throws -> MacroVaultDocument? {
+        guard let doc = try loadDocument() else { return nil }
+        guard doc.schemaVersion < MacroVaultDocument.removeDefaultCmdOCompareSchemaVersion else {
+            return doc
+        }
+        // Only strip legacy auto-seeded compare bindings that still hijack global Cmd+O;
+        // preserve any binding the user edited in-place to a different key or scope.
+        let cleaned = doc.bindings.filter { binding in
+            guard MacroVaultDocument.legacyCmdOCompareBindingIds.contains(binding.id) else {
+                return true
+            }
+            let isGlobalCmdO = binding.trigger?.scope == .global
+                && binding.key.lowercased() == "o"
+                && binding.modifiers == ["cmd"]
+            return !isGlobalCmdO
+        }
+        try saveBindings(cleaned)
+        return MacroVaultDocument(schemaVersion: MacroVaultDocument.currentSchemaVersion, bindings: cleaned)
+    }
+
     /// Loads persisted bindings when `macros.json` exists, stripping legacy auto-seeded global ⌘O
     /// compare bindings once on schema < 3, or seeds and atomically saves `0600` first-run defaults.
     public func loadOrSeedDefaultBindings(
         seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultFirstRunBindings
     ) throws -> [MacroBinding] {
-        if let doc = try loadDocument() {
-            guard doc.schemaVersion < MacroVaultDocument.removeDefaultCmdOCompareSchemaVersion else {
-                return doc.bindings
-            }
-            let cleaned = doc.bindings.filter { !MacroVaultDocument.legacyCmdOCompareBindingIds.contains($0.id) }
-            try saveBindings(cleaned)
-            return cleaned
+        if let doc = try loadAndMigrateDocument() {
+            return doc.bindings
         }
         let seeded = seedProvider()
         try saveBindings(seeded)

@@ -148,7 +148,10 @@ public final class MacroDispatcher: @unchecked Sendable {
     /// Off-lock work for a fired binding. `passThroughShortcut` is the swallowed global key the
     /// action may hand back by exiting with `passThroughExitCode`; `nil` when no key press fired it.
     private typealias PendingAsyncAction = (
-        binding: MacroBinding, action: MacroAction, passThroughShortcut: GlobalShortcutMatch?
+        binding: MacroBinding,
+        action: MacroAction,
+        passThroughShortcut: GlobalShortcutMatch?,
+        allowPermissionRetry: Bool
     )
     private struct PendingPermissionRetry {
         let binding: MacroBinding
@@ -1299,15 +1302,11 @@ public final class MacroDispatcher: @unchecked Sendable {
             let timeoutMs = arguments["timeout_ms"]?.uintValue ?? KeybindCaptureController.defaultTimeoutMs
             let boundedTimeout = max(500, min(60_000, timeoutMs))
             let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout, onCaptured: onCaptured)
-            if let requiredHandler = onPermissionRequired {
-                let trust = trustStatusProvider?()
-                if let trust {
-                    if !trust.accessibility {
-                        requiredHandler(.accessibility)
-                    } else if !trust.inputMonitoring {
-                        requiredHandler(.inputMonitoring)
-                    }
-                }
+            if let requiredHandler = onPermissionRequired,
+                let trust = trustStatusProvider?(),
+                !trust.accessibility
+            {
+                requiredHandler(.accessibility)
             }
             var out: [String: JSONValue] = ["active": .bool(status.active)]
             if let started = status.startedAtMs {
@@ -1620,6 +1619,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         try enforceReactionDepthGuard(reactionDepth)
         var dispatchErrors: [(MacroBinding, Error)] = []
         var pendingAsyncActions: [PendingAsyncAction] = []
+        let nowMs = atMs ?? clock.nowMs()
         defer {
             executeAsyncActions(pendingAsyncActions)
             if let onDispatchError {
@@ -1628,31 +1628,32 @@ public final class MacroDispatcher: @unchecked Sendable {
                 }
             }
         }
-        lock.lock()
-        defer { lock.unlock() }
-        let nowMs = atMs ?? clock.nowMs()
-        captureController.tick(nowMs: nowMs)
-        _ = layerManager.expireLeases(nowMs: nowMs)
-        let resolved = gestureEngine.tick(nowMs: nowMs)
-        let pendingRetries = drainReadyPermissionRetriesLocked(nowMs: nowMs)
+        let outcomes: [DispatchOutcome]
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            captureController.tick(nowMs: nowMs)
+            _ = layerManager.expireLeases(nowMs: nowMs)
+            let resolved = gestureEngine.tick(nowMs: nowMs)
+            outcomes = try dispatchResolvedLocked(
+                resolved,
+                callStack: callStack,
+                errors: &dispatchErrors,
+                asyncActions: &pendingAsyncActions
+            )
+        }
+        let pendingRetries = collectReadyPermissionRetries(nowMs: nowMs)
         if !pendingRetries.isEmpty {
             pendingAsyncActions.append(contentsOf: pendingRetries)
         }
-        return try dispatchResolvedLocked(
-            resolved,
-            callStack: callStack,
-            errors: &dispatchErrors,
-            asyncActions: &pendingAsyncActions
-        )
+        return outcomes
     }
 
     /// Replays unexpired `sendKeystroke` / `autoPaste` actions queued on `accessibilityPermissionDenied`
-    /// as soon as Accessibility becomes trusted.
+    /// as soon as Accessibility becomes trusted (never while paused, and never evaluating TCC IPC under `lock`).
     public func retryPendingPermissionActionsIfTrusted(atMs: UInt64? = nil) {
         let nowMs = atMs ?? clock.nowMs()
-        lock.lock()
-        let ready = drainReadyPermissionRetriesLocked(nowMs: nowMs)
-        lock.unlock()
+        let ready = collectReadyPermissionRetries(nowMs: nowMs)
         if !ready.isEmpty {
             executeAsyncActions(ready)
         }
@@ -1673,14 +1674,29 @@ public final class MacroDispatcher: @unchecked Sendable {
         requiredHandler?(.accessibility)
     }
 
-    private func drainReadyPermissionRetriesLocked(nowMs: UInt64) -> [PendingAsyncAction] {
-        guard !_pendingPermissionRetries.isEmpty else { return [] }
+    private func collectReadyPermissionRetries(nowMs: UInt64) -> [PendingAsyncAction] {
+        lock.lock()
+        guard !_pendingPermissionRetries.isEmpty else {
+            lock.unlock()
+            return []
+        }
         _pendingPermissionRetries.removeAll { $0.expiresAtMs <= nowMs }
-        guard !_pendingPermissionRetries.isEmpty else { return [] }
-        guard _trustStatusProvider?().accessibility == true else { return [] }
+        guard !_pendingPermissionRetries.isEmpty, !_isPaused, let provider = _trustStatusProvider else {
+            lock.unlock()
+            return []
+        }
+        lock.unlock()
+
+        // Evaluate TCC trust outside `lock` so Mach IPC never blocks hot input dispatch.
+        guard provider().accessibility else { return [] }
+
+        lock.lock()
+        defer { lock.unlock() }
+        _pendingPermissionRetries.removeAll { $0.expiresAtMs <= nowMs }
+        guard !_isPaused, !_pendingPermissionRetries.isEmpty else { return [] }
         let items = _pendingPermissionRetries
         _pendingPermissionRetries.removeAll(keepingCapacity: true)
-        return items.map { ($0.binding, $0.action, nil) }
+        return items.map { ($0.binding, $0.action, nil, false) }
     }
 
     // MARK: - Loop Guardrail #2: Self-Log Suppression
@@ -1813,7 +1829,7 @@ public final class MacroDispatcher: @unchecked Sendable {
 
         case .shellCommand, .clipboardText, .sendKeystroke:
             // Defer shell/clipboard/keystroke work until after lock release so hot dispatch stays < 150 us.
-            asyncActions.append((binding, binding.action, Self.passThroughShortcut(for: gesture)))
+            asyncActions.append((binding, binding.action, Self.passThroughShortcut(for: gesture), true))
             controlDispatched = true
 
         case .observeOnly:
@@ -1881,7 +1897,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     private func executeAsyncActions(_ actions: [PendingAsyncAction]) {
         guard !actions.isEmpty else { return }
         let errHandler = onDispatchError
-        for (binding, action, passThroughShortcut) in actions {
+        for (binding, action, passThroughShortcut, allowPermissionRetry) in actions {
             switch action {
             case .shellCommand:
                 if let invocation = action.resolvedShellInvocation {
@@ -1906,7 +1922,9 @@ public final class MacroDispatcher: @unchecked Sendable {
             case .clipboardText(let text, let autoPaste):
                 actionExecutor.executeClipboardText(text: text, autoPaste: autoPaste) { [weak self] result in
                     if case .failure(let err) = result {
-                        if autoPaste, let hkErr = err as? GlobalHotkeyError, hkErr == .accessibilityPermissionDenied {
+                        if allowPermissionRetry, autoPaste,
+                            let hkErr = err as? GlobalHotkeyError, hkErr == .accessibilityPermissionDenied
+                        {
                             self?.enqueuePermissionRetry(binding: binding, action: action)
                         }
                         errHandler?(binding, err)
@@ -1915,7 +1933,9 @@ public final class MacroDispatcher: @unchecked Sendable {
             case .sendKeystroke(let key, let modifiers):
                 actionExecutor.executeKeystroke(key: key, modifiers: modifiers) { [weak self] result in
                     if case .failure(let err) = result {
-                        if let hkErr = err as? GlobalHotkeyError, hkErr == .accessibilityPermissionDenied {
+                        if allowPermissionRetry,
+                            let hkErr = err as? GlobalHotkeyError, hkErr == .accessibilityPermissionDenied
+                        {
                             self?.enqueuePermissionRetry(binding: binding, action: action)
                         }
                         errHandler?(binding, err)

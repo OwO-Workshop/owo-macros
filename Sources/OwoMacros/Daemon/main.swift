@@ -427,6 +427,9 @@ private func runWindowMode(socketArg: String?) -> Int32 {
         }
     }
 
+    // Capture NSWorkspace.shared.notificationCenter on @MainActor before spawning the background daemon thread.
+    let wakeCenter = NSWorkspace.shared.notificationCenter
+
     let daemonGroup = DispatchGroup()
     daemonGroup.enter()
     let workerThread = Thread {
@@ -442,17 +445,39 @@ private func runWindowMode(socketArg: String?) -> Int32 {
             seedWootingDefaultsIfMissing: true,
             guiCapable: true,
             openSettingsURL: { urlString in
-                guard let url = URL(string: urlString) else { return false }
-                Task { @MainActor in
-                    NSWorkspace.shared.open(url)
+                guard let url = URL(string: urlString), shutdownFlag.isRunning() else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { NSWorkspace.shared.open(url) }
                 }
-                return true
+                final class OpenResult: @unchecked Sendable {
+                    private let lock = NSLock()
+                    var opened = false
+                    func set(_ v: Bool) { lock.lock(); opened = v; lock.unlock() }
+                    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return opened }
+                }
+                let result = OpenResult()
+                let sem = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    result.set(NSWorkspace.shared.open(url))
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + .milliseconds(500))
+                return result.get()
             },
             activateAppBeforePrompt: {
-                Task { @MainActor in
-                    NSApp.activate(ignoringOtherApps: true)
+                guard shutdownFlag.isRunning() else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { NSApp.activate(ignoringOtherApps: true) }
+                    return
                 }
+                let sem = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + .milliseconds(250))
             },
+            wakeNotificationCenter: wakeCenter,
             onPanelOpenTab: { rawTab in
                 let tab = MacrosPanelTab.parse(rawTab)
                 Task { @MainActor in

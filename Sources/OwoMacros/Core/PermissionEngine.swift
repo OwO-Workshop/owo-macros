@@ -145,7 +145,7 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
     }
 
     public var missingItems: [MacroPermissionItem] {
-        items.filter { $0.status != .granted || $0.requiresRestart }
+        items.filter { $0.requiresRestart || ($0.required && $0.status != .granted) }
     }
 
     public var summaryState: SummaryState {
@@ -182,7 +182,7 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
             label: MacroPermissionId.accessibility.label,
             required: true,
             status: axStatus,
-            canPrompt: !accessibilityTrusted,
+            canPrompt: guiCapable && !accessibilityTrusted,
             settingsUrl: MacroPermissionId.accessibility.settingsURL,
             requiresRestart: false,
             watching: watchingAccessibility && !accessibilityTrusted,
@@ -194,7 +194,7 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
             label: MacroPermissionId.inputMonitoring.label,
             required: inputMonitoringRequired,
             status: inputMonitoringStatus,
-            canPrompt: inputMonitoringStatus == .notDetermined,
+            canPrompt: guiCapable && inputMonitoringStatus == .notDetermined,
             settingsUrl: MacroPermissionId.inputMonitoring.settingsURL,
             requiresRestart: inputMonitoringRequiresRestart,
             watching: watchingInputMonitoring && (inputMonitoringStatus != .granted || inputMonitoringRequiresRestart),
@@ -312,12 +312,6 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func setSnapshotHandler(_ handler: SnapshotHandler?) {
-        lock.lock()
-        onSnapshotChanged = handler
-        lock.unlock()
-    }
-
     public func inputMonitoringStatus() -> MacroPermissionStatus {
         if let hidSource {
             return hidSource.inputMonitoringAccessStatus()
@@ -377,15 +371,6 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         return snapshot
     }
 
-    /// Invoked on live system events (`com.apple.accessibility.api`, `didBecomeActiveNotification`, arming transitions).
-    public func handleSystemPermissionChange() {
-        lock.lock()
-        let rearm = onRearmRequested
-        lock.unlock()
-        rearm?()
-        refreshAndNotifyIfChanged()
-    }
-
     /// Debounced action-time permission request triggered when `sendKeystroke`, `autoPaste`, or `capture_start`
     /// encounters missing TCC permissions.
     @discardableResult
@@ -410,8 +395,6 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         let rearm = onRearmRequested
         lock.unlock()
 
-        rearm?()
-
         func currentStatus() -> MacroPermissionStatus {
             switch permission {
             case .accessibility:
@@ -422,30 +405,58 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         }
 
         let initialStatus = currentStatus()
+
+        if mode == .openSettings {
+            lock.lock()
+            let restart = (permission == .inputMonitoring) ? hidRequiresRestart : false
+            if initialStatus != .granted || restart {
+                let (until, overflow) = nowMs.addingReportingOverflow(watchTTLMs)
+                watchingUntilMs[permission] = overflow ? UInt64.max : until
+            }
+            lock.unlock()
+
+            let actionTaken = (guiCapable && openSettingsURL(permission.settingsURL))
+                ? "opened_settings"
+                : "settings_url_returned"
+            let snap = refreshAndNotifyIfChanged()
+            let item = snap.item(for: permission)
+            return MacroPermissionRequestResult(
+                permission: permission.rawValue,
+                status: currentStatus(),
+                actionTaken: actionTaken,
+                watching: item?.watching ?? false,
+                requiresRestart: item?.requiresRestart ?? false,
+                settingsUrl: permission.settingsURL
+            )
+        }
+
         if initialStatus == .granted {
+            rearm?()
             lock.lock()
             let restart = (permission == .inputMonitoring) ? hidRequiresRestart : false
             if !restart {
                 watchingUntilMs.removeValue(forKey: permission)
             }
             lock.unlock()
-            _ = refreshAndNotifyIfChanged()
+            let snap = refreshAndNotifyIfChanged()
+            let item = snap.item(for: permission)
             return MacroPermissionRequestResult(
                 permission: permission.rawValue,
                 status: .granted,
                 actionTaken: restart ? "rechecked" : "already_granted",
-                watching: false,
+                watching: item?.watching ?? false,
                 requiresRestart: restart,
                 settingsUrl: permission.settingsURL
             )
         }
 
         if mode == .recheck {
+            rearm?()
             let snap = refreshAndNotifyIfChanged()
             let item = snap.item(for: permission)
             return MacroPermissionRequestResult(
                 permission: permission.rawValue,
-                status: initialStatus,
+                status: currentStatus(),
                 actionTaken: "rechecked",
                 watching: item?.watching ?? false,
                 requiresRestart: item?.requiresRestart ?? false,
@@ -459,23 +470,15 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         lock.unlock()
 
         var actionTaken: String
-        switch mode {
-        case .openSettings:
-            if guiCapable && openSettingsURL(permission.settingsURL) {
-                actionTaken = "opened_settings"
-            } else {
-                actionTaken = "settings_url_returned"
-            }
-
-        case .prompt, .auto:
+        if !guiCapable {
+            // Headless daemons must never pop OS GUI TCC dialogs; return settings_url for the caller.
+            actionTaken = "settings_url_returned"
+        } else {
             switch permission {
             case .accessibility:
-                if guiCapable {
-                    activateAppBeforePrompt()
-                }
+                activateAppBeforePrompt()
                 let grantedNow = hotkeySource.requestAccessibilityAccess()
                 if grantedNow || hotkeySource.isAccessibilityTrusted() {
-                    rearm?()
                     lock.lock()
                     watchingUntilMs.removeValue(forKey: .accessibility)
                     lock.unlock()
@@ -486,12 +489,9 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
 
             case .inputMonitoring:
                 if initialStatus == .notDetermined {
-                    if guiCapable {
-                        activateAppBeforePrompt()
-                    }
+                    activateAppBeforePrompt()
                     let grantedNow = hidSource?.requestInputMonitoringAccess() ?? false
                     if grantedNow || inputMonitoringStatus() == .granted {
-                        rearm?()
                         lock.lock()
                         if !hidRequiresRestart {
                             watchingUntilMs.removeValue(forKey: .inputMonitoring)
@@ -503,16 +503,11 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
                     }
                 } else {
                     // Once denied on macOS, IOHIDRequestAccess does not re-show a prompt; deep-link Settings.
-                    if guiCapable && openSettingsURL(permission.settingsURL) {
-                        actionTaken = "opened_settings"
-                    } else {
-                        actionTaken = "settings_url_returned"
-                    }
+                    actionTaken = openSettingsURL(permission.settingsURL)
+                        ? "opened_settings"
+                        : "settings_url_returned"
                 }
             }
-
-        case .recheck:
-            actionTaken = "rechecked"
         }
 
         let finalStatus = currentStatus()

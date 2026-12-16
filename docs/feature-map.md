@@ -6,7 +6,7 @@ Control owns the shared `display.mode`, `display.palette` and `display.biome` se
 | --- | --- |
 | Window, rail, header | Fun uses pixel corners and monospaced labels. Boring uses rounded controls and system typography. Paper Light uses Aqua. |
 | Macros | Trigger badges, gesture and action menus, editable fields and buttons inherit the palette. When Accessibility or Input Monitoring is missing (or Input Monitoring needs an app restart), a themed banner appears at the top with `Allow` and `Settings` actions routed through `macros.request_permission`. |
-| Keypad | Device state, preset and access indicators use the selected colors. Reset UwU Defaults calls `macros.reset_wooting` to restore Speak, Tab and Enter while preserving other macro IDs. Permission rows expose `Allow` / `Settings` (or `Restart` when macOS 15 caches Input Monitoring denial) routed through `macros.request_permission`, and live auto-rearm updates the status without restarting. |
+| Keypad | Device state, preset and access indicators use the selected colors. Reset UwU Defaults calls `macros.reset_wooting` to restore Speak, Tab and Enter while preserving other macro IDs. Permission rows expose `Allow` / `Settings` (with a restart notice when macOS 15 caches Input Monitoring denial) routed through `macros.request_permission`, and live auto-rearm updates the status without restarting. |
 | Settings | Theme name and active mode identify the shared selection. Timing sliders use the accent color. |
 
 Unknown Fun biome IDs use Ancient Temple. Unknown Boring palettes use Slate Dark. These visual changes add no macro action or theme setter. The regression test is `swift test --filter BiomeSkinsAndShellEditorTests`.
