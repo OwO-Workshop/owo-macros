@@ -118,11 +118,11 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         return res
     }
 
-    /// Registers a product daemon's `AbilityManifest` with `owod` via `register`.
+    /// Registers a product daemon's `AbilityManifest` with `owod` via `service.register`.
     public func register(_ params: RegisterParams) throws -> RegisterResult {
         try requireHandshaken()
         try params.validate()
-        let resultObj = try callTypedUnchecked(method: "register", params: params)
+        let resultObj = try callTypedUnchecked(method: "service.register", params: params)
         return try decodeFromJSONObject(RegisterResult.self, from: resultObj)
     }
 
@@ -169,11 +169,11 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         return try decodeFromJSONObject(StateWatchResult.self, from: resultObj)
     }
 
-    /// Subscribes to `EventBus` topics (e.g. `["hw.input.key"]`) via `event.subscribe`.
+    /// Subscribes to `EventBus` topics (e.g. `["hw.input.key"]`) via `events.subscribe`.
     public func subscribeEvents(_ params: EventSubscribeParams) throws -> EventSubscribeResult {
         try requireHandshaken()
         try params.validate()
-        let resultObj = try callTypedUnchecked(method: "event.subscribe", params: params)
+        let resultObj = try callTypedUnchecked(method: "events.subscribe", params: params)
         return try decodeFromJSONObject(EventSubscribeResult.self, from: resultObj)
     }
 

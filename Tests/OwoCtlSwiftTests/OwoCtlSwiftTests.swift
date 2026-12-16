@@ -456,7 +456,7 @@ final class OwoCtlSwiftTests: XCTestCase {
             func snapshot() -> (Error?, String?) { lock.lock(); defer { lock.unlock() }; return (error, logMessage) }
         }
 
-        let serverReady = expectation(description: "server handled hello + register + service.call + log.emit")
+        let serverReady = expectation(description: "server handled hello + service.register + events.subscribe + service.call + log.emit")
         let resultBox = ServerResultBox()
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -493,13 +493,30 @@ final class OwoCtlSwiftTests: XCTestCase {
                     try WireCodec.encodeEnvelope(.resOk(id: helloId, result: try encodeToJSONObject(helloRes)))
                 )
 
-                guard case .req(let regId, "register", let regParams) = try readFrame() else {
-                    throw OwoCtlError.invalidFrame("expected register request")
+                guard case .req(let regId, "service.register", let regParams) = try readFrame() else {
+                    throw OwoCtlError.invalidFrame("expected service.register request")
                 }
                 XCTAssertEqual(regParams["service_id"]?.stringValue, "macros")
                 let regRes = RegisterResult(registered: true, serviceId: "macros", registryRev: 1)
                 try conn.writeAll(
                     try WireCodec.encodeEnvelope(.resOk(id: regId, result: try encodeToJSONObject(regRes)))
+                )
+
+                guard case .req(let subId, "events.subscribe", let subParams) = try readFrame() else {
+                    throw OwoCtlError.invalidFrame("expected events.subscribe request")
+                }
+                XCTAssertEqual(
+                    subParams["topics"]?.arrayValue?.compactMap(\.stringValue),
+                    ["hw.input.key", "config.changed"]
+                )
+                try conn.writeAll(
+                    try WireCodec.encodeEnvelope(.resOk(id: subId, result: [
+                        "subscribed": .array([.string("hw.input.key"), .string("config.changed")]),
+                        "hub_epoch": .int(7),
+                        "seq": .int(1),
+                        "resync_required": .bool(false),
+                        "replayed_events": .array([]),
+                    ]))
                 )
 
                 guard case .req(let callId, "service.call", let callParams) = try readFrame() else {
@@ -548,6 +565,13 @@ final class OwoCtlSwiftTests: XCTestCase {
         ))
         XCTAssertTrue(regRes.registered)
         XCTAssertEqual(regRes.serviceId, "macros")
+
+        let subRes = try client.subscribeEvents(EventSubscribeParams(
+            topics: ["hw.input.key", "config.changed"]
+        ))
+        XCTAssertEqual(subRes.subscribed, ["hw.input.key", "config.changed"])
+        XCTAssertEqual(subRes.hubEpoch, 7)
+        XCTAssertEqual(subRes.seq, 1)
 
         let callResult = try client.callService(ServiceCallParams(
             serviceId: "buddy",
