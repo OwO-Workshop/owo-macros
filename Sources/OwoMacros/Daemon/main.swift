@@ -72,26 +72,8 @@ private func runValidateManifest(path: String) -> Int32 {
 }
 
 private func runDoctor() -> Int32 {
-    let hotkey = CGEventTapHotkeySource()
-    let hid = IOHIDManagerKeypadSource()
-    let accessibilityTrusted = hotkey.isAccessibilityTrusted()
-    let inputMonitoringTrusted = hid.isInputMonitoringTrusted()
-    let socketPath = try? resolveSocketPath()
-    var socketReady = false
-    if let socketPath {
-        socketReady = (try? verifySocketFile(socketPath)) != nil
-    }
-    let healthy = accessibilityTrusted && socketReady
-    let status = healthy ? "ok" : (!socketReady ? "owod_unreachable" : "accessibility_denied")
-    printJSON([
-        "ok": .bool(healthy),
-        "status": .string(status),
-        "service_id": .string(MacroDispatcher.canonicalServiceId),
-        "accessibility_trusted": .bool(accessibilityTrusted),
-        "input_monitoring_trusted": .bool(inputMonitoringTrusted),
-        "socket_path": socketPath.map { .string(redactHomePath($0)) } ?? .null,
-        "socket_verified": .bool(socketReady),
-    ])
+    let report = MacroDaemonRunner.doctorReport(redactPath: redactHomePath)
+    printJSON(report)
     return 0
 }
 
@@ -337,6 +319,10 @@ private final class MacrosWindowSession {
         studioViewModel?.applyConnection(isSynced: synced)
     }
 
+    func applyPermissions(_ snapshot: MacroPermissionsSnapshot) {
+        studioViewModel?.applyPermissions(snapshot)
+    }
+
     func stopApp() {
         guard !stopped else { return }
         stopped = true
@@ -435,6 +421,11 @@ private func runWindowMode(socketArg: String?) -> Int32 {
             session.applyConnection(synced)
         }
     }
+    bridge.onPermissionsUpdated = { snapshot in
+        Task { @MainActor in
+            session.applyPermissions(snapshot)
+        }
+    }
 
     let daemonGroup = DispatchGroup()
     daemonGroup.enter()
@@ -449,6 +440,19 @@ private func runWindowMode(socketArg: String?) -> Int32 {
             reconnectOnDisconnect: true,
             syncConfigOnConnect: true,
             seedWootingDefaultsIfMissing: true,
+            guiCapable: true,
+            openSettingsURL: { urlString in
+                guard let url = URL(string: urlString) else { return false }
+                Task { @MainActor in
+                    NSWorkspace.shared.open(url)
+                }
+                return true
+            },
+            activateAppBeforePrompt: {
+                Task { @MainActor in
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            },
             onPanelOpenTab: { rawTab in
                 let tab = MacrosPanelTab.parse(rawTab)
                 Task { @MainActor in

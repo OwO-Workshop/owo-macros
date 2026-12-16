@@ -343,9 +343,13 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
 
 /// Persisted `macros.json` schema inside `~/.owo/products/macros/`.
 public struct MacroVaultDocument: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = compareWisprBindingsSchemaVersion
-    /// Existing installs below this version gain the global ⌘O compare bindings once (#32).
-    public static let compareWisprBindingsSchemaVersion = 2
+    public static let currentSchemaVersion = removeDefaultCmdOCompareSchemaVersion
+    /// Existing installs below schema 3 strip the legacy auto-seeded global ⌘O compare bindings once (#36).
+    public static let removeDefaultCmdOCompareSchemaVersion = 3
+    static let legacyCmdOCompareBindingIds: Set<String> = [
+        "global_cmd_o_compare_wispr",
+        "global_cmd_o_compare_wispr_stop",
+    ]
 
     public let schemaVersion: Int
     public let bindings: [MacroBinding]
@@ -726,27 +730,22 @@ public final class MacroVault: Sendable {
         return try JSONDecoder().decode(MacroVaultDocument.self, from: data)
     }
 
-    /// Loads persisted bindings when `macros.json` exists, upgrading a schema 1 file once, or seeds
-    /// and atomically saves `0600` first-run default bindings. User bindings are never dropped.
+    /// Loads persisted bindings when `macros.json` exists, stripping legacy auto-seeded global ⌘O
+    /// compare bindings once on schema < 3, or seeds and atomically saves `0600` first-run defaults.
     public func loadOrSeedDefaultBindings(
         seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultFirstRunBindings
     ) throws -> [MacroBinding] {
         if let doc = try loadDocument() {
-            guard doc.schemaVersion < MacroVaultDocument.compareWisprBindingsSchemaVersion else { return doc.bindings }
-            let upgraded = Self.addingCompareWisprBindings(to: doc.bindings)
-            try saveBindings(upgraded)
-            return upgraded
+            guard doc.schemaVersion < MacroVaultDocument.removeDefaultCmdOCompareSchemaVersion else {
+                return doc.bindings
+            }
+            let cleaned = doc.bindings.filter { !MacroVaultDocument.legacyCmdOCompareBindingIds.contains($0.id) }
+            try saveBindings(cleaned)
+            return cleaned
         }
         let seeded = seedProvider()
         try saveBindings(seeded)
         return seeded
-    }
-
-    /// Schema 1 to 2: the ⌘O compare bindings replace any with the same id (#31's `toggle`) or are appended.
-    static func addingCompareWisprBindings(to bindings: [MacroBinding]) -> [MacroBinding] {
-        let compareBindings = MacroDispatcher.defaultCompareWisprBindings()
-        let compareIds = Set(compareBindings.map(\.id))
-        return bindings.filter { !compareIds.contains($0.id) } + compareBindings
     }
 
     /// Atomically persists bindings to `macros.json` with `0700` dir and `0600` file permissions.

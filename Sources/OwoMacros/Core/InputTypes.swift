@@ -199,6 +199,7 @@ public struct GlobalShortcutMatch: Sendable, Equatable, Hashable {
 public protocol GlobalHotkeySource: AnyObject {
     func isAccessibilityTrusted() -> Bool
     func isInputMonitoringTrusted() -> Bool
+    func requestAccessibilityAccess() -> Bool
     func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>)
     func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws
     func stop()
@@ -207,6 +208,10 @@ public protocol GlobalHotkeySource: AnyObject {
 public extension GlobalHotkeySource {
     func isInputMonitoringTrusted() -> Bool {
         CGPreflightListenEventAccess()
+    }
+
+    func requestAccessibilityAccess() -> Bool {
+        isAccessibilityTrusted()
     }
 
     func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {}
@@ -219,6 +224,7 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
 
     private let trustChecker: TrustChecker
     private let inputMonitoringChecker: TrustChecker
+    private let accessibilityPrompter: TrustChecker
     private let clock: MacroClock
     private let lock = NSLock()
     private var tapPort: CFMachPort?
@@ -267,11 +273,15 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
     public init(
         clock: MacroClock = UptimeClock(),
         trustChecker: @escaping TrustChecker = { AXIsProcessTrusted() },
-        inputMonitoringChecker: @escaping TrustChecker = { CGPreflightListenEventAccess() }
+        inputMonitoringChecker: @escaping TrustChecker = { CGPreflightListenEventAccess() },
+        accessibilityPrompter: @escaping TrustChecker = {
+            AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        }
     ) {
         self.clock = clock
         self.trustChecker = trustChecker
         self.inputMonitoringChecker = inputMonitoringChecker
+        self.accessibilityPrompter = accessibilityPrompter
     }
 
     deinit {
@@ -284,6 +294,10 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
 
     public func isInputMonitoringTrusted() -> Bool {
         inputMonitoringChecker()
+    }
+
+    public func requestAccessibilityAccess() -> Bool {
+        accessibilityPrompter()
     }
 
     /// Updates the set of explicitly bound global shortcuts that `CGEventTap` may selectively swallow.

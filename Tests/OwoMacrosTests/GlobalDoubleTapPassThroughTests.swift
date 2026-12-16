@@ -102,11 +102,32 @@ private final class LockedSwallowSets: @unchecked Sendable {
 
 final class GlobalDoubleTapPassThroughTests: XCTestCase {
     private let doubleTapWindowMs = DEFAULT_DOUBLE_TAP_WINDOW_MS
+    private let startTestScript = "echo start"
+    private let stopTestScript = "echo stop"
+
+    private func makeUserDoubleTapBindings() -> [MacroBinding] {
+        [
+            MacroBinding(
+                id: "user_global_double",
+                name: "User Global Double",
+                enabled: true,
+                trigger: KeybindTrigger(scope: .global, key: "f16", modifiers: ["cmd"], gesture: .doubleTap),
+                action: .shellScript(startTestScript)
+            ),
+            MacroBinding(
+                id: "user_global_single",
+                name: "User Global Single",
+                enabled: true,
+                trigger: KeybindTrigger(scope: .global, key: "f16", modifiers: ["cmd"], gesture: .singleTap),
+                action: .shellScript(stopTestScript)
+            ),
+        ]
+    }
 
     private func makeDispatcher(executor: RepostSpyExecutor) -> MacroDispatcher {
         MacroDispatcher(
             clock: ManualClock(),
-            baseBindings: MacroDispatcher.defaultCompareWisprBindings(),
+            baseBindings: makeUserDoubleTapBindings(),
             sink: PassThroughSink(),
             actionExecutor: executor
         )
@@ -127,102 +148,89 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
         )
     }
 
-    func testSingleCommandOWithNoActiveRunRepostsExactlyOneCommandOAfterTheWindow() throws {
+    func testSingleTapWithPassThroughExitCodeRepostsExactlyOnceAfterWindow() throws {
         let executor = RepostSpyExecutor(shellResult: .success(MacroDispatcher.passThroughExitCode))
         let dispatcher = makeDispatcher(executor: executor)
 
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
+        try press(dispatcher, key: "f16", modifiers: ["cmd"], downMs: 0, upMs: 40)
         _ = try dispatcher.tick(atMs: 40 + doubleTapWindowMs)
         XCTAssertEqual(executor.shellCommandCount(), 0, "must wait the whole double-tap window")
         XCTAssertEqual(executor.repostedKeys(), [])
 
         _ = try dispatcher.tick(atMs: 40 + doubleTapWindowMs + 1)
         _ = try dispatcher.tick(atMs: 5_000)
-        XCTAssertEqual(executor.shellScripts(), [try stopScript()])
-        XCTAssertEqual(executor.repostedKeys(), ["cmd+o"])
+        XCTAssertEqual(executor.shellScripts(), [stopTestScript])
+        XCTAssertEqual(executor.repostedKeys(), ["cmd+f16"])
     }
 
-    func testSingleCommandOWithAnActiveRunStopsItAndRepostsNothing() throws {
+    func testSingleTapWithSuccessExitCodeConsumesKeyAndRepostsNothing() throws {
         let executor = RepostSpyExecutor(shellResult: .success(0))
         let dispatcher = makeDispatcher(executor: executor)
 
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
+        try press(dispatcher, key: "f16", modifiers: ["cmd"], downMs: 0, upMs: 40)
         _ = try dispatcher.tick(atMs: 5_000)
 
-        XCTAssertEqual(executor.shellScripts(), [try stopScript()])
+        XCTAssertEqual(executor.shellScripts(), [stopTestScript])
         XCTAssertEqual(executor.repostedKeys(), [])
     }
 
-    func testSingleCommandOWhoseCheckCannotLaunchRepostsExactlyOneCommandO() throws {
+    func testSingleTapWhoseScriptCannotLaunchRepostsExactlyOnce() throws {
         let executor = RepostSpyExecutor(shellResult: .failure(FakeLaunchError()))
         let dispatcher = makeDispatcher(executor: executor)
 
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
+        try press(dispatcher, key: "f16", modifiers: ["cmd"], downMs: 0, upMs: 40)
         _ = try dispatcher.tick(atMs: 5_000)
 
-        XCTAssertEqual(executor.repostedKeys(), ["cmd+o"])
+        XCTAssertEqual(executor.repostedKeys(), ["cmd+f16"])
     }
 
     func testGlobalSingleTapScriptFailingWithOtherExitCodesKeepsTheKey() throws {
         let executor = RepostSpyExecutor(shellResult: .success(1))
         let dispatcher = makeDispatcher(executor: executor)
 
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
+        try press(dispatcher, key: "f16", modifiers: ["cmd"], downMs: 0, upMs: 40)
         _ = try dispatcher.tick(atMs: 5_000)
 
         XCTAssertEqual(executor.shellCommandCount(), 1)
         XCTAssertEqual(executor.repostedKeys(), [], "only the pass-through exit code gives the key back")
     }
 
-    func testDoubleCommandORunsStartOnceEvenWhenItExitsWithThePassThroughCode() throws {
+    func testDoubleTapRunsDoubleActionOnceEvenWhenItExitsWithPassThroughCode() throws {
         let executor = RepostSpyExecutor(shellResult: .success(MacroDispatcher.passThroughExitCode))
         let dispatcher = makeDispatcher(executor: executor)
 
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 150, upMs: 190)
+        try press(dispatcher, key: "f16", modifiers: ["cmd"], downMs: 0, upMs: 40)
+        try press(dispatcher, key: "f16", modifiers: ["cmd"], downMs: 150, upMs: 190)
         _ = try dispatcher.tick(atMs: 5_000)
 
-        XCTAssertEqual(executor.shellScripts(), [try startScript()])
+        XCTAssertEqual(executor.shellScripts(), [startTestScript])
         XCTAssertEqual(executor.repostedKeys(), [])
     }
 
-    func testDoubleCommandORepostsNothingAndFiresTheActionOnce() throws {
-        let executor = RepostSpyExecutor()
-        let dispatcher = makeDispatcher(executor: executor)
-
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
-        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 150, upMs: 190)
-        _ = try dispatcher.tick(atMs: 5_000)
-
-        XCTAssertEqual(executor.repostedKeys(), [])
-        XCTAssertEqual(executor.shellCommandCount(), 1)
-    }
-
-    func testLongCommandOPressRepostsExactlyOneCommandO() throws {
+    func testLongHoldOnUnboundHoldRepostsExactlyOnce() throws {
         let executor = RepostSpyExecutor()
         let dispatcher = makeDispatcher(executor: executor)
 
         _ = try dispatcher.processInput(
-            UnifiedInputEvent(source: .globalHotkey, key: "o", modifiers: ["cmd"], phase: .down, timestampMs: 0)
+            UnifiedInputEvent(source: .globalHotkey, key: "f16", modifiers: ["cmd"], phase: .down, timestampMs: 0)
         )
         _ = try dispatcher.tick(atMs: DEFAULT_HOLD_THRESHOLD_MS)
-        XCTAssertEqual(executor.repostedKeys(), ["cmd+o"])
+        XCTAssertEqual(executor.repostedKeys(), ["cmd+f16"])
 
-        // Key repeat while held, then release: still one re-post.
         _ = try dispatcher.processInput(
-            UnifiedInputEvent(source: .globalHotkey, key: "o", modifiers: ["cmd"], phase: .down, timestampMs: 700)
+            UnifiedInputEvent(source: .globalHotkey, key: "f16", modifiers: ["cmd"], phase: .down, timestampMs: 700)
         )
         _ = try dispatcher.processInput(
-            UnifiedInputEvent(source: .globalHotkey, key: "o", modifiers: ["cmd"], phase: .up, timestampMs: 900)
+            UnifiedInputEvent(source: .globalHotkey, key: "f16", modifiers: ["cmd"], phase: .up, timestampMs: 900)
         )
         _ = try dispatcher.tick(atMs: 5_000)
-        XCTAssertEqual(executor.repostedKeys(), ["cmd+o"])
+        XCTAssertEqual(executor.repostedKeys(), ["cmd+f16"])
         XCTAssertEqual(executor.shellCommandCount(), 0)
     }
 
-    func testPauseStopsSwallowingSoCommandOReachesTheAppAtOnce() throws {
+    func testPauseStopsSwallowingImmediately() throws {
         let dispatcher = makeDispatcher(executor: RepostSpyExecutor())
-        let commandO = GlobalShortcutMatch(key: "o", modifiers: ["cmd"])
+        let shortcut = GlobalShortcutMatch(key: "f16", modifiers: ["cmd"])
         let pushedSets = LockedSwallowSets()
         dispatcher.onBindingsChanged = { [weak dispatcher] _ in
             pushedSets.append(dispatcher?.globalSwallowedShortcuts() ?? [])
@@ -232,8 +240,8 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
         XCTAssertEqual(dispatcher.globalSwallowedShortcuts(), [])
         dispatcher.setPaused(true)
         dispatcher.setPaused(false)
-        XCTAssertEqual(dispatcher.globalSwallowedShortcuts(), [commandO])
-        XCTAssertEqual(pushedSets.snapshot(), [[], [commandO]], "the tap hears each pause change once")
+        XCTAssertEqual(dispatcher.globalSwallowedShortcuts(), [shortcut])
+        XCTAssertEqual(pushedSets.snapshot(), [[], [shortcut]])
     }
 
     func testUnboundKeysAreNeverSwallowedOrReposted() throws {
@@ -242,218 +250,77 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
         let tap = CGEventTapHotkeySource(trustChecker: { false }, inputMonitoringChecker: { false })
         tap.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
 
-        XCTAssertTrue(tap.shouldSwallow(key: "o", modifiers: ["cmd"]))
-        XCTAssertFalse(tap.shouldSwallow(key: "o", modifiers: []), "plain o reaches the app at once")
-        XCTAssertFalse(tap.shouldSwallow(key: "o", modifiers: ["cmd", "shift"]))
+        XCTAssertTrue(tap.shouldSwallow(key: "f16", modifiers: ["cmd"]))
+        XCTAssertFalse(tap.shouldSwallow(key: "o", modifiers: ["cmd"]), "Cmd+O must NEVER be hijacked")
+        XCTAssertFalse(tap.shouldSwallow(key: "o", modifiers: []))
 
-        try press(dispatcher, key: "o", modifiers: [], downMs: 0, upMs: 40)
-        try press(dispatcher, key: "o", modifiers: ["cmd", "shift"], downMs: 100, upMs: 140)
+        try press(dispatcher, key: "o", modifiers: ["cmd"], downMs: 0, upMs: 40)
         _ = try dispatcher.tick(atMs: 5_000)
         XCTAssertEqual(executor.repostedKeys(), [])
     }
 
-    func testFirstRunSeedIncludesTheCompareWisprBindingButResetUwUDoesNot() throws {
-        let root = URL(fileURLWithPath: "/private/tmp/owo-compare-seed-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    // MARK: - Default Bindings & Migration Remove Global ⌘O Hijack (#36)
+
+    func testDefaultFirstRunBindingsNeverHijackCmdO() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/owo-no-cmdo-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
 
         let seeded = try vault.loadOrSeedDefaultBindings()
-        XCTAssertEqual(Array(seeded.suffix(2)), MacroDispatcher.defaultCompareWisprBindings())
-        XCTAssertFalse(MacroDispatcher.defaultWootingUwUBindings().contains { $0.id.hasPrefix("global_cmd_o_compare_wispr") })
+        XCTAssertEqual(seeded, MacroDispatcher.defaultWootingUwUBindings())
+        XCTAssertFalse(seeded.contains { $0.trigger?.scope == .global && $0.key == "o" && $0.modifiers.contains("cmd") })
 
-        let stopBinding = try XCTUnwrap(MacroDispatcher.defaultCompareWisprBindings().last)
-        XCTAssertEqual(stopBinding.id, "global_cmd_o_compare_wispr_stop")
-        XCTAssertEqual(stopBinding.trigger?.scope, .global)
-        XCTAssertEqual(stopBinding.key, "o")
-        XCTAssertEqual(stopBinding.modifiers, ["cmd"])
-        XCTAssertEqual(stopBinding.gesture, .singleTap)
+        let dispatcher = MacroDispatcher(clock: ManualClock(), baseBindings: seeded, sink: PassThroughSink())
+        XCTAssertTrue(dispatcher.globalSwallowedShortcuts().isEmpty, "default install swallows zero global shortcuts")
+    }
 
-        let binding = MacroDispatcher.defaultCompareWisprBinding()
-        XCTAssertEqual(binding.trigger?.scope, .global)
-        XCTAssertEqual(binding.key, "o")
-        XCTAssertEqual(binding.modifiers, ["cmd"])
-        XCTAssertEqual(binding.gesture, .doubleTap)
-        XCTAssertTrue(
-            binding.action.editableShellText?.contains("\(doubleTapWindowMs) ms") == true,
-            "the script describes the single-press delay"
+    func testSchemaTwoVaultMigrationStripsLegacyCmdOCompareHijackAndPreservesUserBindings() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/owo-strip-cmdo-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
+
+        let custom = MacroBinding(
+            id: "user-key",
+            name: "User Custom",
+            key: "f18",
+            gesture: .singleTap,
+            action: .observeOnly(label: "custom")
         )
-    }
+        let legacyStart = MacroBinding(
+            id: "global_cmd_o_compare_wispr",
+            name: "Compare Wispr start (⌘O ×2)",
+            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .doubleTap),
+            action: .shellScript("echo old")
+        )
+        let legacyStop = MacroBinding(
+            id: "global_cmd_o_compare_wispr_stop",
+            name: "Compare Wispr stop (⌘O)",
+            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .singleTap),
+            action: .shellScript("echo stop")
+        )
 
-    // MARK: - compare-wispr resolution
-
-    private func startScript() throws -> String {
-        try XCTUnwrap(MacroDispatcher.defaultCompareWisprBinding().action.editableShellText)
-    }
-
-    private func stopScript() throws -> String {
-        try XCTUnwrap(MacroDispatcher.defaultCompareWisprBindings().last?.action.editableShellText)
-    }
-
-    private func runCompareWisprScript(
-        _ script: String? = nil,
-        environment: [String: String]
-    ) throws -> (status: Int32, output: String) {
-        let script = try script ?? startScript()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-fc", script]
-        process.environment = environment
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
-    }
-
-    private func writeExecutable(_ url: URL, body: String) throws {
-        try "#!/bin/sh\n\(body)\n".write(to: url, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-    }
-
-    func testMissingCompareWisprShowsAClearNoticeAndExitsNonZero() throws {
-        let root = URL(fileURLWithPath: "/private/tmp/owo-compare-missing-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        let bin = root.appendingPathComponent("bin", isDirectory: true)
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        try writeExecutable(bin.appendingPathComponent("osascript"), body: "echo \"notice: $*\"")
-
-        let result = try runCompareWisprScript(environment: ["HOME": root.path, "PATH": "\(bin.path):/usr/bin:/bin"])
-
-        XCTAssertEqual(result.status, 1)
-        XCTAssertTrue(result.output.contains("notice:"), result.output)
-        XCTAssertTrue(result.output.contains("compare-wispr is not installed"), result.output)
-    }
-
-    func testConfiguredCompareWisprPathRunsStart() throws {
-        let root = URL(fileURLWithPath: "/private/tmp/owo-compare-found-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let fakeCompareWispr = root.appendingPathComponent("compare-wispr")
-        try writeExecutable(fakeCompareWispr, body: "echo \"ran $*\"")
-
-        let result = try runCompareWisprScript(environment: [
-            "HOME": root.path,
-            "PATH": "/usr/bin:/bin",
-            "OWO_COMPARE_WISPR": fakeCompareWispr.path,
-        ])
-
-        XCTAssertEqual(result.status, 0, result.output)
-        XCTAssertEqual(result.output, "ran start\n")
-    }
-
-    // MARK: - single ⌘O stop check
-
-    /// A fake compare-wispr whose `status` runs `statusBody`; every call is echoed.
-    private func makeStopCheckSandbox(prefix: String, statusBody: String) throws -> (root: URL, environment: [String: String]) {
-        let root = URL(fileURLWithPath: "/private/tmp/owo-compare-\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        let bin = root.appendingPathComponent("bin", isDirectory: true)
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        try writeExecutable(bin.appendingPathComponent("osascript"), body: "echo \"notice: $*\"")
-        try writeExecutable(bin.appendingPathComponent("logger"), body: "echo \"logged: $*\"")
-        let fakeCompareWispr = bin.appendingPathComponent("compare-wispr")
-        try writeExecutable(fakeCompareWispr, body: "echo \"ran $1\"\nif [ \"$1\" = status ]; then \(statusBody); fi")
-        // macOS checks a new executable on its first run (~150 ms), past the 100 ms status budget.
-        let warmUp = Process()
-        warmUp.executableURL = fakeCompareWispr
-        warmUp.arguments = ["warm-up"]
-        warmUp.standardOutput = FileHandle.nullDevice
-        try warmUp.run()
-        warmUp.waitUntilExit()
-        return (root, ["HOME": root.path, "PATH": "\(bin.path):/usr/bin:/bin"])
-    }
-
-    func testStopCheckWithAnActiveRunRunsStopAndKeepsTheKey() throws {
-        let sandbox = try makeStopCheckSandbox(prefix: "active", statusBody: "exit 0")
-        addTeardownBlock { try FileManager.default.removeItem(at: sandbox.root) }
-
-        let result = try runCompareWisprScript(try stopScript(), environment: sandbox.environment)
-
-        XCTAssertEqual(result.status, 0, result.output)
-        XCTAssertEqual(result.output, "ran stop\n", "status output is discarded")
-    }
-
-    func testStopCheckWithNoRunPassesTheKeyThroughQuietly() throws {
-        let sandbox = try makeStopCheckSandbox(prefix: "idle", statusBody: "exit 3")
-        addTeardownBlock { try FileManager.default.removeItem(at: sandbox.root) }
-
-        let result = try runCompareWisprScript(try stopScript(), environment: sandbox.environment)
-
-        XCTAssertEqual(result.status, MacroDispatcher.passThroughExitCode)
-        XCTAssertEqual(result.output, "")
-    }
-
-    func testStopCheckThatHangsPassesTheKeyThroughWithinTheBudget() throws {
-        let sandbox = try makeStopCheckSandbox(prefix: "hang", statusBody: "sleep 5; exit 0")
-        addTeardownBlock { try FileManager.default.removeItem(at: sandbox.root) }
-
-        let started = Date()
-        let result = try runCompareWisprScript(try stopScript(), environment: sandbox.environment)
-
-        XCTAssertLessThan(Date().timeIntervalSince(started), 1.0, "the status watchdog caps the wait")
-        XCTAssertEqual(result.status, MacroDispatcher.passThroughExitCode)
-        XCTAssertFalse(result.output.contains("ran stop"), result.output)
-        XCTAssertTrue(result.output.contains("logged:"), result.output)
-    }
-
-    func testStopCheckThatErrorsPassesTheKeyThroughAndLogsANotice() throws {
-        let sandbox = try makeStopCheckSandbox(prefix: "error", statusBody: "exit 2")
-        addTeardownBlock { try FileManager.default.removeItem(at: sandbox.root) }
-
-        let result = try runCompareWisprScript(try stopScript(), environment: sandbox.environment)
-
-        XCTAssertEqual(result.status, MacroDispatcher.passThroughExitCode)
-        XCTAssertFalse(result.output.contains("ran stop"), result.output)
-        XCTAssertTrue(result.output.contains("logged:"), result.output)
-    }
-
-    func testStopCheckWithoutCompareWisprPassesTheKeyThroughWithoutANotification() throws {
-        let sandbox = try makeStopCheckSandbox(prefix: "absent", statusBody: "exit 0")
-        addTeardownBlock { try FileManager.default.removeItem(at: sandbox.root) }
-        try FileManager.default.removeItem(at: sandbox.root.appendingPathComponent("bin/compare-wispr"))
-
-        let result = try runCompareWisprScript(try stopScript(), environment: sandbox.environment)
-
-        XCTAssertEqual(result.status, MacroDispatcher.passThroughExitCode)
-        XCTAssertFalse(result.output.contains("notice:"), "every ⌘O must not pop a notification")
-        XCTAssertTrue(result.output.contains("logged:"), result.output)
-    }
-
-    // MARK: - existing installs
-
-    private func writeVersionOneMacrosFile(_ vault: MacroVault, bindings: [MacroBinding]) throws {
-        try vault.saveBindings(bindings)
+        try vault.saveBindings([])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(MacroVaultDocument(schemaVersion: 1, bindings: bindings))
-        // Non-atomic write rewrites in place, so the vault's 0600 file keeps its mode.
-        try data.write(to: vault.macrosFileURL)
-    }
-
-    func testVersionOneMacrosFileGainsTheCompareBindingsOnceAndKeepsEverythingElse() throws {
-        let root = URL(fileURLWithPath: "/private/tmp/owo-compare-migrate-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
-        let custom = MacroBinding(id: "user-key", key: "f18", gesture: .singleTap, action: .observeOnly(label: "custom"))
-        let oldToggle = MacroBinding(
-            id: "global_cmd_o_compare_wispr",
-            name: "Compare Wispr (⌘O ×2)",
-            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .doubleTap),
-            action: .shellScript("exec compare-wispr toggle")
-        )
-        let userBindings = MacroDispatcher.defaultWootingUwUBindings() + [custom, oldToggle]
-        try writeVersionOneMacrosFile(vault, bindings: userBindings)
+        let v2Data = try encoder.encode(MacroVaultDocument(
+            schemaVersion: 2,
+            bindings: MacroDispatcher.defaultWootingUwUBindings() + [custom, legacyStart, legacyStop]
+        ))
+        try v2Data.write(to: vault.macrosFileURL)
 
         let migrated = try vault.loadOrSeedDefaultBindings()
+        let expected = MacroDispatcher.defaultWootingUwUBindings() + [custom]
+        XCTAssertEqual(migrated, expected)
+        XCTAssertFalse(migrated.contains { $0.id.hasPrefix("global_cmd_o_compare_wispr") })
 
-        let expected = MacroDispatcher.defaultWootingUwUBindings() + [custom] + MacroDispatcher.defaultCompareWisprBindings()
-        XCTAssertEqual(migrated.map(\.id), expected.map(\.id))
-        XCTAssertEqual(migrated, expected, "an old toggle binding becomes start")
-        XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), expected, "saved, and stable on the next load")
-
-        // A user who deletes the binding after the migration keeps it deleted.
-        try vault.saveBindings([custom])
-        XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), [custom])
+        // Once upgraded to schema 3, a user who explicitly creates a custom binding keeps it untouched.
+        let userExplicit = MacroBinding(
+            id: "global_cmd_o_compare_wispr",
+            name: "Explicit User Choice",
+            trigger: KeybindTrigger(scope: .global, key: "f17", modifiers: ["cmd"], gesture: .singleTap),
+            action: .observeOnly(label: "explicit")
+        )
+        try vault.saveBindings([custom, userExplicit])
+        XCTAssertEqual(try vault.loadOrSeedDefaultBindings(), [custom, userExplicit])
     }
 }

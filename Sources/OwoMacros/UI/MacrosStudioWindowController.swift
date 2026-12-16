@@ -137,6 +137,11 @@ public final class MacrosStudioViewModel {
     public private(set) var isSyncedToOwod: Bool
     public private(set) var accessibilityTrusted: Bool = false
     public private(set) var inputMonitoringTrusted: Bool = false
+    public private(set) var permissionsSnapshot: MacroPermissionsSnapshot = MacroPermissionsSnapshot.make(
+        accessibilityTrusted: false,
+        inputMonitoringStatus: .denied,
+        guiCapable: true
+    )
     public private(set) var lastKeyEventText: String = "Press any keypad or keyboard key…"
     public private(set) var lastFeedbackMessage: String?
     public private(set) var lastErrorMessage: String?
@@ -219,6 +224,40 @@ public final class MacrosStudioViewModel {
         isPaused ? "Resume Macros" : "Pause Macros"
     }
 
+    public var missingPermissions: [MacroPermissionItem] {
+        permissionsSnapshot.missingItems
+    }
+
+    public var showMissingPermissionBanner: Bool {
+        !missingPermissions.isEmpty
+    }
+
+    public var primaryMissingPermission: MacroPermissionItem? {
+        missingPermissions.first(where: { $0.id == MacroPermissionId.accessibility.rawValue })
+            ?? missingPermissions.first
+    }
+
+    public var accessibilityPermissionItem: MacroPermissionItem? {
+        permissionsSnapshot.item(for: .accessibility)
+    }
+
+    public var inputMonitoringPermissionItem: MacroPermissionItem? {
+        permissionsSnapshot.item(for: .inputMonitoring)
+    }
+
+    public var inputMonitoringRequiresRestart: Bool {
+        inputMonitoringPermissionItem?.requiresRestart ?? false
+    }
+
+    public var missingPermissionBannerSummary: String {
+        if let hid = inputMonitoringPermissionItem, hid.requiresRestart {
+            return "Input Monitoring granted — restart OwO Macros to activate USB keypads."
+        }
+        let labels = missingPermissions.map(\.label)
+        guard !labels.isEmpty else { return "" }
+        return "Permissions needed: \(labels.joined(separator: " & "))"
+    }
+
     public var vaultDisplayPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let path = vault.directoryURL.path
@@ -255,11 +294,30 @@ public final class MacrosStudioViewModel {
         if let devices = dispatcher.devicesProvider?() {
             connectedDevices = devices
         }
-        if let trust = dispatcher.trustStatusProvider?() {
-            accessibilityTrusted = trust.accessibility
-            inputMonitoringTrusted = trust.inputMonitoring
+        if let snapshot = dispatcher.permissionsSnapshotProvider?() {
+            applyPermissionsSnapshotOnly(snapshot)
+        } else if let trust = dispatcher.trustStatusProvider?() {
+            let hasDevice = bindings.contains { $0.enabled && $0.trigger?.scope == .device }
+            let snapshot = MacroPermissionsSnapshot.make(
+                accessibilityTrusted: trust.accessibility,
+                inputMonitoringStatus: trust.inputMonitoring ? .granted : .denied,
+                guiCapable: true,
+                inputMonitoringRequired: hasDevice
+            )
+            applyPermissionsSnapshotOnly(snapshot)
         }
         syncCaptureCompletionIfNeeded(notify: false)
+    }
+
+    private func applyPermissionsSnapshotOnly(_ snapshot: MacroPermissionsSnapshot) {
+        permissionsSnapshot = snapshot
+        accessibilityTrusted = snapshot.item(for: .accessibility)?.status == .granted
+        inputMonitoringTrusted = snapshot.item(for: .inputMonitoring)?.status == .granted
+    }
+
+    public func applyPermissions(_ snapshot: MacroPermissionsSnapshot) {
+        applyPermissionsSnapshotOnly(snapshot)
+        onDidChange?()
     }
 
     public func applyBindings(_ updated: [MacroBinding]) {
@@ -738,6 +796,61 @@ public final class MacrosStudioViewModel {
         onOpenSystemSettingsAction(pane)
     }
 
+    /// Requests, opens System Settings for, or rechecks a macOS TCC permission through the single
+    /// Tier 5 `macros.request_permission` owner action (`owod` when connected, local dispatcher when standalone).
+    @discardableResult
+    public func requestPermission(
+        _ permission: MacroPermissionId,
+        mode: MacroPermissionRequestMode = .auto
+    ) -> Bool {
+        submit(
+            "request_permission",
+            arguments: [
+                "permission": .string(permission.rawValue),
+                "mode": .string(mode.rawValue),
+            ]
+        ) { [self] result in
+            if let snapshot = dispatcher.permissionsSnapshotProvider?() {
+                applyPermissionsSnapshotOnly(snapshot)
+            } else if let statusRaw = result["status"]?.stringValue,
+                let status = MacroPermissionStatus(rawValue: statusRaw)
+            {
+                let watching = result["watching"]?.boolValue ?? false
+                let requiresRestart = result["requires_restart"]?.boolValue ?? false
+                let axTrusted = (permission == .accessibility) ? (status == .granted) : accessibilityTrusted
+                let hidStatus: MacroPermissionStatus = (permission == .inputMonitoring)
+                    ? status
+                    : (inputMonitoringPermissionItem?.status ?? (inputMonitoringTrusted ? .granted : .denied))
+                let hidRestart = (permission == .inputMonitoring) ? requiresRestart : inputMonitoringRequiresRestart
+                let snap = MacroPermissionsSnapshot.make(
+                    accessibilityTrusted: axTrusted,
+                    inputMonitoringStatus: hidStatus,
+                    guiCapable: true,
+                    inputMonitoringRequired: inputMonitoringPermissionItem?.required ?? true,
+                    inputMonitoringRequiresRestart: hidRestart,
+                    watchingAccessibility: (permission == .accessibility) ? watching : (accessibilityPermissionItem?.watching ?? false),
+                    watchingInputMonitoring: (permission == .inputMonitoring) ? watching : (inputMonitoringPermissionItem?.watching ?? false)
+                )
+                applyPermissionsSnapshotOnly(snap)
+            }
+
+            let actionTaken = result["action_taken"]?.stringValue ?? ""
+            if actionTaken == "settings_url_returned" {
+                let pane: MacrosSystemSettingsPane = (permission == .accessibility) ? .accessibility : .inputMonitoring
+                onOpenSystemSettingsAction(pane)
+            }
+            if result["requires_restart"]?.boolValue == true {
+                lastFeedbackMessage = "Restart OwO Macros for \(permission.label)"
+            } else if actionTaken == "already_granted" || actionTaken == "rearmed" {
+                lastFeedbackMessage = "\(permission.label) active"
+            } else if actionTaken == "opened_settings" || actionTaken == "settings_url_returned" {
+                lastFeedbackMessage = "Opened \(permission.label) Settings"
+            } else {
+                lastFeedbackMessage = "Requested \(permission.label)"
+            }
+        }
+    }
+
     public func revealVault() {
         onRevealVaultAction(vault.directoryURL)
     }
@@ -884,6 +997,8 @@ public final class MacrosStudioWindowController: NSObject {
     private var addSubmitButton: NSButton?
     private var addCancelButton: NSButton?
     private var lastKeyReadoutLabel: NSTextField?
+    private var permissionBannerView: NSView?
+    private var permissionBannerLabel: NSTextField?
 
     private var lastRenderedTab: MacrosPanelTab?
     private var lastContentSignature: Int = 0
@@ -900,6 +1015,8 @@ public final class MacrosStudioWindowController: NSObject {
     public var shellCwdFieldText: String { addShellCwdField?.stringValue ?? "" }
     public var primarySubmitButtonTitle: String { addSubmitButton?.title ?? "" }
     public var hasCancelEditButton: Bool { addCancelButton != nil }
+    public var hasMissingPermissionBanner: Bool { permissionBannerView != nil }
+    public var missingPermissionBannerText: String { permissionBannerLabel?.stringValue ?? "" }
 
     public init(
         viewModel: MacrosStudioViewModel,
@@ -1244,6 +1361,8 @@ public final class MacrosStudioWindowController: NSObject {
         h.combine(viewModel.config.seizeWootingUwU)
         h.combine(viewModel.accessibilityTrusted)
         h.combine(viewModel.inputMonitoringTrusted)
+        h.combine(viewModel.inputMonitoringRequiresRestart)
+        h.combine(viewModel.permissionsSnapshot.items.map { "\($0.id):\($0.status.rawValue):\($0.canPrompt):\($0.watching):\($0.requiresRestart)" })
         h.combine(viewModel.isSyncedToOwod)
         return h.finalize()
     }
@@ -1281,6 +1400,8 @@ public final class MacrosStudioWindowController: NSObject {
         addSubmitButton = nil
         addCancelButton = nil
         lastKeyReadoutLabel = nil
+        permissionBannerView = nil
+        permissionBannerLabel = nil
 
         switch viewModel.selectedTab {
         case .macros:
@@ -1317,16 +1438,80 @@ public final class MacrosStudioWindowController: NSObject {
 
         let isShellKind = (selectedKind == .shell)
         let addBarHeight: CGFloat = isShellKind ? 168 : 80
-        let listHeight = max(80, paneH - addBarHeight - 16)
+        let rowW = paneW - 28
+        var listTopY: CGFloat = 10
 
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 10, width: paneW, height: listHeight))
+        if viewModel.showMissingPermissionBanner, let primaryMissing = viewModel.primaryMissingPermission {
+            let bannerH: CGFloat = 42
+            let banner = FlippedMacrosView(frame: NSRect(x: 14, y: 10, width: rowW, height: bannerH))
+            banner.wantsLayer = true
+            banner.layer?.backgroundColor = theme.panel2.cgColor
+            banner.layer?.cornerRadius = radius
+            banner.layer?.borderWidth = borderW
+            banner.layer?.borderColor = theme.warn.cgColor
+
+            let dot = NSView(frame: NSRect(x: 10, y: 16, width: 9, height: 9))
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = isFun ? 0 : 4.5
+            dot.layer?.backgroundColor = theme.warn.cgColor
+            banner.addSubview(dot)
+
+            let showAllow = primaryMissing.canPrompt && !primaryMissing.requiresRestart
+            let buttonsWidth: CGFloat = showAllow ? 140 : 80
+            let bannerText = Self.makeLabel(frame: NSRect(x: 24, y: 12, width: max(80, rowW - buttonsWidth - 32), height: 18))
+            bannerText.stringValue = viewModel.missingPermissionBannerSummary
+            bannerText.font = Self.uiFont(size: 11, monospace: isFun, weight: .semibold)
+            bannerText.textColor = theme.text.nsColor
+            bannerText.lineBreakMode = .byTruncatingTail
+            banner.addSubview(bannerText)
+
+            if showAllow {
+                let allowBtn = Self.makeButton(title: "Allow", frame: NSRect(x: rowW - 134, y: 8, width: 54, height: 26))
+                allowBtn.identifier = NSUserInterfaceItemIdentifier(primaryMissing.id)
+                allowBtn.target = self
+                allowBtn.action = #selector(handleBannerAllowTap(_:))
+                Self.styleButton(
+                    allowBtn,
+                    fill: theme.accent.nsColor,
+                    border: theme.accent.nsColor,
+                    borderWidth: borderW,
+                    textColor: theme.accentInk.nsColor,
+                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .semibold),
+                    cornerRadius: radius
+                )
+                banner.addSubview(allowBtn)
+            }
+
+            let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: rowW - 74, y: 8, width: 66, height: 26))
+            settingsBtn.identifier = NSUserInterfaceItemIdentifier(primaryMissing.id)
+            settingsBtn.target = self
+            settingsBtn.action = #selector(handleBannerSettingsTap(_:))
+            Self.styleButton(
+                settingsBtn,
+                fill: theme.panel.nsColor,
+                border: theme.borderHi.nsColor,
+                borderWidth: borderW,
+                textColor: theme.text.nsColor,
+                font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                cornerRadius: radius
+            )
+            banner.addSubview(settingsBtn)
+
+            contentHostView.addSubview(banner)
+            self.permissionBannerView = banner
+            self.permissionBannerLabel = bannerText
+            listTopY = 10 + bannerH + 8
+        }
+
+        let listHeight = max(60, paneH - addBarHeight - listTopY - 8)
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: listTopY, width: paneW, height: listHeight))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
 
         let docView = FlippedMacrosView(frame: NSRect(x: 0, y: 0, width: paneW, height: 10))
-        let rowW = paneW - 28
         var y: CGFloat = 0
 
         if viewModel.bindings.isEmpty {
@@ -1730,18 +1915,26 @@ public final class MacrosStudioWindowController: NSObject {
             in: tccCard,
             y: 12,
             width: cardW,
-            title: "Accessibility (Global Hotkeys & Enter Keystroke)",
+            title: "Accessibility (Global Hotkeys & Keystrokes)",
+            permissionId: .accessibility,
+            item: viewModel.accessibilityPermissionItem,
             granted: viewModel.accessibilityTrusted,
-            action: #selector(handleOpenAccessibilitySettings(_:)),
+            allowAction: #selector(handleAllowAccessibility(_:)),
+            settingsAction: #selector(handleOpenAccessibilitySettings(_:)),
             theme: theme
         )
         addPermissionRow(
             in: tccCard,
             y: 50,
             width: cardW,
-            title: "Input Monitoring (USB HID / Wooting UwU)",
-            granted: viewModel.inputMonitoringTrusted,
-            action: #selector(handleOpenInputMonitoringSettings(_:)),
+            title: viewModel.inputMonitoringRequiresRestart
+                ? "Input Monitoring (Restart OwO Macros to apply)"
+                : "Input Monitoring (USB HID / Wooting UwU)",
+            permissionId: .inputMonitoring,
+            item: viewModel.inputMonitoringPermissionItem,
+            granted: viewModel.inputMonitoringTrusted && !viewModel.inputMonitoringRequiresRestart,
+            allowAction: #selector(handleAllowInputMonitoring(_:)),
+            settingsAction: #selector(handleOpenInputMonitoringSettings(_:)),
             theme: theme
         )
         contentHostView.addSubview(tccCard)
@@ -1769,36 +1962,74 @@ public final class MacrosStudioWindowController: NSObject {
         y: CGFloat,
         width: CGFloat,
         title: String,
+        permissionId: MacroPermissionId,
+        item: MacroPermissionItem?,
         granted: Bool,
-        action: Selector,
+        allowAction: Selector,
+        settingsAction: Selector,
         theme: MacrosBiomePalette
     ) {
         let isFun = theme.isFun
+        let requiresRestart = item?.requiresRestart ?? false
+        let canPrompt = !granted && !requiresRestart && (item?.canPrompt ?? (permissionId == .accessibility))
         let dot = NSView(frame: NSRect(x: 12, y: y + 9, width: 9, height: 9))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = isFun ? 0 : 4.5
         dot.layer?.backgroundColor = (granted ? theme.ok : theme.warn).cgColor
         card.addSubview(dot)
 
-        let label = Self.makeLabel(frame: NSRect(x: 28, y: y + 5, width: width - 166, height: 18))
+        let controlsWidth: CGFloat = canPrompt ? 148 : 112
+        let label = Self.makeLabel(frame: NSRect(x: 28, y: y + 5, width: max(80, width - controlsWidth - 36), height: 18))
         label.stringValue = title
         label.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .medium)
         label.textColor = theme.text.nsColor
+        label.lineBreakMode = .byTruncatingTail
         card.addSubview(label)
 
-        let btn = Self.makeButton(title: granted ? "Granted" : "System Settings", frame: NSRect(x: width - 128, y: y + 1, width: 116, height: 26))
-        btn.target = self
-        btn.action = action
-        Self.styleButton(
-            btn,
-            fill: theme.panel2.nsColor,
-            border: (granted ? theme.ok : theme.borderHi).nsColor,
-            borderWidth: CGFloat(theme.borderPx),
-            textColor: (granted ? theme.ok : theme.text).nsColor,
-            font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
-            cornerRadius: theme.controlCornerRadius
-        )
-        card.addSubview(btn)
+        if canPrompt {
+            let allowBtn = Self.makeButton(title: "Allow", frame: NSRect(x: width - 144, y: y + 1, width: 56, height: 26))
+            allowBtn.target = self
+            allowBtn.action = allowAction
+            Self.styleButton(
+                allowBtn,
+                fill: theme.accent.nsColor,
+                border: theme.accent.nsColor,
+                borderWidth: CGFloat(theme.borderPx),
+                textColor: theme.accentInk.nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
+                cornerRadius: theme.controlCornerRadius
+            )
+            card.addSubview(allowBtn)
+
+            let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: width - 82, y: y + 1, width: 70, height: 26))
+            settingsBtn.target = self
+            settingsBtn.action = settingsAction
+            Self.styleButton(
+                settingsBtn,
+                fill: theme.panel2.nsColor,
+                border: theme.borderHi.nsColor,
+                borderWidth: CGFloat(theme.borderPx),
+                textColor: theme.text.nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                cornerRadius: theme.controlCornerRadius
+            )
+            card.addSubview(settingsBtn)
+        } else {
+            let titleText = granted ? "Granted" : (requiresRestart ? "Restart" : "Settings")
+            let btn = Self.makeButton(title: titleText, frame: NSRect(x: width - 104, y: y + 1, width: 92, height: 26))
+            btn.target = self
+            btn.action = settingsAction
+            Self.styleButton(
+                btn,
+                fill: theme.panel2.nsColor,
+                border: (granted ? theme.ok : theme.borderHi).nsColor,
+                borderWidth: CGFloat(theme.borderPx),
+                textColor: (granted ? theme.ok : theme.text).nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                cornerRadius: theme.controlCornerRadius
+            )
+            card.addSubview(btn)
+        }
     }
 
     // MARK: - Tab 3: Settings
@@ -2039,12 +2270,30 @@ public final class MacrosStudioWindowController: NSObject {
         _ = viewModel.resetWootingUwUDefaults()
     }
 
+    @objc private func handleBannerAllowTap(_ sender: NSButton) {
+        let perm = sender.identifier.flatMap { MacroPermissionId(rawValue: $0.rawValue) } ?? .accessibility
+        _ = viewModel.requestPermission(perm, mode: .auto)
+    }
+
+    @objc private func handleBannerSettingsTap(_ sender: NSButton) {
+        let perm = sender.identifier.flatMap { MacroPermissionId(rawValue: $0.rawValue) } ?? .accessibility
+        _ = viewModel.requestPermission(perm, mode: .openSettings)
+    }
+
+    @objc private func handleAllowAccessibility(_ sender: Any?) {
+        _ = viewModel.requestPermission(.accessibility, mode: .auto)
+    }
+
     @objc private func handleOpenAccessibilitySettings(_ sender: Any?) {
-        viewModel.openSystemSettings(pane: .accessibility)
+        _ = viewModel.requestPermission(.accessibility, mode: .openSettings)
+    }
+
+    @objc private func handleAllowInputMonitoring(_ sender: Any?) {
+        _ = viewModel.requestPermission(.inputMonitoring, mode: .auto)
     }
 
     @objc private func handleOpenInputMonitoringSettings(_ sender: Any?) {
-        viewModel.openSystemSettings(pane: .inputMonitoring)
+        _ = viewModel.requestPermission(.inputMonitoring, mode: .openSettings)
     }
 
     @objc private func handleTimingSliderChanged(_ sender: NSSlider) {

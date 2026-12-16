@@ -126,10 +126,16 @@ public final class MacroDispatcher: @unchecked Sendable {
     public typealias PanelOpenTabHook = @Sendable (String?) -> Bool
     public typealias DevicesProvider = @Sendable () -> [HidDeviceInfo]
     public typealias TrustStatusProvider = @Sendable () -> (accessibility: Bool, inputMonitoring: Bool)
+    public typealias PermissionsSnapshotProvider = @Sendable () -> MacroPermissionsSnapshot
+    public typealias PermissionRequestHandler = @Sendable (MacroPermissionId, MacroPermissionRequestMode) throws -> MacroPermissionRequestResult
+    public typealias PermissionRequiredHandler = @Sendable (MacroPermissionId) -> Void
     public typealias BindingsChangedHandler = @Sendable ([MacroBinding]) -> Void
 
     public static let canonicalServiceId = "macros"
     public static let macroFiredLogMessage = "macro.fired"
+    /// Retry TTL for `sendKeystroke` / `autoPaste` actions queued when Accessibility is denied (`15 s`).
+    public static let pendingPermissionActionTTLMs: UInt64 = 15_000
+    private static let maxPendingPermissionActions = 16
 
     public let serviceId: String
     public let clock: MacroClock
@@ -144,6 +150,11 @@ public final class MacroDispatcher: @unchecked Sendable {
     private typealias PendingAsyncAction = (
         binding: MacroBinding, action: MacroAction, passThroughShortcut: GlobalShortcutMatch?
     )
+    private struct PendingPermissionRetry {
+        let binding: MacroBinding
+        let action: MacroAction
+        let expiresAtMs: UInt64
+    }
     private let onCaptured: KeybindCaptureController.CaptureHandler?
     private let vault: MacroVault?
     private let onDispatchError: DispatchErrorHandler?
@@ -160,6 +171,10 @@ public final class MacroDispatcher: @unchecked Sendable {
     private var _onPanelClose: PanelHook?
     private var _devicesProvider: DevicesProvider?
     private var _trustStatusProvider: TrustStatusProvider?
+    private var _permissionsSnapshotProvider: PermissionsSnapshotProvider?
+    private var _onRequestPermission: PermissionRequestHandler?
+    private var _onPermissionRequired: PermissionRequiredHandler?
+    private var _pendingPermissionRetries: [PendingPermissionRetry] = []
     private var _onBindingsChanged: BindingsChangedHandler?
     private var _bindingsObservers: [UUID: BindingsChangedHandler] = [:]
 
@@ -216,6 +231,27 @@ public final class MacroDispatcher: @unchecked Sendable {
     public var trustStatusProvider: TrustStatusProvider? {
         get { lock.lock(); defer { lock.unlock() }; return _trustStatusProvider }
         set { lock.lock(); _trustStatusProvider = newValue; lock.unlock() }
+    }
+
+    public var permissionsSnapshotProvider: PermissionsSnapshotProvider? {
+        get { lock.lock(); defer { lock.unlock() }; return _permissionsSnapshotProvider }
+        set { lock.lock(); _permissionsSnapshotProvider = newValue; lock.unlock() }
+    }
+
+    public var onRequestPermission: PermissionRequestHandler? {
+        get { lock.lock(); defer { lock.unlock() }; return _onRequestPermission }
+        set { lock.lock(); _onRequestPermission = newValue; lock.unlock() }
+    }
+
+    public var onPermissionRequired: PermissionRequiredHandler? {
+        get { lock.lock(); defer { lock.unlock() }; return _onPermissionRequired }
+        set { lock.lock(); _onPermissionRequired = newValue; lock.unlock() }
+    }
+
+    public var pendingPermissionRetryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pendingPermissionRetries.count
     }
 
     public var onBindingsChanged: BindingsChangedHandler? {
@@ -573,79 +609,10 @@ public final class MacroDispatcher: @unchecked Sendable {
         ]
     }
 
-    /// Bindings written to `macros.json` on first run: the UwU preset plus the global ⌘O compare bindings.
+    /// Bindings written to `macros.json` on first run: only device-scoped Wooting UwU defaults
+    /// (zero global shortcut hijacks such as ⌘O).
     public static func defaultFirstRunBindings() -> [MacroBinding] {
-        defaultWootingUwUBindings() + defaultCompareWisprBindings()
-    }
-
-    /// ⌘O ×2 starts a Speak-vs-Wispr compare run; a single ⌘O stops it (OwO-Workshop/owo-speak#43).
-    public static func defaultCompareWisprBindings() -> [MacroBinding] {
-        [defaultCompareWisprBinding(), defaultCompareWisprStopBinding()]
-    }
-
-    /// Finds compare-wispr in $OWO_COMPARE_WISPR, then PATH, then the OwO Speak app, into `$compare_wispr`.
-    private static let compareWisprLookupScript = """
-        compare_wispr="${OWO_COMPARE_WISPR:-$(command -v compare-wispr)}"
-        for speak_app in "/Applications/OwO Speak.app" "$HOME/Applications/OwO Speak.app"; do
-          [ -f "$compare_wispr" ] && [ -x "$compare_wispr" ] && break
-          compare_wispr="$speak_app/Contents/Resources/scripts/compare-wispr"
-        done
-        """
-
-    /// Global ⌘O double tap runs `compare-wispr start`.
-    public static func defaultCompareWisprBinding() -> MacroBinding {
-        let script = """
-            # Double-tap ⌘O to start a Speak-vs-Wispr compare run. A single ⌘O stops it.
-            # A single ⌘O with no run reaches the focused app, \(DEFAULT_DOUBLE_TAP_WINDOW_MS) ms late (the double-tap window).
-            \(compareWisprLookupScript)
-            if [ ! -f "$compare_wispr" ] || [ ! -x "$compare_wispr" ]; then
-              osascript -e 'display notification "Install OwO Speak with compare-wispr, or set OWO_COMPARE_WISPR to its path." with title "compare-wispr is not installed"'
-              exit 1
-            fi
-            # Detached: the action queue is serial, and start can take seconds.
-            ( "$compare_wispr" start || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr start failed"' ) &!
-            """
-        return MacroBinding(
-            id: "global_cmd_o_compare_wispr",
-            name: "Compare Wispr start (⌘O ×2)",
-            enabled: true,
-            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .doubleTap),
-            action: .shellScript(script)
-        )
-    }
-
-    /// Global single ⌘O stops an active compare run, or exits `passThroughExitCode` so ⌘O reaches the focused app.
-    public static func defaultCompareWisprStopBinding() -> MacroBinding {
-        let script = """
-            # Single ⌘O: stop the active compare run. With no run, exit \(passThroughExitCode) and ⌘O reaches the focused app.
-            \(compareWisprLookupScript)
-            if [ ! -f "$compare_wispr" ] || [ ! -x "$compare_wispr" ]; then
-              logger -t owo-macros "compare-wispr is not installed; passing ⌘O through"
-              exit \(passThroughExitCode)
-            fi
-            # status reads one state file: 0 = run active, 3 = no run. Give it 100 ms, then let ⌘O through.
-            "$compare_wispr" status >/dev/null 2>&1 &
-            status_pid=$!
-            ( sleep 0.1; kill $status_pid 2>/dev/null ) >/dev/null 2>&1 &
-            watchdog_pid=$!
-            wait $status_pid
-            status_exit=$?
-            kill $watchdog_pid 2>/dev/null
-            if [ $status_exit -ne 0 ]; then
-              [ $status_exit -eq 3 ] || logger -t owo-macros "compare-wispr status failed or timed out (exit $status_exit); passing ⌘O through"
-              exit \(passThroughExitCode)
-            fi
-            # Detached: the action queue is serial, and stop can take minutes while it saves.
-            ( "$compare_wispr" stop || osascript -e 'display notification "See the compare-wispr log." with title "compare-wispr stop failed"' ) &!
-            exit 0
-            """
-        return MacroBinding(
-            id: "global_cmd_o_compare_wispr_stop",
-            name: "Compare Wispr stop (⌘O)",
-            enabled: true,
-            trigger: KeybindTrigger(scope: .global, key: "o", modifiers: ["cmd"], gesture: .singleTap),
-            action: .shellScript(script)
-        )
+        defaultWootingUwUBindings()
     }
 
     /// Default hardware `K1`/`K2`/`K3` macro bindings routed over `owod` `service.call`.
@@ -1155,6 +1122,56 @@ public final class MacroDispatcher: @unchecked Sendable {
                     requiresApproval: false,
                     idempotent: true
                 ),
+                CommandSpec(
+                    name: "macros.request_permission",
+                    description: "Prompt, open System Settings for, or recheck macOS Accessibility or Input Monitoring TCC permissions.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("permission")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "permission": .object([
+                                "type": .string("string"),
+                                "enum": .array([.string("accessibility"), .string("input_monitoring")]),
+                            ]),
+                            "mode": .object([
+                                "type": .string("string"),
+                                "enum": .array([
+                                    .string("auto"),
+                                    .string("prompt"),
+                                    .string("open_settings"),
+                                    .string("recheck"),
+                                ]),
+                            ]),
+                        ]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([
+                            .string("permission"),
+                            .string("status"),
+                            .string("action_taken"),
+                            .string("watching"),
+                            .string("requires_restart"),
+                            .string("settings_url"),
+                        ]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "permission": .object(["type": .string("string")]),
+                            "status": .object([
+                                "type": .string("string"),
+                                "enum": .array([.string("granted"), .string("denied"), .string("not_determined")]),
+                            ]),
+                            "action_taken": .object(["type": .string("string")]),
+                            "watching": .object(["type": .string("boolean")]),
+                            "requires_restart": .object(["type": .string("boolean")]),
+                            "settings_url": .object(["type": .string("string")]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
             ],
             events: [
                 EventSpec(
@@ -1282,6 +1299,16 @@ public final class MacroDispatcher: @unchecked Sendable {
             let timeoutMs = arguments["timeout_ms"]?.uintValue ?? KeybindCaptureController.defaultTimeoutMs
             let boundedTimeout = max(500, min(60_000, timeoutMs))
             let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout, onCaptured: onCaptured)
+            if let requiredHandler = onPermissionRequired {
+                let trust = trustStatusProvider?()
+                if let trust {
+                    if !trust.accessibility {
+                        requiredHandler(.accessibility)
+                    } else if !trust.inputMonitoring {
+                        requiredHandler(.inputMonitoring)
+                    }
+                }
+            }
             var out: [String: JSONValue] = ["active": .bool(status.active)]
             if let started = status.startedAtMs {
                 out["started_at_ms"] = .int(Int64(clamping: started))
@@ -1314,6 +1341,47 @@ public final class MacroDispatcher: @unchecked Sendable {
         case "panel_close":
             let closed = onPanelClose?() ?? false
             return ["closed": .bool(closed)]
+
+        case "request_permission":
+            guard let rawPerm = arguments["permission"]?.stringValue,
+                let permission = MacroPermissionId(rawValue: rawPerm)
+            else {
+                throw OwoCtlError.invalidParams(
+                    "macros.request_permission requires 'permission' in ['accessibility', 'input_monitoring']"
+                )
+            }
+            let mode: MacroPermissionRequestMode
+            if let rawMode = arguments["mode"]?.stringValue {
+                guard let parsed = MacroPermissionRequestMode(rawValue: rawMode) else {
+                    throw OwoCtlError.invalidParams(
+                        "macros.request_permission 'mode' must be one of auto|prompt|open_settings|recheck"
+                    )
+                }
+                mode = parsed
+            } else if arguments["mode"] != nil && arguments["mode"] != .null {
+                throw OwoCtlError.invalidParams("macros.request_permission 'mode' must be a string")
+            } else {
+                mode = .auto
+            }
+            let result: MacroPermissionRequestResult
+            if let handler = onRequestPermission {
+                result = try handler(permission, mode)
+            } else {
+                let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
+                let granted = (permission == .accessibility) ? trust.accessibility : trust.inputMonitoring
+                result = MacroPermissionRequestResult(
+                    permission: permission.rawValue,
+                    status: granted ? .granted : .denied,
+                    actionTaken: granted ? "already_granted" : (mode == .recheck ? "rechecked" : "settings_url_returned"),
+                    watching: false,
+                    requiresRestart: false,
+                    settingsUrl: permission.settingsURL
+                )
+            }
+            if result.status == .granted {
+                retryPendingPermissionActionsIfTrusted()
+            }
+            return try encodeToJSONObject(result)
 
         default:
             throw OwoCtlError.remoteError(
@@ -1566,12 +1634,53 @@ public final class MacroDispatcher: @unchecked Sendable {
         captureController.tick(nowMs: nowMs)
         _ = layerManager.expireLeases(nowMs: nowMs)
         let resolved = gestureEngine.tick(nowMs: nowMs)
+        let pendingRetries = drainReadyPermissionRetriesLocked(nowMs: nowMs)
+        if !pendingRetries.isEmpty {
+            pendingAsyncActions.append(contentsOf: pendingRetries)
+        }
         return try dispatchResolvedLocked(
             resolved,
             callStack: callStack,
             errors: &dispatchErrors,
             asyncActions: &pendingAsyncActions
         )
+    }
+
+    /// Replays unexpired `sendKeystroke` / `autoPaste` actions queued on `accessibilityPermissionDenied`
+    /// as soon as Accessibility becomes trusted.
+    public func retryPendingPermissionActionsIfTrusted(atMs: UInt64? = nil) {
+        let nowMs = atMs ?? clock.nowMs()
+        lock.lock()
+        let ready = drainReadyPermissionRetriesLocked(nowMs: nowMs)
+        lock.unlock()
+        if !ready.isEmpty {
+            executeAsyncActions(ready)
+        }
+    }
+
+    private func enqueuePermissionRetry(binding: MacroBinding, action: MacroAction) {
+        let nowMs = clock.nowMs()
+        let (expires, overflow) = nowMs.addingReportingOverflow(Self.pendingPermissionActionTTLMs)
+        let expiresAtMs = overflow ? UInt64.max : expires
+        lock.lock()
+        _pendingPermissionRetries.removeAll { $0.expiresAtMs <= nowMs }
+        if _pendingPermissionRetries.count >= Self.maxPendingPermissionActions {
+            _pendingPermissionRetries.removeFirst()
+        }
+        _pendingPermissionRetries.append(PendingPermissionRetry(binding: binding, action: action, expiresAtMs: expiresAtMs))
+        let requiredHandler = _onPermissionRequired
+        lock.unlock()
+        requiredHandler?(.accessibility)
+    }
+
+    private func drainReadyPermissionRetriesLocked(nowMs: UInt64) -> [PendingAsyncAction] {
+        guard !_pendingPermissionRetries.isEmpty else { return [] }
+        _pendingPermissionRetries.removeAll { $0.expiresAtMs <= nowMs }
+        guard !_pendingPermissionRetries.isEmpty else { return [] }
+        guard _trustStatusProvider?().accessibility == true else { return [] }
+        let items = _pendingPermissionRetries
+        _pendingPermissionRetries.removeAll(keepingCapacity: true)
+        return items.map { ($0.binding, $0.action, nil) }
     }
 
     // MARK: - Loop Guardrail #2: Self-Log Suppression
@@ -1795,14 +1904,20 @@ public final class MacroDispatcher: @unchecked Sendable {
                     }
                 }
             case .clipboardText(let text, let autoPaste):
-                actionExecutor.executeClipboardText(text: text, autoPaste: autoPaste) { result in
+                actionExecutor.executeClipboardText(text: text, autoPaste: autoPaste) { [weak self] result in
                     if case .failure(let err) = result {
+                        if autoPaste, let hkErr = err as? GlobalHotkeyError, hkErr == .accessibilityPermissionDenied {
+                            self?.enqueuePermissionRetry(binding: binding, action: action)
+                        }
                         errHandler?(binding, err)
                     }
                 }
             case .sendKeystroke(let key, let modifiers):
-                actionExecutor.executeKeystroke(key: key, modifiers: modifiers) { result in
+                actionExecutor.executeKeystroke(key: key, modifiers: modifiers) { [weak self] result in
                     if case .failure(let err) = result {
+                        if let hkErr = err as? GlobalHotkeyError, hkErr == .accessibilityPermissionDenied {
+                            self?.enqueuePermissionRetry(binding: binding, action: action)
+                        }
                         errHandler?(binding, err)
                     }
                 }
