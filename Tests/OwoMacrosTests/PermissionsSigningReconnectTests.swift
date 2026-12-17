@@ -1065,7 +1065,38 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(reportOk["input_monitoring_status"], .string("granted"))
     }
 
-    // MARK: - 6. bundle-app.sh Unified Signing Contract & Info.plist NSHighResolutionCapable
+    // MARK: - 6. bundle-app.sh Unified Signing Contract & Info.plist Metadata
+
+    func testPackagingInfoPlistHasNonEmptyMicrophoneUsageDescription() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistURL = repoRoot.appendingPathComponent("Packaging/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try XCTUnwrap(
+            try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+        )
+        let usageDescription = try XCTUnwrap(
+            plist["NSMicrophoneUsageDescription"] as? String,
+            "Packaging/Info.plist must declare NSMicrophoneUsageDescription so macOS TCC prompts instead of aborting mic-recording shell macros"
+        )
+        XCTAssertFalse(
+            usageDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "NSMicrophoneUsageDescription must not be empty"
+        )
+
+        let entitlementsURL = repoRoot.appendingPathComponent("Packaging/OwOMacros.entitlements")
+        let entitlementsData = try Data(contentsOf: entitlementsURL)
+        let entitlements = try XCTUnwrap(
+            try PropertyListSerialization.propertyList(from: entitlementsData, format: nil) as? [String: Any]
+        )
+        XCTAssertEqual(
+            entitlements["com.apple.security.device.audio-input"] as? Bool,
+            true,
+            "Packaging/OwOMacros.entitlements must enable com.apple.security.device.audio-input for Hardened Runtime TCC microphone prompts"
+        )
+    }
 
     func testBundleAppScriptEnforcesSignOrderCanonicalIdUnifiedDRAndNoSignMode() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
@@ -1095,7 +1126,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             return (p.terminationStatus, out)
         }
 
-        // 1. --no-sign builds valid bundle with NSHighResolutionCapable = true and canonical CFBundleIdentifier.
+        // 1. --no-sign builds valid bundle with NSHighResolutionCapable = true, NSMicrophoneUsageDescription, and canonical CFBundleIdentifier.
         let (noSignRc, noSignOut) = try runBundle(
             args: ["--no-sign", fakeBin.path, tmpRoot.path],
             env: ["PATH": "/usr/bin:/bin"]
@@ -1109,6 +1140,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(plist["CFBundleIdentifier"] as? String, "dev.owo.macrosd")
         XCTAssertEqual(plist["NSHighResolutionCapable"] as? Bool, true)
+        XCTAssertFalse(
+            ((plist["NSMicrophoneUsageDescription"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+        )
 
         // 2. Developer ID dry-run: --sign strictly precedes --options runtime, includes --timestamp, -i dev.owo.macrosd, unified Dev<->Prod DR.
         let (devIdRc, devIdOut) = try runBundle(
@@ -1124,6 +1160,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let runtimeRange = try XCTUnwrap(devIdOut.range(of: "[--options] [runtime]"))
         XCTAssertLessThan(signRange.lowerBound, runtimeRange.lowerBound, "--sign MUST come before --options runtime")
         XCTAssertTrue(devIdOut.contains("[--timestamp]"), devIdOut)
+        XCTAssertTrue(devIdOut.contains("[--entitlements] [\(repoRoot.appendingPathComponent("Packaging/OwOMacros.entitlements").path)]"), devIdOut)
         XCTAssertTrue(devIdOut.contains("[-i] [dev.owo.macrosd]"), devIdOut)
         XCTAssertTrue(devIdOut.contains("certificate leaf[subject.OU] = \"TEAM123456\""), devIdOut)
         XCTAssertTrue(devIdOut.contains("1.2.840.113635.100.6.2.6") && devIdOut.contains("1.2.840.113635.100.6.1.13"), devIdOut)
@@ -1140,6 +1177,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(appleDevRc, 0, appleDevOut)
         XCTAssertTrue(appleDevOut.contains("[--timestamp=none]"), appleDevOut)
+        XCTAssertTrue(appleDevOut.contains("[--entitlements] [\(repoRoot.appendingPathComponent("Packaging/OwOMacros.entitlements").path)]"), appleDevOut)
         XCTAssertTrue(appleDevOut.contains("[-i] [dev.owo.macrosd]"), appleDevOut)
         XCTAssertTrue(appleDevOut.contains("1.2.840.113635.100.6.2.6") && appleDevOut.contains("1.2.840.113635.100.6.2.1"), appleDevOut)
 

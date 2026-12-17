@@ -28,5 +28,7 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OwO Macros runs user-configured shell macros (such as compare-wispr audio recording) that access the microphone.</string>
 </dict>
 </plist>

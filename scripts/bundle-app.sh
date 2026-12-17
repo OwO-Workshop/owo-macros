@@ -213,6 +213,23 @@ if [ "$HIGH_RES_KEY" != "true" ]; then
   echo "ERROR: expected NSHighResolutionCapable=true, got '$HIGH_RES_KEY'" >&2
   exit 1
 fi
+MIC_USAGE_KEY="$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+if [ -z "$(printf '%s' "$MIC_USAGE_KEY" | tr -d '[:space:]')" ]; then
+  echo "ERROR: Packaging/Info.plist must declare a non-empty NSMicrophoneUsageDescription so macOS TCC prompts instead of aborting mic-recording shell macros" >&2
+  exit 1
+fi
+
+ENTITLEMENTS_FILE="$ROOT_DIR/Packaging/OwOMacros.entitlements"
+if [ ! -s "$ENTITLEMENTS_FILE" ]; then
+  echo "ERROR: Hardened Runtime entitlements missing at $ENTITLEMENTS_FILE (required for com.apple.security.device.audio-input so macOS TCC prompts instead of silently denying mic access)" >&2
+  exit 1
+fi
+plutil -lint "$ENTITLEMENTS_FILE"
+AUDIO_INPUT_ENTITLEMENT="$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input" "$ENTITLEMENTS_FILE" 2>/dev/null || true)"
+if [ "$AUDIO_INPUT_ENTITLEMENT" != "true" ]; then
+  echo "ERROR: $ENTITLEMENTS_FILE must set com.apple.security.device.audio-input=true (Hardened Runtime silently denies kTCCServiceMicrophone without it), got '$AUDIO_INPUT_ENTITLEMENT'" >&2
+  exit 1
+fi
 
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 
@@ -243,7 +260,7 @@ if [ "$NO_SIGN" -eq 0 ]; then
       CODESIGN_ARGS+=(--timestamp=none)
       ;;
   esac
-  CODESIGN_ARGS+=(-i "$CANONICAL_BUNDLE_ID" -r="$DESIGNATED_REQ" "$BUNDLE_DIR")
+  CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS_FILE" -i "$CANONICAL_BUNDLE_ID" -r="$DESIGNATED_REQ" "$BUNDLE_DIR")
 
   if [ "$DRY_RUN_SIGN" -eq 1 ]; then
     printf 'DRY_RUN_CODESIGN:'
