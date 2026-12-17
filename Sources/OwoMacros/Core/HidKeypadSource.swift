@@ -91,6 +91,8 @@ public enum HidKeypadError: Error, Sendable, Equatable, CustomStringConvertible 
 /// deterministically without physical USB hardware or Input Monitoring TCC permissions.
 public protocol HidKeypadSource: AnyObject, Sendable {
     func isInputMonitoringTrusted() -> Bool
+    func inputMonitoringAccessStatus() -> MacroPermissionStatus
+    func requestInputMonitoringAccess() -> Bool
     func connectedDevices() -> [HidDeviceInfo]
     func setSeizeWootingUwU(_ seize: Bool)
     func start(
@@ -100,10 +102,22 @@ public protocol HidKeypadSource: AnyObject, Sendable {
     func stop()
 }
 
+public extension HidKeypadSource {
+    func inputMonitoringAccessStatus() -> MacroPermissionStatus {
+        isInputMonitoringTrusted() ? .granted : .denied
+    }
+
+    func requestInputMonitoringAccess() -> Bool {
+        isInputMonitoringTrusted()
+    }
+}
+
 /// Production macOS `IOHIDManager` keypad listener with automatic Wooting UwU (`0x31E3`) recognition,
 /// hotplug tracking, optional exclusive seize (`kIOHIDOptionsTypeSeizeDevice`), and clean TCC fallback.
 public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendable {
     public typealias TrustChecker = @Sendable () -> Bool
+    public typealias AccessStatusChecker = @Sendable () -> MacroPermissionStatus
+    public typealias AccessRequester = @Sendable () -> Bool
 
     private final class CallbackBox: @unchecked Sendable {
         let clock: MacroClock
@@ -250,23 +264,47 @@ public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendabl
     }
 
     private let clock: MacroClock
-    private let trustChecker: TrustChecker
+    private let accessStatusChecker: AccessStatusChecker
+    private let accessRequester: AccessRequester
     private let lock = NSLock()
     private var seizeWootingUwU: Bool
     private var manager: IOHIDManager?
     private var activeRunLoop: CFRunLoop?
     private var retainedBox: Unmanaged<CallbackBox>?
 
+    public static func defaultInputMonitoringAccessStatus() -> MacroPermissionStatus {
+        switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
+        case kIOHIDAccessTypeGranted: return .granted
+        case kIOHIDAccessTypeUnknown: return .notDetermined
+        default: return .denied
+        }
+    }
+
     public init(
         clock: MacroClock = UptimeClock(),
         seizeWootingUwU: Bool = false,
-        trustChecker: @escaping TrustChecker = {
-            IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        accessStatusChecker: @escaping AccessStatusChecker = IOHIDManagerKeypadSource.defaultInputMonitoringAccessStatus,
+        accessRequester: @escaping AccessRequester = {
+            IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         }
     ) {
         self.clock = clock
         self.seizeWootingUwU = seizeWootingUwU
-        self.trustChecker = trustChecker
+        self.accessStatusChecker = accessStatusChecker
+        self.accessRequester = accessRequester
+    }
+
+    public convenience init(
+        clock: MacroClock = UptimeClock(),
+        seizeWootingUwU: Bool = false,
+        trustChecker: @escaping TrustChecker
+    ) {
+        self.init(
+            clock: clock,
+            seizeWootingUwU: seizeWootingUwU,
+            accessStatusChecker: { trustChecker() ? .granted : .denied },
+            accessRequester: trustChecker
+        )
     }
 
     deinit {
@@ -274,7 +312,15 @@ public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendabl
     }
 
     public func isInputMonitoringTrusted() -> Bool {
-        trustChecker()
+        accessStatusChecker() == .granted
+    }
+
+    public func inputMonitoringAccessStatus() -> MacroPermissionStatus {
+        accessStatusChecker()
+    }
+
+    public func requestInputMonitoringAccess() -> Bool {
+        accessRequester()
     }
 
     public func connectedDevices() -> [HidDeviceInfo] {

@@ -47,6 +47,6 @@ jobs:
 
       - name: Assemble OwO Macros.app bundle, validate manifest, and self-check
         run: |
-          bash scripts/bundle-app.sh .build/release/owo-macrosd .build/release
+          bash scripts/bundle-app.sh --no-sign .build/release/owo-macrosd .build/release
           ".build/release/OwO Macros.app/Contents/MacOS/owo-macrosd" --validate-manifest ".build/release/OwO Macros.app/Contents/Resources/owo-component.json"
           ".build/release/OwO Macros.app/Contents/MacOS/owo-macrosd" --self-check

@@ -17,7 +17,8 @@ Requires Xcode / Swift 6.0+ on macOS 15+.
 
 ```bash
 swift build -c release
-bash scripts/bundle-app.sh
+bash scripts/bundle-app.sh           # signs with Developer ID Application -> Apple Development (unified -r DR)
+bash scripts/bundle-app.sh --no-sign # cert-less CI / layout verification
 ```
 
 This builds `.build/release/owo-macrosd` and assembles `.build/release/OwO Macros.app` (bundle identifier `dev.owo.macrosd`, `LSUIElement = true`).
@@ -36,26 +37,21 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 
 | Position | Key | Gesture | Action |
 | --- | --- | --- | --- |
-| Left | `z` | Single tap | `speak.dictation_toggle` (same action as ⌘O) |
+| Left | `z` | Single tap | `speak.dictation_toggle` |
 | Left | `z` | Double tap | `speak.dictation_start` |
 | Middle | `x` | Single tap | `sendKeystroke("tab")` (Tab) |
 | Right | `c` | Single tap | `sendKeystroke("return")` (Enter) |
 | Bottom-Left | `f13` | Single tap | `"ticket"` placeholder (`observeOnly`) |
 
-First run also seeds two global ⌘O bindings for OwO Speak's `compare-wispr` (OwO-Workshop/owo-speak#43):
-
-- **Compare Wispr start (⌘O ×2)** runs `compare-wispr start`, and shows a notification if the script isn't installed.
-- **Compare Wispr stop (⌘O)** runs `compare-wispr status` after the 280 ms double-tap window. With a run active it swallows the press and runs `compare-wispr stop` in the background. With no run, a missing script, an error or no answer within 100 ms, it exits 3 and ⌘O reaches the focused app as Open. Errors and timeouts go to the system log under `owo-macros`.
-
-Both find the script in `$OWO_COMPARE_WISPR`, then `PATH`, then `Contents/Resources/scripts/compare-wispr` inside the OwO Speak app. Edit the scripts in Studio to change the path. Reset UwU Defaults leaves them alone. An existing `macros.json` from before these bindings (schema 1) gains both once on the next launch; every other binding stays, and deleting them afterwards sticks. A #31 `toggle` binding (same id) is replaced, including any path edit made to it.
+First run seeds only these five device-scoped Wooting UwU bindings (zero global shortcut hijacks). Existing `macros.json` files below schema 3 automatically strip the legacy auto-seeded global `⌘O` `compare-wispr` bindings once while preserving every custom binding.
 
 ## Menu-Bar UI, Vault & RPC Surface
 
 - **Menu-Bar `NSStatusItem` & Variant C Studio Window**: Monochrome top-bar status item (with connected/paused/recording indicators) and a minimal pinnable `660x462` Studio Window with three tabs (`Macros`, `Keypad`, `Settings`) plus press-to-record keybind capture.
 - **Hardened `MacroVault`**: Stores `macros.json` and `lkg-config.json` under `~/.owo/products/macros/` using `0700` directories, `0600` atomic writes, `O_NOFOLLOW`, and ancestor symlink refusal.
-- **14 `macros.*` RPCs** (exposed over `owod` `service_id: "macros"`):
+- **15 `macros.*` RPCs** (exposed over `owod` `service_id: "macros"`):
   - `macros.status`, `macros.list`, `macros.upsert`, `macros.delete`, `macros.trigger`
-  - `macros.set_paused`, `macros.reset_wooting`
+  - `macros.set_paused`, `macros.reset_wooting`, `macros.request_permission`
   - `macros.devices`, `macros.list_layers`, `macros.inject`
   - `macros.capture_start`, `macros.capture_stop`, `macros.panel_open`, `macros.panel_close`
 - **Standalone & Reconnect Resilience**: Includes `ReconnectMachine` (deterministic jittered exponential backoff with terminal fail-closed `.securityHalted` on host-security errors) so macros continue operating standalone when `owod` is offline and reconcile cleanly on reconnect.

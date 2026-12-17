@@ -1,3 +1,4 @@
+import AppKit
 import CoreFoundation
 import Darwin
 import Foundation
@@ -133,6 +134,7 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
     public var onInputObserved: (@Sendable (UnifiedInputEvent) -> Void)?
     public var onConnectionChanged: (@Sendable (Bool) -> Void)?
     public var onConfigUpdated: (@Sendable (MacroLKGConfig) -> Void)?
+    public var onPermissionsUpdated: (@Sendable (MacroPermissionsSnapshot) -> Void)?
 
     public init() {}
 
@@ -193,6 +195,13 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
         cb?(connected)
     }
 
+    func recordPermissionsFromDaemon(_ snapshot: MacroPermissionsSnapshot) {
+        lock.lock()
+        let cb = onPermissionsUpdated
+        lock.unlock()
+        cb?(snapshot)
+    }
+
     func drainPendingConfigEntries() -> [ConfigSetEntry] {
         lock.lock()
         defer { lock.unlock() }
@@ -248,11 +257,133 @@ private final class InputEventQueue: @unchecked Sendable {
     }
 }
 
+/// Watches the parent directory of `owod.sock` (or nearest existing ancestor) using a kernel
+/// `O_EVTONLY` `DispatchSourceFileSystemObject` so `ReconnectMachine.onDirEvent()` fires immediately
+/// when `owod.sock` appears without polling.
+final class SocketDirWatcher: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "dev.owo.macros.socket-dir-watcher")
+    private let targetDirPath: String
+    private let onDirEvent: @Sendable () -> Void
+    private var watchedPath: String?
+    private var source: DispatchSourceFileSystemObject?
+    private var stopped = false
+
+    init(socketPath: String, onDirEvent: @escaping @Sendable () -> Void) {
+        self.targetDirPath = URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .standardizedFileURL
+            .path
+        self.onDirEvent = onDirEvent
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        installWatchLocked(forceReopen: false)
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let src = source
+        source = nil
+        watchedPath = nil
+        lock.unlock()
+        src?.cancel()
+    }
+
+    /// Walks up from `targetDirPath` opening each candidate directly with `O_EVTONLY` (no `fileExists` TOCTOU).
+    private func openWatchableDirectory() -> (path: String, fd: Int32)? {
+        var current = URL(fileURLWithPath: targetDirPath, isDirectory: true).standardizedFileURL
+        for _ in 0..<16 {
+            let fd = Darwin.open(current.path, O_EVTONLY)
+            if fd >= 0 {
+                var st = stat()
+                if Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                    return (current.path, fd)
+                }
+                _ = Darwin.close(fd)
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                break
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    private func installWatchLocked(forceReopen: Bool) {
+        guard !stopped else { return }
+        if !forceReopen, watchedPath == targetDirPath, source != nil {
+            return
+        }
+        guard let opened = openWatchableDirectory() else { return }
+        if !forceReopen, watchedPath == opened.path, source != nil {
+            _ = Darwin.close(opened.fd)
+            return
+        }
+
+        let oldSource = source
+        let fd = opened.fd
+        let path = opened.path
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .link, .delete],
+            queue: queue
+        )
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let eventData = src.data
+            self.onDirEvent()
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard !self.stopped, self.source === src else { return }
+            let mustReopen = eventData.contains(.rename) || eventData.contains(.delete)
+            let needsUpgrade = self.watchedPath != self.targetDirPath
+            if mustReopen || needsUpgrade {
+                self.installWatchLocked(forceReopen: mustReopen)
+            }
+        }
+        src.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
+        self.source = src
+        self.watchedPath = path
+        src.resume()
+        oldSource?.cancel()
+
+        // Close the TOCTOU window where `targetDirPath` is created after falling back to an ancestor
+        // but before the ancestor DispatchSource resumes.
+        if path != targetDirPath, Darwin.access(targetDirPath, F_OK) == 0 {
+            installWatchLocked(forceReopen: false)
+        }
+    }
+}
+
 /// Runs `GlobalHotkeySource` and optional `HidKeypadSource` independently on a dedicated `Thread`
-/// with an active `CFRunLoop`, tearing both down deterministically on `stop()` and failing closed
-/// per-source on TCC permission errors.
-private final class DaemonInputLoop: @unchecked Sendable {
+/// with an active `CFRunLoop`. Stays alive even when permissions start denied and live auto-rearms
+/// via `rearmNow()`, `com.apple.accessibility.api`, `didBecomeActive`, and a `1 s` unarmed timer
+/// that invalidates itself for 0% idle CPU once armed.
+final class DaemonInputLoop: @unchecked Sendable {
     typealias ErrorLogger = @Sendable (String, Error, [String: JSONValue]) -> Void
+    typealias ArmingStateHandler = @Sendable (_ hotkeyArmed: Bool, _ hidArmed: Bool, _ hidRequiresRestart: Bool) -> Void
+    static let accessibilityNotificationName = Notification.Name("com.apple.accessibility.api")
+
+    private final class DistributedNotificationTarget: NSObject, @unchecked Sendable {
+        let onFire: @Sendable () -> Void
+        init(onFire: @escaping @Sendable () -> Void) { self.onFire = onFire }
+        @objc func handleNotification(_ note: Notification) { onFire() }
+    }
 
     private final class State: @unchecked Sendable {
         let lock = NSLock()
@@ -260,48 +391,97 @@ private final class DaemonInputLoop: @unchecked Sendable {
         let exitedSem = DispatchSemaphore(value: 0)
         let hotkeySource: GlobalHotkeySource
         let hidSource: HidKeypadSource?
+        let rearmIntervalSec: TimeInterval
         let onEvent: @Sendable (UnifiedInputEvent) -> Void
         let onDevicesChanged: @Sendable ([HidDeviceInfo]) -> Void
+        let onArmingStateChanged: ArmingStateHandler?
+        let onArmingPassCompleted: (@Sendable () -> Void)?
         let onError: ErrorLogger
         var runLoop: CFRunLoop?
+        var unarmedTimer: CFRunLoopTimer?
         var threadStarted = false
         var stopped = false
+        var hotkeyArmed = false
+        var hidArmed = false
+        var hidRequiresRestart = false
+        var lastHotkeyErrorEvent: String?
+        var lastHidErrorEvent: String?
 
         init(
             hotkeySource: GlobalHotkeySource,
             hidSource: HidKeypadSource?,
+            rearmIntervalSec: TimeInterval,
             onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
             onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
+            onArmingStateChanged: ArmingStateHandler?,
+            onArmingPassCompleted: (@Sendable () -> Void)?,
             onError: @escaping ErrorLogger
         ) {
             self.hotkeySource = hotkeySource
             self.hidSource = hidSource
+            self.rearmIntervalSec = rearmIntervalSec
             self.onEvent = onEvent
             self.onDevicesChanged = onDevicesChanged
+            self.onArmingStateChanged = onArmingStateChanged
+            self.onArmingPassCompleted = onArmingPassCompleted
             self.onError = onError
         }
     }
 
     private let state: State
+    private let distributedNotificationCenter: NotificationCenter?
+    private let appNotificationCenter: NotificationCenter?
+    private let observerLock = NSLock()
+    private var axObserverToken: NSObjectProtocol?
+    private var axDistributedTarget: DistributedNotificationTarget?
+    private var appActiveObserverToken: NSObjectProtocol?
 
     init(
         hotkeySource: GlobalHotkeySource,
         hidSource: HidKeypadSource?,
+        rearmIntervalSec: TimeInterval = 1.0,
+        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
+        appNotificationCenter: NotificationCenter? = NotificationCenter.default,
         onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
         onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
+        onArmingStateChanged: ArmingStateHandler? = nil,
+        onArmingPassCompleted: (@Sendable () -> Void)? = nil,
         onError: @escaping ErrorLogger
     ) {
         self.state = State(
             hotkeySource: hotkeySource,
             hidSource: hidSource,
+            rearmIntervalSec: max(0.01, rearmIntervalSec),
             onEvent: onEvent,
             onDevicesChanged: onDevicesChanged,
+            onArmingStateChanged: onArmingStateChanged,
+            onArmingPassCompleted: onArmingPassCompleted,
             onError: onError
         )
+        self.distributedNotificationCenter = distributedNotificationCenter
+        self.appNotificationCenter = appNotificationCenter
     }
 
     deinit {
         stop()
+    }
+
+    var isRunning: Bool {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return state.runLoop != nil && !state.stopped
+    }
+
+    var isUnarmedTimerActive: Bool {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return state.unarmedTimer != nil
+    }
+
+    var armingState: (hotkeyArmed: Bool, hidArmed: Bool, hidRequiresRestart: Bool) {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return (state.hotkeyArmed, state.hidArmed, state.hidRequiresRestart)
     }
 
     func start() {
@@ -313,6 +493,8 @@ private final class DaemonInputLoop: @unchecked Sendable {
         state.threadStarted = true
         state.lock.unlock()
 
+        installObservers()
+
         let shared = state
         let thread = Thread {
             Self.runWorker(state: shared)
@@ -322,7 +504,23 @@ private final class DaemonInputLoop: @unchecked Sendable {
         shared.startedSem.wait()
     }
 
+    /// Triggers an immediate zero-restart re-arm attempt on the `owo-macros.input-runloop` thread.
+    func rearmNow() {
+        state.lock.lock()
+        let rl = state.runLoop
+        let isStopped = state.stopped
+        state.lock.unlock()
+        guard let rl, !isStopped else { return }
+        let shared = state
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+            Self.attemptArming(state: shared, on: rl)
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
     func stop() {
+        removeObservers()
+
         state.lock.lock()
         if state.stopped {
             state.lock.unlock()
@@ -345,6 +543,190 @@ private final class DaemonInputLoop: @unchecked Sendable {
         }
     }
 
+    private func installObservers() {
+        observerLock.lock()
+        defer { observerLock.unlock() }
+        let handleAccessibilityChange: @Sendable () -> Void = { [weak self] in
+            self?.rearmNow()
+            // macOS posts com.apple.accessibility.api slightly before AXIsProcessTrusted() flips.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                self?.rearmNow()
+            }
+        }
+        if let distCenter = distributedNotificationCenter as? DistributedNotificationCenter, axDistributedTarget == nil {
+            let target = DistributedNotificationTarget(onFire: handleAccessibilityChange)
+            distCenter.addObserver(
+                target,
+                selector: #selector(DistributedNotificationTarget.handleNotification(_:)),
+                name: Self.accessibilityNotificationName,
+                object: nil,
+                suspensionBehavior: .deliverImmediately
+            )
+            axDistributedTarget = target
+        } else if let distCenter = distributedNotificationCenter, axObserverToken == nil {
+            axObserverToken = distCenter.addObserver(
+                forName: Self.accessibilityNotificationName,
+                object: nil,
+                queue: nil
+            ) { _ in
+                handleAccessibilityChange()
+            }
+        }
+        if let appCenter = appNotificationCenter, appActiveObserverToken == nil {
+            appActiveObserverToken = appCenter.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.rearmNow()
+            }
+        }
+    }
+
+    private func removeObservers() {
+        observerLock.lock()
+        let axTok = axObserverToken
+        let axTarget = axDistributedTarget
+        let appTok = appActiveObserverToken
+        axObserverToken = nil
+        axDistributedTarget = nil
+        appActiveObserverToken = nil
+        observerLock.unlock()
+        if let axTarget {
+            distributedNotificationCenter?.removeObserver(axTarget)
+        }
+        if let axTok {
+            distributedNotificationCenter?.removeObserver(axTok)
+        }
+        if let appTok {
+            appNotificationCenter?.removeObserver(appTok)
+        }
+    }
+
+    private static func attemptArming(state: State, on rl: CFRunLoop) {
+        state.lock.lock()
+        if state.stopped {
+            state.lock.unlock()
+            return
+        }
+        var hotkeyArmed = state.hotkeyArmed
+        var hidArmed = state.hidArmed
+        var hidRequiresRestart = state.hidRequiresRestart
+        let prevHotkeyArmed = hotkeyArmed
+        let prevHidArmed = hidArmed
+        let prevHidRequiresRestart = hidRequiresRestart
+        var lastHotkeyErr = state.lastHotkeyErrorEvent
+        var lastHidErr = state.lastHidErrorEvent
+        state.lock.unlock()
+
+        // Detect live permission revocation so the loop tears down dead taps and resumes auto-rearming.
+        if hotkeyArmed && !state.hotkeySource.isAccessibilityTrusted() {
+            state.hotkeySource.stop()
+            hotkeyArmed = false
+            lastHotkeyErr = nil
+        }
+
+        if !hotkeyArmed {
+            do {
+                try state.hotkeySource.start(handler: state.onEvent)
+                hotkeyArmed = true
+                lastHotkeyErr = nil
+            } catch let err as GlobalHotkeyError {
+                let eventName: String
+                switch err {
+                case .accessibilityPermissionDenied:
+                    eventName = "accessibility_denied"
+                case .eventTapCreationFailed:
+                    eventName = "event_tap_failed"
+                }
+                if lastHotkeyErr != eventName {
+                    lastHotkeyErr = eventName
+                    state.onError(eventName, err, [:])
+                }
+            } catch {
+                if lastHotkeyErr != "hotkey_start_error" {
+                    lastHotkeyErr = "hotkey_start_error"
+                    state.onError("hotkey_start_error", error, [:])
+                }
+            }
+        }
+
+        if let hidSource = state.hidSource {
+            if hidArmed && hidSource.inputMonitoringAccessStatus() != .granted {
+                hidSource.stop()
+                hidArmed = false
+                hidRequiresRestart = false
+                lastHidErr = nil
+            }
+            if !hidArmed {
+                do {
+                    try hidSource.start(onEvent: state.onEvent, onDevicesChanged: state.onDevicesChanged)
+                    hidArmed = true
+                    hidRequiresRestart = false
+                    lastHidErr = nil
+                } catch let err as HidKeypadError {
+                    let eventName: String
+                    switch err {
+                    case .inputMonitoringPermissionDenied:
+                        eventName = "input_monitoring_denied"
+                        // macOS 15 can cache an earlier Input Monitoring denial even after TCC reports granted.
+                        if hidSource.inputMonitoringAccessStatus() == .granted {
+                            hidRequiresRestart = true
+                        }
+                    case .hidManagerOpenFailed:
+                        eventName = "hid_open_failed"
+                    }
+                    if lastHidErr != eventName {
+                        lastHidErr = eventName
+                        state.onError(eventName, err, [:])
+                    }
+                } catch {
+                    if lastHidErr != "hid_start_error" {
+                        lastHidErr = "hid_start_error"
+                        state.onError("hid_start_error", error, [:])
+                    }
+                }
+            }
+        }
+
+        let needsRearmTimer = !hotkeyArmed || (state.hidSource != nil && !hidArmed && !hidRequiresRestart)
+
+        state.lock.lock()
+        state.hotkeyArmed = hotkeyArmed
+        state.hidArmed = hidArmed
+        state.hidRequiresRestart = hidRequiresRestart
+        state.lastHotkeyErrorEvent = lastHotkeyErr
+        state.lastHidErrorEvent = lastHidErr
+
+        if !needsRearmTimer {
+            if let timer = state.unarmedTimer {
+                CFRunLoopTimerInvalidate(timer)
+                state.unarmedTimer = nil
+            }
+        } else if state.unarmedTimer == nil && !state.stopped {
+            let interval = state.rearmIntervalSec
+            let timer = CFRunLoopTimerCreateWithHandler(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent() + interval,
+                interval,
+                0,
+                0
+            ) { _ in
+                Self.attemptArming(state: state, on: rl)
+            }
+            if let timer {
+                CFRunLoopAddTimer(rl, timer, .commonModes)
+                state.unarmedTimer = timer
+            }
+        }
+        state.lock.unlock()
+
+        if hotkeyArmed != prevHotkeyArmed || hidArmed != prevHidArmed || hidRequiresRestart != prevHidRequiresRestart {
+            state.onArmingStateChanged?(hotkeyArmed, hidArmed, hidRequiresRestart)
+        }
+        state.onArmingPassCompleted?()
+    }
+
     private static func runWorker(state: State) {
         var signaledStart = false
         func signalStartOnce() {
@@ -355,11 +737,16 @@ private final class DaemonInputLoop: @unchecked Sendable {
         }
 
         defer {
-            state.hotkeySource.stop()
-            state.hidSource?.stop()
             state.lock.lock()
+            let timer = state.unarmedTimer
+            state.unarmedTimer = nil
             state.runLoop = nil
             state.lock.unlock()
+            if let timer {
+                CFRunLoopTimerInvalidate(timer)
+            }
+            state.hotkeySource.stop()
+            state.hidSource?.stop()
             signalStartOnce()
             state.exitedSem.signal()
         }
@@ -388,46 +775,6 @@ private final class DaemonInputLoop: @unchecked Sendable {
             }
         }
 
-        var anyStarted = false
-
-        do {
-            try state.hotkeySource.start(handler: state.onEvent)
-            anyStarted = true
-        } catch let err as GlobalHotkeyError {
-            let eventName: String
-            switch err {
-            case .accessibilityPermissionDenied:
-                eventName = "accessibility_denied"
-            case .eventTapCreationFailed:
-                eventName = "event_tap_failed"
-            }
-            state.onError(eventName, err, [:])
-        } catch {
-            state.onError("hotkey_start_error", error, [:])
-        }
-
-        if let hidSource = state.hidSource {
-            do {
-                try hidSource.start(onEvent: state.onEvent, onDevicesChanged: state.onDevicesChanged)
-                anyStarted = true
-            } catch let err as HidKeypadError {
-                let eventName: String
-                switch err {
-                case .inputMonitoringPermissionDenied:
-                    eventName = "input_monitoring_denied"
-                case .hidManagerOpenFailed:
-                    eventName = "hid_open_failed"
-                }
-                state.onError(eventName, err, [:])
-            } catch {
-                state.onError("hid_start_error", error, [:])
-            }
-        }
-
-        guard anyStarted else {
-            return
-        }
-
         state.lock.lock()
         let alreadyStopped = state.stopped
         if !alreadyStopped {
@@ -437,6 +784,8 @@ private final class DaemonInputLoop: @unchecked Sendable {
         if alreadyStopped {
             return
         }
+
+        attemptArming(state: state, on: rl)
 
         CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
             state.lock.lock()
@@ -487,11 +836,106 @@ public enum MacroDaemonRunner {
         printJSON(payload, toStderr: true)
     }
 
+    /// Produces the structured JSON payload for `owo-macrosd --doctor` with explicit
+    /// `accessibility_trusted`, `input_monitoring_trusted`, and schema v1 `permissions`.
+    public static func doctorReport(
+        hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
+        hidSource: HidKeypadSource = IOHIDManagerKeypadSource(),
+        socketPath: String? = try? resolveSocketPath(),
+        verifySocket: (String) -> Bool = { (try? verifySocketFile($0)) != nil },
+        redactPath: (String) -> String = { $0 }
+    ) -> [String: JSONValue] {
+        let accessibilityTrusted = hotkeySource.isAccessibilityTrusted()
+        let inputMonitoringStatus = hidSource.inputMonitoringAccessStatus()
+        let inputMonitoringTrusted = inputMonitoringStatus == .granted
+        var socketReady = false
+        if let socketPath {
+            socketReady = verifySocket(socketPath)
+        }
+        let snapshot = MacroPermissionsSnapshot.make(
+            accessibilityTrusted: accessibilityTrusted,
+            inputMonitoringStatus: inputMonitoringStatus,
+            guiCapable: false
+        )
+        let status: String
+        if !socketReady {
+            status = "owod_unreachable"
+        } else if !accessibilityTrusted {
+            status = "accessibility_denied"
+        } else if !inputMonitoringTrusted {
+            status = "input_monitoring_denied"
+        } else {
+            status = "ok"
+        }
+        let healthy = (status == "ok")
+        var report: [String: JSONValue] = [
+            "ok": .bool(healthy),
+            "status": .string(status),
+            "service_id": .string(MacroDispatcher.canonicalServiceId),
+            "accessibility_trusted": .bool(accessibilityTrusted),
+            "accessibility_status": .string(accessibilityTrusted ? MacroPermissionStatus.granted.rawValue : MacroPermissionStatus.denied.rawValue),
+            "input_monitoring_trusted": .bool(inputMonitoringTrusted),
+            "input_monitoring_status": .string(inputMonitoringStatus.rawValue),
+            "socket_path": socketPath.map { .string(redactPath($0)) } ?? .null,
+            "socket_verified": .bool(socketReady),
+        ]
+        if let encodedPerms = try? encodeToJSONObject(snapshot) {
+            report["permissions"] = .object(encodedPerms)
+        }
+        return report
+    }
+
     private struct ConnectedSession {
         let client: OwoCtlClient<UnixSocketStream>
         let hello: HelloResult
         let reg: RegisterResult
         let watchSnapshot: [StateEntry]
+    }
+
+    private final class PendingPermissionsPublish: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: MacroPermissionsSnapshot?
+
+        func set(_ snapshot: MacroPermissionsSnapshot) {
+            lock.lock()
+            pending = snapshot
+            lock.unlock()
+        }
+
+        func setIfEmpty(_ snapshot: MacroPermissionsSnapshot) {
+            lock.lock()
+            if pending == nil {
+                pending = snapshot
+            }
+            lock.unlock()
+        }
+
+        func take() -> MacroPermissionsSnapshot? {
+            lock.lock()
+            defer { lock.unlock() }
+            let snap = pending
+            pending = nil
+            return snap
+        }
+    }
+
+    private final class ReconnectWakeFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var triggered = false
+
+        func mark() {
+            lock.lock()
+            triggered = true
+            lock.unlock()
+        }
+
+        func consume() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let was = triggered
+            triggered = false
+            return was
+        }
     }
 
     private static func publishPause(_ paused: Bool, to client: OwoCtlClient<UnixSocketStream>) throws {
@@ -500,9 +944,23 @@ public enum MacroDaemonRunner {
         ))
     }
 
+    private static func publishPermissions(
+        _ snapshot: MacroPermissionsSnapshot,
+        to client: OwoCtlClient<UnixSocketStream>
+    ) throws {
+        let payload = try encodeToJSONObject(snapshot)
+        _ = try client.publishState(StatePublishParams(
+            serviceId: MacroDispatcher.canonicalServiceId,
+            key: MacroPermissionsSnapshot.stateKey,
+            summaryState: snapshot.summaryState,
+            payload: payload
+        ))
+    }
+
     private static func connectAndRegister(
         socketPath: String,
         dispatcher: MacroDispatcher,
+        permissionsSnapshot: MacroPermissionsSnapshot,
         capabilities: [String] = ["commands", "events", "state"]
     ) throws -> ConnectedSession {
         let client = try OwoCtlClient.connect(path: socketPath)
@@ -529,6 +987,7 @@ public enum MacroDaemonRunner {
             ))
 
             try publishPause(dispatcher.isPaused, to: client)
+            try publishPermissions(permissionsSnapshot, to: client)
             _ = try client.subscribeEvents(EventSubscribeParams(topics: [
                 HwInputKeyParser.topicName,
                 configChangedTopic,
@@ -538,6 +997,75 @@ public enum MacroDaemonRunner {
             return ConnectedSession(client: client, hello: hello, reg: reg, watchSnapshot: watchRes.snapshot)
         } catch {
             client.close()
+            throw error
+        }
+    }
+
+    /// Transactionally connects, registers, discovers layers, replays state snapshot, and syncs config.
+    /// Closes the socket before rethrowing on ANY error so callers never leak a half-open `activeClient`.
+    private static func establishConnectedSession(
+        socketPath: String,
+        dispatcher: MacroDispatcher,
+        permissionsSnapshot: MacroPermissionsSnapshot,
+        vault: MacroVault?,
+        hidSource: HidKeypadSource?,
+        layerManager: MacroLayerManager,
+        defaultLayersById: [String: RegisteredMacroLayer],
+        discoveredLayerIds: inout Set<String>,
+        cachedState: inout [String: StateEntry],
+        initialLKG: MacroLKGConfig,
+        syncConfig: Bool,
+        runtimeBridge: MacroDaemonRuntimeBridge?,
+        logError: ErrorLogger
+    ) throws -> ConnectedSession {
+        let session = try connectAndRegister(
+            socketPath: socketPath,
+            dispatcher: dispatcher,
+            permissionsSnapshot: permissionsSnapshot
+        )
+        do {
+            try discoverAndSyncLayers(
+                client: session.client,
+                layerManager: layerManager,
+                defaultLayersById: defaultLayersById,
+                discoveredLayerIds: &discoveredLayerIds,
+                cachedState: cachedState,
+                replayCachedState: false,
+                errorEvent: "service_discover_error",
+                logError: logError
+            )
+
+            for entry in session.watchSnapshot {
+                cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
+                do {
+                    try layerManager.applyStateEntry(entry)
+                } catch {
+                    logError(
+                        "state_snapshot_error",
+                        error,
+                        ["service_id": .string(entry.serviceId), "key": .string(entry.key)]
+                    )
+                }
+            }
+
+            if syncConfig {
+                let synced = try syncConfigWithOwod(
+                    client: session.client,
+                    vault: vault,
+                    dispatcher: dispatcher,
+                    hidSource: hidSource,
+                    logError: logError
+                )
+                runtimeBridge?.recordConfigFromDaemon(synced)
+            } else {
+                let hinted = applyHelloThemeHint(session.hello.snapshot.themePreset, to: initialLKG)
+                if hinted != initialLKG {
+                    runtimeBridge?.recordConfigFromDaemon(hinted)
+                }
+            }
+            return session
+        } catch {
+            session.client.close()
             throw error
         }
     }
@@ -649,7 +1177,8 @@ public enum MacroDaemonRunner {
     }
 
     /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
-    /// `IOHIDManager` USB keypad ingestion, background `ReconnectMachine`, and live `config.changed` sync.
+    /// `IOHIDManager` USB keypad ingestion, live auto-rearming `DaemonInputLoop`, background `ReconnectMachine`
+    /// with directory/wake acceleration, and live `config.changed` / `permissions` sync.
     public static func run(
         socketPath: String,
         once: Bool,
@@ -662,6 +1191,13 @@ public enum MacroDaemonRunner {
         reconnectOnDisconnect: Bool = false,
         syncConfigOnConnect: Bool = false,
         seedWootingDefaultsIfMissing: Bool = false,
+        guiCapable: Bool = false,
+        openSettingsURL: @escaping MacroPermissionCoordinator.OpenSettingsHandler = { _ in false },
+        activateAppBeforePrompt: @escaping MacroPermissionCoordinator.ActivateAppHandler = {},
+        rearmIntervalSec: TimeInterval = 1.0,
+        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
+        appNotificationCenter: NotificationCenter? = NotificationCenter.default,
+        wakeNotificationCenter: NotificationCenter? = nil,
         onPanelOpen: MacroDispatcher.PanelHook? = nil,
         onPanelOpenTab: MacroDispatcher.PanelOpenTabHook? = nil,
         onPanelClose: MacroDispatcher.PanelHook? = nil,
@@ -675,7 +1211,7 @@ public enum MacroDaemonRunner {
         }
 
         // Load persisted vault state (fail closed on symlink / permission tampering).
-        // When `macros.json` does not exist yet in a vault-backed run, seed the UwU preset plus the global ⌘O compare binding.
+        // When `macros.json` does not exist yet in a vault-backed run, seed only the device-scoped Wooting UwU defaults.
         let initialLKG: MacroLKGConfig
         let initialBindings: [MacroBinding]
         do {
@@ -766,6 +1302,23 @@ public enum MacroDaemonRunner {
         dispatcher.onPanelOpenTab = onPanelOpenTab
 
         let hotkeyBox = HotkeySourceBox(hotkeySource)
+        let pendingPermissions = PendingPermissionsPublish()
+        let permissionCoordinator = MacroPermissionCoordinator(
+            hotkeySource: hotkeySource,
+            hidSource: hidSource,
+            clock: clock,
+            guiCapable: guiCapable,
+            hasDeviceBindings: { [weak dispatcher] in
+                dispatcher?.currentBindings().contains(where: { $0.enabled && $0.trigger?.scope == .device }) ?? false
+            },
+            openSettingsURL: openSettingsURL,
+            activateAppBeforePrompt: activateAppBeforePrompt,
+            onSnapshotChanged: { snapshot in
+                pendingPermissions.set(snapshot)
+                runtimeBridge?.recordPermissionsFromDaemon(snapshot)
+            }
+        )
+
         dispatcher.devicesProvider = { [hidSource] in
             hidSource?.connectedDevices() ?? []
         }
@@ -775,63 +1328,66 @@ public enum MacroDaemonRunner {
                 inputMonitoring: hidSource?.isInputMonitoringTrusted() ?? hotkeyBox.source.isInputMonitoringTrusted()
             )
         }
+        dispatcher.permissionsSnapshotProvider = {
+            permissionCoordinator.currentSnapshot()
+        }
+        dispatcher.onRequestPermission = { permission, mode in
+            permissionCoordinator.requestPermission(permission: permission, mode: mode)
+        }
+        dispatcher.onPermissionRequired = { permission in
+            _ = permissionCoordinator.handleActionTimeMissingPermission(permission)
+        }
         dispatcher.onBindingsChanged = { [hotkeyBox, weak dispatcher, runtimeBridge] updated in
             if let shortcuts = dispatcher?.globalSwallowedShortcuts() {
                 hotkeyBox.source.updateSwallowedShortcuts(shortcuts)
             }
+            _ = permissionCoordinator.refreshAndNotifyIfChanged()
             runtimeBridge?.onBindingsChanged?(updated)
         }
         hotkeySource.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
         hidSource?.setSeizeWootingUwU(initialLKG.seizeWootingUwU)
         runtimeBridge?.recordConfigFromDaemon(initialLKG)
+        let initialPermissions = permissionCoordinator.refreshAndNotifyIfChanged(force: true)
+        _ = pendingPermissions.take()
 
-        // Attempt initial connection to `owod.sock`.
+        func demoteToStandalone(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
+            client.close()
+            activeClient = nil
+            switchableSink.replace(with: StandaloneControlPlaneSink())
+            runtimeBridge?.recordConnectionChanged(false)
+            if let error {
+                if let delayMs = reconnectMachine.onError(error) {
+                    nextReconnectAtMs = clock.nowMs() &+ delayMs
+                } else {
+                    logError("reconnect_security_halted", error, [:])
+                }
+            } else {
+                let delayMs = reconnectMachine.onFailure()
+                nextReconnectAtMs = clock.nowMs() &+ delayMs
+            }
+        }
+
+        // Attempt initial connection to `owod.sock` (transactional: never leaves half-open `activeClient`).
         do {
             reconnectMachine.onConnectStart()
-            let session = try connectAndRegister(socketPath: socketPath, dispatcher: dispatcher)
-            reconnectMachine.onHandshakeComplete()
-            activeClient = session.client
-            switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
-
-            try discoverAndSyncLayers(
-                client: session.client,
+            let session = try establishConnectedSession(
+                socketPath: socketPath,
+                dispatcher: dispatcher,
+                permissionsSnapshot: initialPermissions,
+                vault: vault,
+                hidSource: hidSource,
                 layerManager: layerManager,
                 defaultLayersById: defaultLayersById,
                 discoveredLayerIds: &discoveredLayerIds,
-                cachedState: cachedState,
-                replayCachedState: false,
-                errorEvent: "service_discover_error",
+                cachedState: &cachedState,
+                initialLKG: initialLKG,
+                syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
+                runtimeBridge: runtimeBridge,
                 logError: logError
             )
-
-            for entry in session.watchSnapshot {
-                cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
-                do {
-                    try layerManager.applyStateEntry(entry)
-                } catch {
-                    logError(
-                        "state_snapshot_error",
-                        error,
-                        ["service_id": .string(entry.serviceId), "key": .string(entry.key)]
-                    )
-                }
-            }
-
-            if syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty {
-                let synced = try syncConfigWithOwod(
-                    client: session.client,
-                    vault: vault,
-                    dispatcher: dispatcher,
-                    hidSource: hidSource,
-                    logError: logError
-                )
-                runtimeBridge?.recordConfigFromDaemon(synced)
-            } else {
-                let hinted = applyHelloThemeHint(session.hello.snapshot.themePreset, to: initialLKG)
-                if hinted != initialLKG {
-                    runtimeBridge?.recordConfigFromDaemon(hinted)
-                }
-            }
+            reconnectMachine.onHandshakeComplete()
+            activeClient = session.client
+            switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
             runtimeBridge?.recordConnectionChanged(true)
 
             if once {
@@ -842,6 +1398,7 @@ public enum MacroDaemonRunner {
                     "registry_rev": .int(Int64(clamping: session.reg.registryRev)),
                 ])
                 session.client.close()
+                activeClient = nil
                 return 0
             }
         } catch let err as OwoCtlError {
@@ -876,16 +1433,52 @@ public enum MacroDaemonRunner {
         let inputLoop = DaemonInputLoop(
             hotkeySource: hotkeySource,
             hidSource: hidSource,
+            rearmIntervalSec: rearmIntervalSec,
+            distributedNotificationCenter: distributedNotificationCenter,
+            appNotificationCenter: appNotificationCenter,
             onEvent: { event in inputQueue.push(event) },
             onDevicesChanged: { devices in
                 runtimeBridge?.onDevicesChanged?(devices)
             },
+            onArmingStateChanged: { [weak dispatcher] hotkeyArmed, _, hidRequiresRestart in
+                permissionCoordinator.updateHidRequiresRestart(hidRequiresRestart)
+                if hotkeyArmed {
+                    dispatcher?.retryPendingPermissionActionsIfTrusted()
+                }
+            },
+            onArmingPassCompleted: {
+                _ = permissionCoordinator.refreshAndNotifyIfChanged()
+            },
             onError: logError
         )
+        permissionCoordinator.setRearmHandler { [weak inputLoop] in
+            inputLoop?.rearmNow()
+        }
+        defer { permissionCoordinator.setRearmHandler(nil) }
         inputLoop.start()
         defer { inputLoop.stop() }
         if let hidSource {
             runtimeBridge?.onDevicesChanged?(hidSource.connectedDevices())
+        }
+
+        let reconnectWakeFlag = ReconnectWakeFlag()
+        let dirWatcher = SocketDirWatcher(socketPath: socketPath) {
+            reconnectWakeFlag.mark()
+        }
+        dirWatcher.start()
+        defer { dirWatcher.stop() }
+
+        let wakeObserverToken = wakeNotificationCenter?.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            reconnectWakeFlag.mark()
+        }
+        defer {
+            if let wakeObserverToken {
+                wakeNotificationCenter?.removeObserver(wakeObserverToken)
+            }
         }
 
         onDispatcherReady?(dispatcher)
@@ -929,40 +1522,53 @@ public enum MacroDaemonRunner {
                 }
             }
 
-            // Standalone mode: sleep 15 ms and attempt background `ReconnectMachine` promotion.
+            // Flush any updated `permissions` StateTable snapshot on the daemon loop thread.
+            if let client = activeClient, let updatedPermissions = pendingPermissions.take() {
+                do {
+                    try publishPermissions(updatedPermissions, to: client)
+                } catch OwoCtlError.remoteError(let errObj) {
+                    logError("permissions_publish_error", OwoCtlError.remoteError(errObj), [:])
+                } catch {
+                    pendingPermissions.setIfEmpty(updatedPermissions)
+                    logError("permissions_publish_error", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        continue
+                    }
+                }
+            }
+
+            // Standalone mode: honor `SocketDirWatcher` / `didWakeNotification` hooks and attempt background promotion.
             guard let client = activeClient else {
+                if reconnectWakeFlag.consume(), !reconnectMachine.isSecurityHalted {
+                    reconnectMachine.onDirEvent()
+                    if let jitterMs = reconnectMachine.nextWakeJitterMs() {
+                        nextReconnectAtMs = min(nextReconnectAtMs, clock.nowMs() &+ jitterMs)
+                    }
+                }
                 if !reconnectMachine.isSecurityHalted && clock.nowMs() >= nextReconnectAtMs {
                     reconnectMachine.onConnectStart()
                     do {
-                        let session = try connectAndRegister(socketPath: socketPath, dispatcher: dispatcher)
-                        reconnectMachine.onHandshakeComplete()
-                        activeClient = session.client
-                        switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
-
-                        try discoverAndSyncLayers(
-                            client: session.client,
+                        let permSnapshot = permissionCoordinator.refreshAndNotifyIfChanged()
+                        _ = pendingPermissions.take()
+                        let session = try establishConnectedSession(
+                            socketPath: socketPath,
+                            dispatcher: dispatcher,
+                            permissionsSnapshot: permSnapshot,
+                            vault: vault,
+                            hidSource: hidSource,
                             layerManager: layerManager,
                             defaultLayersById: defaultLayersById,
                             discoveredLayerIds: &discoveredLayerIds,
-                            cachedState: cachedState,
-                            replayCachedState: false,
-                            errorEvent: "service_discover_error",
+                            cachedState: &cachedState,
+                            initialLKG: runtimeBridge?.latestConfig ?? initialLKG,
+                            syncConfig: true,
+                            runtimeBridge: runtimeBridge,
                             logError: logError
                         )
-
-                        for entry in session.watchSnapshot {
-                            cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
-                            try? layerManager.applyStateEntry(entry)
-                        }
-
-                        let synced = try syncConfigWithOwod(
-                            client: session.client,
-                            vault: vault,
-                            dispatcher: dispatcher,
-                            hidSource: hidSource,
-                            logError: logError
-                        )
-                        runtimeBridge?.recordConfigFromDaemon(synced)
+                        reconnectMachine.onHandshakeComplete()
+                        activeClient = session.client
+                        switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
                         runtimeBridge?.recordConnectionChanged(true)
                         continue
                     } catch let err as OwoCtlError {
@@ -986,12 +1592,7 @@ public enum MacroDaemonRunner {
             } catch {
                 logError("transport_closed", error, [:])
                 if reconnectOnDisconnect || startedInStandalone {
-                    client.close()
-                    activeClient = nil
-                    switchableSink.replace(with: StandaloneControlPlaneSink())
-                    runtimeBridge?.recordConnectionChanged(false)
-                    let delayMs = reconnectMachine.onFailure()
-                    nextReconnectAtMs = clock.nowMs() &+ delayMs
+                    demoteToStandalone(closing: client, error: error as? OwoCtlError)
                     continue
                 }
                 return 0
@@ -1008,12 +1609,7 @@ public enum MacroDaemonRunner {
                 } catch {
                     logError("pong_error", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        client.close()
-                        activeClient = nil
-                        switchableSink.replace(with: StandaloneControlPlaneSink())
-                        runtimeBridge?.recordConnectionChanged(false)
-                        let delayMs = reconnectMachine.onFailure()
-                        nextReconnectAtMs = clock.nowMs() &+ delayMs
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
                         continue
                     }
                     return 0
@@ -1070,12 +1666,7 @@ public enum MacroDaemonRunner {
                     } catch {
                         logError("transport_closed", error, [:])
                         if reconnectOnDisconnect || startedInStandalone {
-                            client.close()
-                            activeClient = nil
-                            switchableSink.replace(with: StandaloneControlPlaneSink())
-                            runtimeBridge?.recordConnectionChanged(false)
-                            let delayMs = reconnectMachine.onFailure()
-                            nextReconnectAtMs = clock.nowMs() &+ delayMs
+                            demoteToStandalone(closing: client, error: error as? OwoCtlError)
                             continue
                         }
                         return 0
@@ -1120,12 +1711,7 @@ public enum MacroDaemonRunner {
                 } catch {
                     logError("transport_closed", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        client.close()
-                        activeClient = nil
-                        switchableSink.replace(with: StandaloneControlPlaneSink())
-                        runtimeBridge?.recordConnectionChanged(false)
-                        let delayMs = reconnectMachine.onFailure()
-                        nextReconnectAtMs = clock.nowMs() &+ delayMs
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
                         continue
                     }
                     return 0
@@ -1153,42 +1739,52 @@ public enum MacroDaemonRunner {
                 }
 
             case .control(.req(let id, "service.call", let params)):
+                let callResult: Result<(action: String, payload: [String: JSONValue]), Error>
                 do {
                     let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
-                    let result = try dispatcher.handleServiceCall(
+                    let payload = try dispatcher.handleServiceCall(
                         action: call.action,
                         arguments: call.arguments,
                         callStack: call.callStack
                     )
-                    if call.action == "set_paused" {
-                        let paused = dispatcher.isPaused
-                        runtimeBridge?.onPauseChanged?(paused)
-                        try publishPause(paused, to: client)
-                    }
-                    try client.sendEnvelope(.resOk(id: id, result: result))
-                } catch let err as OwoCtlError {
-                    do {
+                    callResult = .success((call.action, payload))
+                } catch {
+                    callResult = .failure(error)
+                }
+
+                do {
+                    switch callResult {
+                    case .success(let ok):
+                        if ok.action == "set_paused" {
+                            let paused = dispatcher.isPaused
+                            runtimeBridge?.onPauseChanged?(paused)
+                            try publishPause(paused, to: client)
+                        } else if ok.action == "request_permission" {
+                            if let updatedPerms = pendingPermissions.take() {
+                                try publishPermissions(updatedPerms, to: client)
+                            }
+                        }
+                        try client.sendEnvelope(.resOk(id: id, result: ok.payload))
+                    case .failure(let err):
                         let errorObj: ErrorObject
-                        if case .remoteError(let obj) = err {
-                            errorObj = obj
+                        if let ctlErr = err as? OwoCtlError {
+                            if case .remoteError(let obj) = ctlErr {
+                                errorObj = obj
+                            } else {
+                                errorObj = ErrorObject(code: ctlErr.errorCode, message: ctlErr.description)
+                            }
                         } else {
-                            errorObj = ErrorObject(code: err.errorCode, message: err.description)
+                            errorObj = ErrorObject(code: .internalError, message: "\(err)")
                         }
                         try client.sendEnvelope(.resErr(id: id, error: errorObj))
-                    } catch {
-                        logError("service_call_reply_error", error, [:])
-                        return 0
                     }
                 } catch {
-                    do {
-                        try client.sendEnvelope(.resErr(
-                            id: id,
-                            error: ErrorObject(code: .internalError, message: "\(error)")
-                        ))
-                    } catch {
-                        logError("service_call_reply_error", error, [:])
-                        return 0
+                    logError("service_call_reply_error", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        continue
                     }
+                    return 0
                 }
 
             default:

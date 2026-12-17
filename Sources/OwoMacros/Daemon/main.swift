@@ -72,26 +72,8 @@ private func runValidateManifest(path: String) -> Int32 {
 }
 
 private func runDoctor() -> Int32 {
-    let hotkey = CGEventTapHotkeySource()
-    let hid = IOHIDManagerKeypadSource()
-    let accessibilityTrusted = hotkey.isAccessibilityTrusted()
-    let inputMonitoringTrusted = hid.isInputMonitoringTrusted()
-    let socketPath = try? resolveSocketPath()
-    var socketReady = false
-    if let socketPath {
-        socketReady = (try? verifySocketFile(socketPath)) != nil
-    }
-    let healthy = accessibilityTrusted && socketReady
-    let status = healthy ? "ok" : (!socketReady ? "owod_unreachable" : "accessibility_denied")
-    printJSON([
-        "ok": .bool(healthy),
-        "status": .string(status),
-        "service_id": .string(MacroDispatcher.canonicalServiceId),
-        "accessibility_trusted": .bool(accessibilityTrusted),
-        "input_monitoring_trusted": .bool(inputMonitoringTrusted),
-        "socket_path": socketPath.map { .string(redactHomePath($0)) } ?? .null,
-        "socket_verified": .bool(socketReady),
-    ])
+    let report = MacroDaemonRunner.doctorReport(redactPath: redactHomePath)
+    printJSON(report)
     return 0
 }
 
@@ -337,6 +319,10 @@ private final class MacrosWindowSession {
         studioViewModel?.applyConnection(isSynced: synced)
     }
 
+    func applyPermissions(_ snapshot: MacroPermissionsSnapshot) {
+        studioViewModel?.applyPermissions(snapshot)
+    }
+
     func stopApp() {
         guard !stopped else { return }
         stopped = true
@@ -435,6 +421,14 @@ private func runWindowMode(socketArg: String?) -> Int32 {
             session.applyConnection(synced)
         }
     }
+    bridge.onPermissionsUpdated = { snapshot in
+        Task { @MainActor in
+            session.applyPermissions(snapshot)
+        }
+    }
+
+    // Capture NSWorkspace.shared.notificationCenter on @MainActor before spawning the background daemon thread.
+    let wakeCenter = NSWorkspace.shared.notificationCenter
 
     let daemonGroup = DispatchGroup()
     daemonGroup.enter()
@@ -449,6 +443,41 @@ private func runWindowMode(socketArg: String?) -> Int32 {
             reconnectOnDisconnect: true,
             syncConfigOnConnect: true,
             seedWootingDefaultsIfMissing: true,
+            guiCapable: true,
+            openSettingsURL: { urlString in
+                guard let url = URL(string: urlString), shutdownFlag.isRunning() else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { NSWorkspace.shared.open(url) }
+                }
+                final class OpenResult: @unchecked Sendable {
+                    private let lock = NSLock()
+                    var opened = false
+                    func set(_ v: Bool) { lock.lock(); opened = v; lock.unlock() }
+                    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return opened }
+                }
+                let result = OpenResult()
+                let sem = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    result.set(NSWorkspace.shared.open(url))
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + .milliseconds(500))
+                return result.get()
+            },
+            activateAppBeforePrompt: {
+                guard shutdownFlag.isRunning() else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { NSApp.activate(ignoringOtherApps: true) }
+                    return
+                }
+                let sem = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + .milliseconds(250))
+            },
+            wakeNotificationCenter: wakeCenter,
             onPanelOpenTab: { rawTab in
                 let tab = MacrosPanelTab.parse(rawTab)
                 Task { @MainActor in

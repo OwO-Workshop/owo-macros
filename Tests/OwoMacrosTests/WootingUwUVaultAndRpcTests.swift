@@ -724,7 +724,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
         XCTAssertEqual(delRes["deleted"]?.boolValue, true)
         XCTAssertEqual(try vault.loadBindings()?.count, 1)
 
-        // 9. Verify AbilityManifest v2 exposes all 14 commands cleanly
+        // 9. Verify AbilityManifest v2 exposes all 15 commands cleanly
         let manifest = MacroDispatcher.defaultAbilityManifest()
         try manifest.validate()
         let cmdNames = Set(manifest.commands.map(\.name))
@@ -732,7 +732,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
             "macros.inject", "macros.list_layers", "macros.status",
             "macros.list", "macros.upsert", "macros.delete", "macros.trigger",
             "macros.devices", "macros.capture_start", "macros.capture_stop",
-            "macros.panel_open", "macros.panel_close",
+            "macros.panel_open", "macros.panel_close", "macros.request_permission",
         ] {
             XCTAssertTrue(cmdNames.contains(expected), "AbilityManifest missing command \(expected)")
         }
@@ -874,6 +874,12 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try send(.resOk(id: publishId, result: [:]))
+                guard case .req(let permPubId, "state.publish", let permParams) = try recv(),
+                      permParams["key"] == .string("permissions"),
+                      permParams["payload"]?.objectValue?["schema_version"] == .int(1) else {
+                    throw OwoCtlError.invalidFrame("expected initial permissions state")
+                }
+                try send(.resOk(id: permPubId, result: [:]))
                 guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                 try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                 guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }

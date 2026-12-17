@@ -846,6 +846,12 @@ final class OwoMacrosTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: publishId, result: [:])))
+                guard case .req(let permPubId, "state.publish", let permParams) = try recv(),
+                      permParams["key"] == .string("permissions"),
+                      permParams["payload"]?.objectValue?["schema_version"] == .int(1) else {
+                    throw OwoCtlError.invalidFrame("expected initial permissions state")
+                }
+                try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: permPubId, result: [:])))
                 guard case .req(let sId, "events.subscribe", _) = try recv() else {
                     throw OwoCtlError.invalidFrame("expected events.subscribe")
                 }
@@ -1258,6 +1264,12 @@ final class OwoMacrosTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try send(.resOk(id: publishId, result: [:]))
+                guard case .req(let permPubId, "state.publish", let permParams) = try recv(),
+                      permParams["key"] == .string("permissions"),
+                      permParams["payload"]?.objectValue?["schema_version"] == .int(1) else {
+                    throw OwoCtlError.invalidFrame("expected initial permissions state")
+                }
+                try send(.resOk(id: permPubId, result: [:]))
                 guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                 try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                 guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
@@ -1463,6 +1475,12 @@ final class OwoMacrosTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected initial pause state")
                 }
                 try send(.resOk(id: publishId, result: [:]))
+                guard case .req(let permPubId, "state.publish", let permParams) = try recv(),
+                      permParams["key"] == .string("permissions"),
+                      permParams["payload"]?.objectValue?["schema_version"] == .int(1) else {
+                    throw OwoCtlError.invalidFrame("expected initial permissions state")
+                }
+                try send(.resOk(id: permPubId, result: [:]))
                 guard case .req(let sId, "events.subscribe", let subParams) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                 let topics = subParams["topics"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                 state.setTopics(topics)
@@ -1771,6 +1789,12 @@ final class OwoMacrosTests: XCTestCase {
                         throw OwoCtlError.invalidFrame("expected initial pause state")
                     }
                     try send(.resOk(id: publishId, result: [:]))
+                    guard case .req(let permPubId, "state.publish", let permParams) = try recv(),
+                          permParams["key"] == .string("permissions"),
+                          permParams["payload"]?.objectValue?["schema_version"] == .int(1) else {
+                        throw OwoCtlError.invalidFrame("expected initial permissions state")
+                    }
+                    try send(.resOk(id: permPubId, result: [:]))
                     guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                     try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                     guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
@@ -1888,6 +1912,12 @@ final class OwoMacrosTests: XCTestCase {
                         throw OwoCtlError.invalidFrame("expected initial pause state")
                     }
                     try send(.resOk(id: publishId, result: [:]))
+                    guard case .req(let permPubId, "state.publish", let permParams) = try recv(),
+                          permParams["key"] == .string("permissions"),
+                          permParams["payload"]?.objectValue?["schema_version"] == .int(1) else {
+                        throw OwoCtlError.invalidFrame("expected initial permissions state")
+                    }
+                    try send(.resOk(id: permPubId, result: [:]))
                     guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("events.subscribe") }
                     try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                     guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
