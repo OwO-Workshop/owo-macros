@@ -574,6 +574,94 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         XCTAssertFalse(windowController.isVisible)
     }
 
+    @MainActor
+    func testStudioPanelSingleClickToggleAndHidesOnDeactivate() throws {
+        final class RefreshCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let clock = ManualClock(initialMs: 6_000)
+        let refreshes = RefreshCounter()
+        let dispatcher = MacroDispatcher(clock: clock, sink: PresetSpySink())
+        dispatcher.devicesProvider = {
+            refreshes.increment()
+            return []
+        }
+        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: .default)
+
+        @MainActor
+        final class SimulatedWindowState {
+            var panelVisible = false
+            var appActive = false
+        }
+        let windowState = SimulatedWindowState()
+        let controller = MacrosStudioWindowController(
+            viewModel: vm,
+            isPanelVisible: { windowState.panelVisible },
+            isAppActive: { windowState.appActive }
+        )
+
+        // 1. Panel must not auto-hide when user switches to another app.
+        XCTAssertFalse(controller.hidesOnDeactivate)
+
+        // 2. Click 1 when closed opens on first click.
+        let beforeInitialOpen = refreshes.count
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertGreaterThan(refreshes.count, beforeInitialOpen)
+
+        // 3. Stale viewModel.isVisible == true while OS panel is hidden (panel.isVisible == false)
+        // must still open on click 1 instead of silently calling close().
+        windowState.panelVisible = false
+        windowState.appActive = true
+        let beforeStaleRecovery = refreshes.count
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertGreaterThan(refreshes.count, beforeStaleRecovery)
+
+        // 4. Visible but unfocused & unpinned panel raises on click 1 instead of closing.
+        windowState.panelVisible = true
+        windowState.appActive = false
+        XCTAssertFalse(vm.isPinned)
+        let beforeUnfocusedRaise = refreshes.count
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertGreaterThan(refreshes.count, beforeUnfocusedRaise)
+
+        // 5. Visible and active panel closes on click 1.
+        windowState.panelVisible = true
+        windowState.appActive = true
+        let beforeActiveClose = refreshes.count
+        controller.toggle(activateApp: false)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertEqual(refreshes.count, beforeActiveClose)
+
+        // 6. Visible and pinned panel closes on click 1 even when app is inactive.
+        controller.open(tab: nil, activateApp: false)
+        XCTAssertEqual(controller.togglePin(), .floating)
+        windowState.panelVisible = true
+        windowState.appActive = false
+        controller.toggle(activateApp: false)
+        XCTAssertFalse(controller.isVisible)
+
+        // 7. External AppKit close (windowWillClose) resets viewModel.isVisible via wired delegate.
+        controller.open(tab: nil, activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(controller.windowDelegate === controller)
+        controller.windowDelegate?.windowWillClose?(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertFalse(controller.isVisible)
+
+        // 8. Default live predicates remain safe when called headless (NSApp may be nil).
+        let liveController = MacrosStudioWindowController(viewModel: vm)
+        XCTAssertFalse(liveController.hidesOnDeactivate)
+        liveController.toggle(activateApp: false)
+        XCTAssertTrue(liveController.isVisible)
+        liveController.close()
+        XCTAssertFalse(liveController.isVisible)
+    }
+
     // MARK: - 4. StatusItemController Glyph & Minimal 3-Item Menu
 
     @MainActor
