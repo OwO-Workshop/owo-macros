@@ -1065,7 +1065,27 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(reportOk["input_monitoring_status"], .string("granted"))
     }
 
-    // MARK: - 6. bundle-app.sh Unified Signing Contract & Info.plist NSHighResolutionCapable
+    // MARK: - 6. bundle-app.sh Unified Signing Contract & Info.plist Metadata
+
+    func testPackagingInfoPlistHasNonEmptyMicrophoneUsageDescription() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistURL = repoRoot.appendingPathComponent("Packaging/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try XCTUnwrap(
+            try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+        )
+        let usageDescription = try XCTUnwrap(
+            plist["NSMicrophoneUsageDescription"] as? String,
+            "Packaging/Info.plist must declare NSMicrophoneUsageDescription so macOS TCC prompts instead of aborting mic-recording shell macros"
+        )
+        XCTAssertFalse(
+            usageDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "NSMicrophoneUsageDescription must not be empty"
+        )
+    }
 
     func testBundleAppScriptEnforcesSignOrderCanonicalIdUnifiedDRAndNoSignMode() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
@@ -1109,6 +1129,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(plist["CFBundleIdentifier"] as? String, "dev.owo.macrosd")
         XCTAssertEqual(plist["NSHighResolutionCapable"] as? Bool, true)
+        XCTAssertFalse(
+            ((plist["NSMicrophoneUsageDescription"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+        )
 
         // 2. Developer ID dry-run: --sign strictly precedes --options runtime, includes --timestamp, -i dev.owo.macrosd, unified Dev<->Prod DR.
         let (devIdRc, devIdOut) = try runBundle(
