@@ -959,11 +959,13 @@ private final class StudioFieldCell: NSTextFieldCell {
 ///
 /// Pure AppKit, zero SwiftUI, zero WebViews, zero network calls.
 @MainActor
-public final class MacrosStudioWindowController: NSObject {
+public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     public let layout: MacrosStudioLayout
     public let viewModel: MacrosStudioViewModel
 
     private let panel: MacrosStudioPanel
+    private let panelVisibleOverride: (@MainActor () -> Bool)?
+    private let appActiveOverride: (@MainActor () -> Bool)?
     private let rootView: FlippedMacrosView
     private let leftRailView: FlippedMacrosView
     private let dividerView: NSView
@@ -1002,8 +1004,10 @@ public final class MacrosStudioWindowController: NSObject {
 
     public var windowFrame: NSRect { panel.frame }
     var contentView: NSView { rootView }
+    var windowDelegate: NSWindowDelegate? { panel.delegate }
     public var windowLevel: NSWindow.Level { panel.level }
     public var isVisible: Bool { viewModel.isVisible }
+    public var hidesOnDeactivate: Bool { panel.hidesOnDeactivate }
     public var currentTheme: MacrosBiomePalette { viewModel.theme }
     public var effectiveAppearanceName: NSAppearance.Name? { panel.appearance?.name }
     public var hasShellScriptEditor: Bool { addShellScriptView != nil }
@@ -1016,10 +1020,14 @@ public final class MacrosStudioWindowController: NSObject {
 
     public init(
         viewModel: MacrosStudioViewModel,
-        layout: MacrosStudioLayout = MacrosStudioLayout()
+        layout: MacrosStudioLayout = MacrosStudioLayout(),
+        isPanelVisible: (@MainActor () -> Bool)? = nil,
+        isAppActive: (@MainActor () -> Bool)? = nil
     ) {
         self.viewModel = viewModel
         self.layout = layout
+        self.panelVisibleOverride = isPanelVisible
+        self.appActiveOverride = isAppActive
 
         let initialTheme = viewModel.theme
         let contentRect = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
@@ -1035,6 +1043,7 @@ public final class MacrosStudioWindowController: NSObject {
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         panel.appearance = NSAppearance(named: initialTheme.isLight ? .aqua : .darkAqua)
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
 
@@ -1112,6 +1121,8 @@ public final class MacrosStudioWindowController: NSObject {
 
         super.init()
 
+        panel.delegate = self
+
         leftRailView.addSubview(brandTitleLabel)
         leftRailView.addSubview(syncBadgeLabel)
 
@@ -1167,7 +1178,7 @@ public final class MacrosStudioWindowController: NSObject {
         viewModel.setVisible(true)
         panel.level = viewModel.windowLevel
         if activateApp {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp?.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
         renderAll(forceRebuild: true)
@@ -1178,8 +1189,16 @@ public final class MacrosStudioWindowController: NSObject {
         panel.orderOut(nil)
     }
 
-    public func toggle(activateApp: Bool = true) {
+    public func windowWillClose(_ notification: Notification) {
         if viewModel.isVisible {
+            viewModel.setVisible(false)
+        }
+    }
+
+    public func toggle(activateApp: Bool = true) {
+        let panelVisible = panelVisibleOverride?() ?? panel.isVisible
+        let appActive = appActiveOverride?() ?? (NSApp?.isActive ?? false)
+        if panelVisible && (appActive || viewModel.isPinned) {
             close()
         } else {
             open(tab: nil, activateApp: activateApp)
