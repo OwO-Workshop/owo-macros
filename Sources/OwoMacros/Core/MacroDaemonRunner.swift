@@ -361,6 +361,12 @@ final class SocketDirWatcher: @unchecked Sendable {
         self.watchedPath = path
         src.resume()
         oldSource?.cancel()
+
+        // Close the TOCTOU window where `targetDirPath` is created after falling back to an ancestor
+        // but before the ancestor DispatchSource resumes.
+        if path != targetDirPath, Darwin.access(targetDirPath, F_OK) == 0 {
+            installWatchLocked(forceReopen: false)
+        }
     }
 }
 
