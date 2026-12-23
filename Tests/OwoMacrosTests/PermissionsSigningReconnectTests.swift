@@ -561,7 +561,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(snap.schemaVersion, 1)
         XCTAssertEqual(snap.serviceId, "macros")
         XCTAssertEqual(snap.guiCapable, true)
-        XCTAssertEqual(snap.items.map(\.id), ["accessibility", "input_monitoring"])
+        XCTAssertEqual(snap.items.map(\.id), ["accessibility", "input_monitoring", "automation"])
         XCTAssertEqual(snap.summaryState, .alert)
 
         let optionalHidSnap = MacroPermissionsSnapshot.make(
@@ -1096,6 +1096,19 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             true,
             "Packaging/OwOMacros.entitlements must enable com.apple.security.device.audio-input for Hardened Runtime TCC microphone prompts"
         )
+        let appleEventsUsage = try XCTUnwrap(
+            plist["NSAppleEventsUsageDescription"] as? String,
+            "Packaging/Info.plist must declare NSAppleEventsUsageDescription so Automation / osascript macros do not fail with -1743"
+        )
+        XCTAssertFalse(
+            appleEventsUsage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "NSAppleEventsUsageDescription must not be empty"
+        )
+        XCTAssertEqual(
+            entitlements["com.apple.security.automation.apple-events"] as? Bool,
+            true,
+            "Packaging/OwOMacros.entitlements must enable com.apple.security.automation.apple-events for Hardened Runtime AppleEvents"
+        )
     }
 
     func testBundleAppScriptEnforcesSignOrderCanonicalIdUnifiedDRAndNoSignMode() throws {
@@ -1165,6 +1178,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(devIdOut.contains("certificate leaf[subject.OU] = \"TEAM123456\""), devIdOut)
         XCTAssertTrue(devIdOut.contains("1.2.840.113635.100.6.2.6") && devIdOut.contains("1.2.840.113635.100.6.1.13"), devIdOut)
         XCTAssertTrue(devIdOut.contains("1.2.840.113635.100.6.2.1") && devIdOut.contains("1.2.840.113635.100.6.1.2"), devIdOut)
+        XCTAssertTrue(devIdOut.contains("DRY_RUN_VERIFY: [codesign] [--verify] [--deep] [--strict] [-v]"), devIdOut)
 
         // 3. Apple Development dry-run: uses --timestamp=none and the exact same unified Dev<->Prod DR.
         let (appleDevRc, appleDevOut) = try runBundle(
@@ -1233,5 +1247,455 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         let loaded = try XCTUnwrap(try vault.loadBindings())
         XCTAssertEqual(loaded, [editedSameId], "headless loadBindings must strip stock Cmd+O hijack while preserving user-rebound keys")
+    }
+
+    // MARK: - 7. Issue #42: AppleEvents Pre-flight, Zero Focus-Steal Accessibility, One-Click Relaunch & auth.perm_report
+
+    func testAppleEventsPreflightStatusMappingAndOsascriptPreflight() {
+        XCTAssertEqual(AppleEventsPreflight.mapStatus(noErr), .granted)
+        XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(errAEEventWouldRequireUserConsent)), .notDetermined)
+        XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(procNotFound)), .notDetermined)
+        XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(paramErr)), .notDetermined)
+        XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(errAEEventNotPermitted)), .denied)
+
+        XCTAssertEqual(
+            AppleEventsPreflight.inferredTargetBundleId(
+                command: "/usr/bin/osascript",
+                args: ["-e", "tell application \"System Events\" to keystroke \"a\""]
+            ),
+            "com.apple.systemevents"
+        )
+        XCTAssertEqual(
+            AppleEventsPreflight.inferredTargetBundleId(
+                command: "/bin/zsh",
+                args: ["-lc", "osascript -e 'tell application \"Finder\" to activate'"]
+            ),
+            "com.apple.finder"
+        )
+        XCTAssertEqual(
+            AppleEventsPreflight.inferredTargetBundleId(
+                command: "/bin/sh",
+                args: ["-c", "osascript -e \"tell application \\\"Finder\\\" to activate\""]
+            ),
+            "com.apple.finder"
+        )
+        XCTAssertEqual(
+            AppleEventsPreflight.inferredTargetBundleId(
+                command: "osascript",
+                args: ["-e", "tell application id \"com.example.App\" to activate"]
+            ),
+            "com.example.App"
+        )
+        XCTAssertNil(
+            AppleEventsPreflight.inferredTargetBundleId(
+                command: "osascript",
+                args: ["-e", "tell application id \"..\" to activate"]
+            )
+        )
+        XCTAssertNil(
+            AppleEventsPreflight.inferredTargetBundleId(command: "/bin/echo", args: ["osascript", "System Events"])
+        )
+
+        // Healthy snapshot with optional automation == .notDetermined omits automation from auth.perm_report
+        // so owo-authd does not pin auth:permissions.local to Alert on Macs with no AppleScript history.
+        let healthySnap = MacroPermissionsSnapshot.make(
+            accessibilityTrusted: true,
+            inputMonitoringStatus: .granted,
+            automationStatus: .notDetermined
+        )
+        let healthyReport = healthySnap.authPermReportArguments()
+        XCTAssertEqual(
+            healthyReport["permissions"],
+            .array([
+                .object(["permission": .string("accessibility"), "status": .string("granted")]),
+                .object(["permission": .string("input_monitoring"), "status": .string("granted")]),
+            ])
+        )
+        let deniedAutoSnap = MacroPermissionsSnapshot.make(
+            accessibilityTrusted: true,
+            inputMonitoringStatus: .granted,
+            automationStatus: .denied
+        )
+        XCTAssertEqual(deniedAutoSnap.authPermReportArguments()["permissions"]?.arrayValue?.count, 3)
+
+        final class CheckedBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var targets: [String] = []
+            func append(_ t: String) { lock.lock(); targets.append(t); lock.unlock() }
+            func all() -> [String] { lock.lock(); defer { lock.unlock() }; return targets }
+        }
+        let checked = CheckedBox()
+        let deniedExecutor = SystemMacroActionExecutor(
+            accessibilityChecker: { true },
+            appleEventsChecker: { bundleId in
+                checked.append(bundleId)
+                return .denied
+            }
+        )
+        let deniedExp = expectation(description: "osascript preflight fails closed on denied Automation")
+        deniedExecutor.executeShellCommand(
+            command: "/usr/bin/osascript",
+            args: ["-e", "tell application \"System Events\" to return 1"],
+            cwd: nil
+        ) { result in
+            if case .failure(let err) = result,
+               let aeErr = err as? MacroAutomationError,
+               aeErr == .appleEventsPermissionDenied(targetBundleId: "com.apple.systemevents")
+            {
+                deniedExp.fulfill()
+            } else {
+                XCTFail("Expected appleEventsPermissionDenied, got \(result)")
+            }
+        }
+        wait(for: [deniedExp], timeout: 2.0)
+        XCTAssertEqual(checked.all(), ["com.apple.systemevents"])
+    }
+
+    func testAccessibilityRetriesNeverStealFocusOrLoopPromptsAcross5SecondIntervals() {
+        let clock = ManualClock(initialMs: 1_000)
+        let hotkey = MutableMockHotkeySource(axTrusted: false, promptGrantsOnCall: false)
+        let hid = MutableMockHidSource(status: .denied)
+
+        final class FocusSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            var activations = 0
+            var settingsOpens: [String] = []
+            func recordActivate() { lock.lock(); activations += 1; lock.unlock() }
+            func recordOpen(_ u: String) { lock.lock(); settingsOpens.append(u); lock.unlock() }
+            func snapshot() -> (activations: Int, opens: [String]) {
+                lock.lock(); defer { lock.unlock() }; return (activations, settingsOpens)
+            }
+        }
+        let spy = FocusSpy()
+        let coordinator = MacroPermissionCoordinator(
+            hotkeySource: hotkey,
+            hidSource: hid,
+            clock: clock,
+            guiCapable: true,
+            appleEventsStatusChecker: { .notDetermined },
+            openSettingsURL: { url in spy.recordOpen(url); return true },
+            activateAppBeforePrompt: { spy.recordActivate() }
+        )
+
+        // 1. Background action-time retry MUST NOT call activateAppBeforePrompt or open Settings,
+        //    and MUST NOT re-prompt every 5 seconds while denied.
+        let first = coordinator.handleActionTimeMissingPermission(.accessibility)
+        XCTAssertEqual(first?.actionTaken, "prompted")
+        XCTAssertEqual(hotkey.counts().prompts, 1)
+        XCTAssertEqual(spy.snapshot().activations, 0, "background retry must never steal focus")
+        XCTAssertEqual(spy.snapshot().opens, [], "background retry must never launch System Settings")
+
+        for _ in 0..<4 {
+            clock.advance(ms: 6_000)
+            let retry = coordinator.handleActionTimeMissingPermission(.accessibility)
+            XCTAssertEqual(retry?.actionTaken, "rechecked", "subsequent retries past 5s must only non-prompting recheck")
+        }
+        XCTAssertEqual(hotkey.counts().prompts, 1, "Accessibility prompt must never loop every 5 seconds")
+        XCTAssertEqual(spy.snapshot().activations, 0, "focus must never be stolen across retry loop")
+        XCTAssertEqual(spy.snapshot().opens, [])
+
+        // 2. Explicit user Allow after already prompted deep-links Settings instead of re-prompting.
+        let explicitAuto = coordinator.requestPermission(permission: .accessibility, mode: .auto)
+        XCTAssertEqual(explicitAuto.actionTaken, "opened_settings")
+        XCTAssertEqual(hotkey.counts().prompts, 1)
+        XCTAssertEqual(spy.snapshot().opens, [MacroPermissionId.accessibility.settingsURL])
+
+        // 3. Granting Accessibility resets the latch cleanly.
+        hotkey.setAccessibilityTrusted(true)
+        let grantedSnap = coordinator.currentSnapshot()
+        XCTAssertEqual(grantedSnap.item(for: .accessibility)?.status, .granted)
+        hotkey.setAccessibilityTrusted(false)
+        XCTAssertEqual(coordinator.currentSnapshot().item(for: .accessibility)?.canPrompt, true)
+    }
+
+    @MainActor
+    func testOneClickRelaunchInStudioBannerKeypadRowAndTier5ControlPlane() async throws {
+        // 1. Pure command planner uses positional args (zero shell injection), bounded wait, and forwards CLI args.
+        let appCmd = MacrosRelauncher.planCommand(
+            currentPid: 4242,
+            bundlePath: "/Applications/OwO Macros's \"Test\".app",
+            executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
+            processArguments: ["-psn_0_123", "--socket", "/tmp/custom.sock"]
+        )
+        XCTAssertEqual(appCmd.executablePath, "/bin/sh")
+        XCTAssertEqual(appCmd.arguments.prefix(3), ["-c", appCmd.arguments[1], "_"])
+        XCTAssertEqual(appCmd.arguments[3], "4242")
+        XCTAssertEqual(appCmd.arguments[4], "/Applications/OwO Macros's \"Test\".app")
+        XCTAssertEqual(Array(appCmd.arguments.dropFirst(5)), ["--socket", "/tmp/custom.sock"])
+        XCTAssertTrue(appCmd.arguments[1].contains("-lt 100"), "wait loop must be bounded")
+        XCTAssertTrue(appCmd.arguments[1].contains("/usr/bin/open"), "must use full /usr/bin/open path")
+        XCTAssertFalse(appCmd.arguments[1].contains("4242"), "pid must be passed positionally, not interpolated")
+        XCTAssertFalse(appCmd.arguments[1].contains("Test"), "bundle path must be passed positionally, not interpolated")
+
+        var spawnedCmd: MacrosRelauncher.LaunchCommand?
+        var shutdownCalled = false
+        let ok = MacrosRelauncher.relaunchCurrentProcess(
+            currentPid: 99,
+            bundlePath: "/Applications/OwO Macros.app",
+            executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
+            processArguments: [],
+            environment: [:],
+            spawn: { spawnedCmd = $0 },
+            initiateShutdown: { shutdownCalled = true }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertNotNil(spawnedCmd)
+        XCTAssertTrue(shutdownCalled)
+
+        // Under launchd KeepAlive supervision (dev.owo.macrosd), skip spawning `open` and exit cleanly for respawn.
+        var launchdSpawned = false
+        var launchdShutdown = false
+        let launchdOk = MacrosRelauncher.relaunchCurrentProcess(
+            currentPid: 99,
+            bundlePath: "/Applications/OwO Macros.app",
+            executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
+            processArguments: ["--socket", "/tmp/owod.sock"],
+            environment: ["LAUNCH_JOB_LABEL": "dev.owo.macrosd"],
+            spawn: { _ in launchdSpawned = true },
+            initiateShutdown: { launchdShutdown = true }
+        )
+        XCTAssertTrue(launchdOk)
+        XCTAssertFalse(launchdSpawned, "launchd-supervised job should exit cleanly without racing open")
+        XCTAssertTrue(launchdShutdown)
+
+        // 2. Tier 5 manifest & owner handler for macros.relaunch.
+        let manifest = MacroDispatcher.defaultAbilityManifest()
+        try manifest.validate()
+        XCTAssertTrue(manifest.commands.contains(where: { $0.name == "macros.relaunch" }))
+
+        final class RelaunchFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func bump() -> Bool { lock.lock(); count += 1; lock.unlock(); return true }
+            func value() -> Int { lock.lock(); defer { lock.unlock() }; return count }
+        }
+        let relaunchFlag = RelaunchFlag()
+        let dispatcher = MacroDispatcher(clock: ManualClock(), sink: StandaloneControlPlaneSink())
+        XCTAssertEqual(
+            try dispatcher.handleServiceCall(action: "relaunch", arguments: [:])["relaunching"],
+            .bool(false)
+        )
+        dispatcher.onRelaunch = { relaunchFlag.bump() }
+        let relaunchRes = try dispatcher.handleServiceCall(action: "relaunch", arguments: [:])
+        XCTAssertEqual(relaunchRes["relaunching"], .bool(true))
+        XCTAssertEqual(relaunchRes["reason"], .string("relaunch_scheduled"))
+        XCTAssertEqual(relaunchFlag.value(), 1)
+
+        // 3. Studio Banner & Keypad row render one-click Relaunch buttons when requiresRestart == true
+        //    and route strictly through service.call("macros", "relaunch").
+        var capturedCalls: [ServiceCallParams] = []
+        let vm = MacrosStudioViewModel(
+            dispatcher: dispatcher,
+            isSyncedToOwod: true,
+            controlCall: { call in
+                capturedCalls.append(call)
+                return ["relaunching": .bool(true), "reason": .string("relaunch_scheduled")]
+            },
+            onOpenSystemSettings: { _ in },
+            onRevealVault: { _ in }
+        )
+        let controller = MacrosStudioWindowController(viewModel: vm)
+        vm.applyPermissions(MacroPermissionsSnapshot.make(
+            accessibilityTrusted: true,
+            inputMonitoringStatus: .granted,
+            automationStatus: .notDetermined,
+            guiCapable: true,
+            inputMonitoringRequiresRestart: true
+        ))
+        XCTAssertTrue(controller.hasBannerRelaunchButton)
+        controller.triggerBannerRelaunch()
+        await vm.pendingCommand?.value
+
+        vm.selectTab(.keypad)
+        XCTAssertTrue(controller.hasKeypadRelaunchButton)
+        controller.triggerKeypadRelaunch()
+        await vm.pendingCommand?.value
+
+        XCTAssertEqual(capturedCalls.map(\.serviceId), ["macros", "macros"])
+        XCTAssertEqual(capturedCalls.map(\.action), ["relaunch", "relaunch"])
+        XCTAssertEqual(vm.lastFeedbackMessage, "Relaunching OwO Macros…")
+    }
+
+    func testDaemonReportsLiveTCCStatusToAuthdAndHandlesRelaunchOverSocket() throws {
+        let baseDir = "/tmp/owo-auth-rep-\(UUID().uuidString.prefix(8))"
+        let sockPath = "\(baseDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        let hotkey = MutableMockHotkeySource(axTrusted: false)
+        let hid = MutableMockHidSource(status: .notDetermined)
+        let distCenter = NotificationCenter()
+
+        final class SharedState: @unchecked Sendable {
+            private let lock = NSLock()
+            var keepRunning = true
+            var authReports: [[String: JSONValue]] = []
+            var relaunchCount = 0
+            var serverErr: Error?
+            func stop() { lock.lock(); keepRunning = false; lock.unlock() }
+            func shouldRun() -> Bool { lock.lock(); defer { lock.unlock() }; return keepRunning }
+            func addReport(_ args: [String: JSONValue]) { lock.lock(); authReports.append(args); lock.unlock() }
+            func bumpRelaunch() -> Bool { lock.lock(); relaunchCount += 1; lock.unlock(); return true }
+            func setErr(_ e: Error) { lock.lock(); serverErr = e; lock.unlock() }
+            func snapshot() -> ([[String: JSONValue]], Int, Error?) {
+                lock.lock(); defer { lock.unlock() }; return (authReports, relaunchCount, serverErr)
+            }
+        }
+        let shared = SharedState()
+        let firstReportExp = expectation(description: "initial auth.perm_report received on connect")
+        let updatedReportExp = expectation(description: "live updated auth.perm_report received after TCC grant")
+        let serverDone = expectation(description: "mock owod completed auth.perm_report and macros.relaunch")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let conn = try listener.acceptVerified(timeoutMs: 3_000)
+                defer { conn.close() }
+
+                // Handshake + advertise online `auth` service in service.discover.
+                guard case .req(let hId, "hello", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("hello")
+                }
+                try Self.sendEnvelope(conn, .resOk(id: hId, result: try encodeToJSONObject(HelloResult(
+                    daemonVersion: "2.0.0", sessionId: "ses_aaaa1111bbbb2222",
+                    pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_auth_t", hubEpoch: 1
+                ))))
+                guard case .req(let rId, "service.register", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("service.register")
+                }
+                try Self.sendEnvelope(conn, .resOk(id: rId, result: try encodeToJSONObject(RegisterResult(
+                    registered: true, serviceId: "macros", registryRev: 1
+                ))))
+                guard case .req(let pId, "state.publish", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("pause state.publish")
+                }
+                try Self.sendEnvelope(conn, .resOk(id: pId, result: [:]))
+                guard case .req(let permId, "state.publish", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("permissions state.publish")
+                }
+                try Self.sendEnvelope(conn, .resOk(id: permId, result: [:]))
+                guard case .req(let sId, "events.subscribe", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("events.subscribe")
+                }
+                try Self.sendEnvelope(conn, .resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(
+                    subscribed: ["hw.input.key", "config.changed", "owo.theme.changed"], hubEpoch: 1, seq: 1
+                ))))
+                guard case .req(let wId, "state.watch", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("state.watch")
+                }
+                try Self.sendEnvelope(conn, .resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(
+                    subscribed: true, snapshot: [], hubEpoch: 1, seq: 1
+                ))))
+                guard case .req(let dId, "service.discover", _) = try Self.recvEnvelope(conn) else {
+                    throw OwoCtlError.invalidFrame("service.discover")
+                }
+                let authProduct = ProductAbilitiesRecord(
+                    serviceId: "auth",
+                    version: "2.0.0",
+                    online: true,
+                    capabilities: ["commands", "state"],
+                    abilities: AbilityManifest()
+                )
+                try Self.sendEnvelope(conn, .resOk(id: dId, result: try encodeToJSONObject(
+                    ServiceDiscoverResult(products: [authProduct])
+                )))
+
+                // Expect initial service.call("auth", "perm_report") immediately after discover!
+                guard case .req(let rep1Id, "service.call", let rep1Params) = try Self.recvEnvelope(conn),
+                      rep1Params["service_id"] == .string("auth"),
+                      rep1Params["action"] == .string("perm_report"),
+                      let rep1Args = rep1Params["arguments"]?.objectValue
+                else {
+                    throw OwoCtlError.invalidFrame("expected initial auth.perm_report")
+                }
+                shared.addReport(rep1Args)
+                try Self.sendEnvelope(conn, .resOk(id: rep1Id, result: ["reported_count": .int(3)]))
+                firstReportExp.fulfill()
+
+                // Flip Accessibility to granted and post com.apple.accessibility.api -> expect state.publish + updated auth.perm_report.
+                hotkey.setAccessibilityTrusted(true)
+                distCenter.post(name: DaemonInputLoop.accessibilityNotificationName, object: nil)
+
+                var gotUpdatedReport = false
+                while !gotUpdatedReport {
+                    let env = try Self.recvEnvelope(conn)
+                    switch env {
+                    case .req(let id, "state.publish", _):
+                        try Self.sendEnvelope(conn, .resOk(id: id, result: [:]))
+                    case .req(let id, "service.call", let params)
+                        where params["service_id"] == .string("auth") && params["action"] == .string("perm_report"):
+                        if let args = params["arguments"]?.objectValue {
+                            shared.addReport(args)
+                        }
+                        // Return a remoteError on update to also verify fail-soft behavior (daemon stays connected).
+                        try Self.sendEnvelope(conn, .resErr(id: id, error: ErrorObject(
+                            code: .unavailable, message: "authd restarting"
+                        )))
+                        gotUpdatedReport = true
+                        updatedReportExp.fulfill()
+                    default:
+                        continue
+                    }
+                }
+
+                // Verify daemon stayed connected and serves macros.relaunch cleanly.
+                try Self.sendEnvelope(conn, .req(id: 77, method: "service.call", params: [
+                    "service_id": .string("macros"),
+                    "action": .string("relaunch"),
+                    "arguments": .object([:]),
+                ]))
+                guard case .resOk(let replyId, let replyObj) = try Self.recvEnvelope(conn),
+                      replyId == 77,
+                      replyObj["relaunching"] == .bool(true)
+                else {
+                    throw OwoCtlError.invalidFrame("expected macros.relaunch resOk")
+                }
+            } catch {
+                shared.setErr(error)
+            }
+            serverDone.fulfill()
+        }
+
+        let runnerDone = expectation(description: "runner exited cleanly")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let code = MacroDaemonRunner.run(
+                socketPath: sockPath,
+                once: false,
+                hotkeySource: hotkey,
+                hidSource: hid,
+                baseBindings: MacroDispatcher.defaultWootingUwUBindings(),
+                appleEventsStatusChecker: { .granted },
+                distributedNotificationCenter: distCenter,
+                appNotificationCenter: NotificationCenter(),
+                onRelaunch: { shared.bumpRelaunch() },
+                shouldContinue: { shared.shouldRun() },
+                onError: { _, _, _ in }
+            )
+            XCTAssertEqual(code, 0)
+            runnerDone.fulfill()
+        }
+
+        wait(for: [firstReportExp, updatedReportExp, serverDone], timeout: 6.0)
+        shared.stop()
+        wait(for: [runnerDone], timeout: 3.0)
+
+        let (reports, relaunchCount, serverErr) = shared.snapshot()
+        XCTAssertNil(serverErr)
+        XCTAssertEqual(relaunchCount, 1)
+        XCTAssertEqual(reports.count, 2)
+
+        // Verify strict owo-authd PermReportRequest schema (bundle_id + permissions[{permission, status}], zero unknown keys).
+        let first = reports[0]
+        XCTAssertEqual(Set(first.keys), ["bundle_id", "permissions"])
+        XCTAssertEqual(first["bundle_id"], .string("dev.owo.macrosd"))
+        let firstEntries = try XCTUnwrap(first["permissions"]?.arrayValue)
+        XCTAssertEqual(firstEntries.count, 3)
+        XCTAssertEqual(firstEntries[0], .object(["permission": .string("accessibility"), "status": .string("denied")]))
+        XCTAssertEqual(firstEntries[1], .object(["permission": .string("input_monitoring"), "status": .string("not_determined")]))
+        XCTAssertEqual(firstEntries[2], .object(["permission": .string("automation"), "status": .string("granted")]))
+
+        let secondEntries = try XCTUnwrap(reports[1]["permissions"]?.arrayValue)
+        XCTAssertEqual(secondEntries[0], .object(["permission": .string("accessibility"), "status": .string("granted")]))
     }
 }

@@ -180,13 +180,19 @@ public protocol MacroActionExecutor: AnyObject, Sendable {
 /// Production `MacroActionExecutor` backed by `Foundation.Process`, `NSPasteboard`, and fail-closed `Cmd+V`.
 public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Sendable {
     public typealias AccessibilityChecker = @Sendable () -> Bool
+    public typealias AppleEventsChecker = @Sendable (String) -> MacroPermissionStatus
 
     private let queue = DispatchQueue(label: "dev.owo.macros.action-executor", qos: .userInitiated)
     private let pasteboardLock = NSLock()
     private let accessibilityChecker: AccessibilityChecker
+    private let appleEventsChecker: AppleEventsChecker
 
-    public init(accessibilityChecker: @escaping AccessibilityChecker = { AXIsProcessTrusted() }) {
+    public init(
+        accessibilityChecker: @escaping AccessibilityChecker = { AXIsProcessTrusted() },
+        appleEventsChecker: @escaping AppleEventsChecker = { AppleEventsPreflight.checkStatus(targetBundleId: $0) }
+    ) {
         self.accessibilityChecker = accessibilityChecker
+        self.appleEventsChecker = appleEventsChecker
     }
 
     public func executeShellCommand(
@@ -195,10 +201,16 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
         cwd: String?,
         completion: @escaping @Sendable (Result<Int32, Error>) -> Void
     ) {
-        queue.async {
+        queue.async { [appleEventsChecker] in
             let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 completion(.failure(OwoCtlError.invalidParams("shell_command requires non-empty command")))
+                return
+            }
+            if let targetBundleId = AppleEventsPreflight.inferredTargetBundleId(command: trimmed, args: args),
+                appleEventsChecker(targetBundleId) == .denied
+            {
+                completion(.failure(MacroAutomationError.appleEventsPermissionDenied(targetBundleId: targetBundleId)))
                 return
             }
             let process = Process()

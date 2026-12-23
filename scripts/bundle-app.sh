@@ -218,16 +218,26 @@ if [ -z "$(printf '%s' "$MIC_USAGE_KEY" | tr -d '[:space:]')" ]; then
   echo "ERROR: Packaging/Info.plist must declare a non-empty NSMicrophoneUsageDescription so macOS TCC prompts instead of aborting mic-recording shell macros" >&2
   exit 1
 fi
+AE_USAGE_KEY="$(/usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "$BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+if [ -z "$(printf '%s' "$AE_USAGE_KEY" | tr -d '[:space:]')" ]; then
+  echo "ERROR: Packaging/Info.plist must declare a non-empty NSAppleEventsUsageDescription so macOS TCC prompts instead of failing osascript/Automation macros with -1743" >&2
+  exit 1
+fi
 
 ENTITLEMENTS_FILE="$ROOT_DIR/Packaging/OwOMacros.entitlements"
 if [ ! -s "$ENTITLEMENTS_FILE" ]; then
-  echo "ERROR: Hardened Runtime entitlements missing at $ENTITLEMENTS_FILE (required for com.apple.security.device.audio-input so macOS TCC prompts instead of silently denying mic access)" >&2
+  echo "ERROR: Hardened Runtime entitlements missing at $ENTITLEMENTS_FILE (required for com.apple.security.device.audio-input and com.apple.security.automation.apple-events)" >&2
   exit 1
 fi
 plutil -lint "$ENTITLEMENTS_FILE"
 AUDIO_INPUT_ENTITLEMENT="$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input" "$ENTITLEMENTS_FILE" 2>/dev/null || true)"
 if [ "$AUDIO_INPUT_ENTITLEMENT" != "true" ]; then
   echo "ERROR: $ENTITLEMENTS_FILE must set com.apple.security.device.audio-input=true (Hardened Runtime silently denies kTCCServiceMicrophone without it), got '$AUDIO_INPUT_ENTITLEMENT'" >&2
+  exit 1
+fi
+APPLE_EVENTS_ENTITLEMENT="$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.automation.apple-events" "$ENTITLEMENTS_FILE" 2>/dev/null || true)"
+if [ "$APPLE_EVENTS_ENTITLEMENT" != "true" ]; then
+  echo "ERROR: $ENTITLEMENTS_FILE must set com.apple.security.automation.apple-events=true (Hardened Runtime denies AppleEvents with -1743 without it), got '$APPLE_EVENTS_ENTITLEMENT'" >&2
   exit 1
 fi
 
@@ -268,9 +278,10 @@ if [ "$NO_SIGN" -eq 0 ]; then
       printf ' [%s]' "$arg"
     done
     printf '\n'
+    printf 'DRY_RUN_VERIFY: [codesign] [--verify] [--deep] [--strict] [-v] [%s]\n' "$BUNDLE_DIR"
   else
     codesign "${CODESIGN_ARGS[@]}"
-    codesign --verify --deep --strict "$BUNDLE_DIR"
+    codesign --verify --deep --strict -v "$BUNDLE_DIR"
     DR_OUT="$(codesign -d -r - "$BUNDLE_DIR" 2>&1)"
     if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$CANONICAL_BUNDLE_ID\"" \
       || ! printf '%s\n' "$DR_OUT" | grep -Fq "certificate leaf[subject.OU] = \"$TEAM_ID\"" \

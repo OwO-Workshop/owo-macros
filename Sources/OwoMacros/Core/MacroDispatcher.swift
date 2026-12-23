@@ -129,6 +129,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     public typealias PermissionsSnapshotProvider = @Sendable () -> MacroPermissionsSnapshot
     public typealias PermissionRequestHandler = @Sendable (MacroPermissionId, MacroPermissionRequestMode) throws -> MacroPermissionRequestResult
     public typealias PermissionRequiredHandler = @Sendable (MacroPermissionId) -> Void
+    public typealias RelaunchHandler = @Sendable () -> Bool
     public typealias BindingsChangedHandler = @Sendable ([MacroBinding]) -> Void
 
     public static let canonicalServiceId = "macros"
@@ -177,6 +178,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     private var _permissionsSnapshotProvider: PermissionsSnapshotProvider?
     private var _onRequestPermission: PermissionRequestHandler?
     private var _onPermissionRequired: PermissionRequiredHandler?
+    private var _onRelaunch: RelaunchHandler?
     private var _pendingPermissionRetries: [PendingPermissionRetry] = []
     private var _onDeadlineChanged: (@Sendable () -> Void)?
     private var _onBindingsChanged: BindingsChangedHandler?
@@ -257,6 +259,11 @@ public final class MacroDispatcher: @unchecked Sendable {
     public var onPermissionRequired: PermissionRequiredHandler? {
         get { lock.lock(); defer { lock.unlock() }; return _onPermissionRequired }
         set { lock.lock(); _onPermissionRequired = newValue; lock.unlock() }
+    }
+
+    public var onRelaunch: RelaunchHandler? {
+        get { lock.lock(); defer { lock.unlock() }; return _onRelaunch }
+        set { lock.lock(); _onRelaunch = newValue; lock.unlock() }
     }
 
     public var pendingPermissionRetryCount: Int {
@@ -1140,7 +1147,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 ),
                 CommandSpec(
                     name: "macros.request_permission",
-                    description: "Prompt, open System Settings for, or recheck macOS Accessibility or Input Monitoring TCC permissions.",
+                    description: "Prompt, open System Settings for, or recheck macOS Accessibility, Input Monitoring, or Automation TCC permissions.",
                     inputSchema: [
                         "type": .string("object"),
                         "required": .array([.string("permission")]),
@@ -1148,7 +1155,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                         "properties": .object([
                             "permission": .object([
                                 "type": .string("string"),
-                                "enum": .array([.string("accessibility"), .string("input_monitoring")]),
+                                "enum": .array([.string("accessibility"), .string("input_monitoring"), .string("automation")]),
                             ]),
                             "mode": .object([
                                 "type": .string("string"),
@@ -1182,6 +1189,27 @@ public final class MacroDispatcher: @unchecked Sendable {
                             "watching": .object(["type": .string("boolean")]),
                             "requires_restart": .object(["type": .string("boolean")]),
                             "settings_url": .object(["type": .string("string")]),
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
+                CommandSpec(
+                    name: "macros.relaunch",
+                    description: "Cleanly relaunch OwO Macros (for example after granting macOS Input Monitoring when process restart is required).",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("relaunching"), .string("reason")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "relaunching": .object(["type": .string("boolean")]),
+                            "reason": .object(["type": .string("string")]),
                         ]),
                     ],
                     riskTier: .write,
@@ -1360,7 +1388,7 @@ public final class MacroDispatcher: @unchecked Sendable {
                 let permission = MacroPermissionId(rawValue: rawPerm)
             else {
                 throw OwoCtlError.invalidParams(
-                    "macros.request_permission requires 'permission' in ['accessibility', 'input_monitoring']"
+                    "macros.request_permission requires 'permission' in ['accessibility', 'input_monitoring', 'automation']"
                 )
             }
             let mode: MacroPermissionRequestMode
@@ -1381,10 +1409,16 @@ public final class MacroDispatcher: @unchecked Sendable {
                 result = try handler(permission, mode)
             } else {
                 let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
-                let granted = (permission == .accessibility) ? trust.accessibility : trust.inputMonitoring
+                let fallbackStatus: MacroPermissionStatus
+                switch permission {
+                case .accessibility: fallbackStatus = trust.accessibility ? .granted : .denied
+                case .inputMonitoring: fallbackStatus = trust.inputMonitoring ? .granted : .denied
+                case .automation: fallbackStatus = .notDetermined
+                }
+                let granted = fallbackStatus == .granted
                 result = MacroPermissionRequestResult(
                     permission: permission.rawValue,
-                    status: granted ? .granted : .denied,
+                    status: fallbackStatus,
                     actionTaken: granted ? "already_granted" : (mode == .recheck ? "rechecked" : "settings_url_returned"),
                     watching: false,
                     requiresRestart: false,
@@ -1395,6 +1429,13 @@ public final class MacroDispatcher: @unchecked Sendable {
                 retryPendingPermissionActionsIfTrusted()
             }
             return try encodeToJSONObject(result)
+
+        case "relaunch":
+            let relaunching = onRelaunch?() ?? false
+            return [
+                "relaunching": .bool(relaunching),
+                "reason": .string(relaunching ? "relaunch_scheduled" : "relaunch_unavailable"),
+            ]
 
         default:
             throw OwoCtlError.remoteError(
@@ -1943,12 +1984,15 @@ public final class MacroDispatcher: @unchecked Sendable {
                         command: invocation.command,
                         args: invocation.args,
                         cwd: invocation.cwd
-                    ) { [actionExecutor] result in
+                    ) { [weak self, actionExecutor] result in
                         let passesKeyThrough: Bool
                         switch result {
                         case .success(let exitCode):
                             passesKeyThrough = exitCode == Self.passThroughExitCode
                         case .failure(let err):
+                            if err is MacroAutomationError {
+                                self?.onPermissionRequired?(.automation)
+                            }
                             errHandler?(binding, err)
                             passesKeyThrough = true
                         }

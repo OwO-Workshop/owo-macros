@@ -977,10 +977,11 @@ public enum MacroDaemonRunner {
     }
 
     /// Produces the structured JSON payload for `owo-macrosd --doctor` with explicit
-    /// `accessibility_trusted`, `input_monitoring_trusted`, and schema v1 `permissions`.
+    /// `accessibility_trusted`, `input_monitoring_trusted`, `automation_status`, and schema v1 `permissions`.
     public static func doctorReport(
         hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
         hidSource: HidKeypadSource = IOHIDManagerKeypadSource(),
+        appleEventsStatusChecker: MacroPermissionCoordinator.AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
         socketPath: String? = try? resolveSocketPath(),
         verifySocket: (String) -> Bool = { (try? verifySocketFile($0)) != nil },
         redactPath: (String) -> String = { $0 }
@@ -988,6 +989,7 @@ public enum MacroDaemonRunner {
         let accessibilityTrusted = hotkeySource.isAccessibilityTrusted()
         let inputMonitoringStatus = hidSource.inputMonitoringAccessStatus()
         let inputMonitoringTrusted = inputMonitoringStatus == .granted
+        let automationStatus = appleEventsStatusChecker()
         var socketReady = false
         if let socketPath {
             socketReady = verifySocket(socketPath)
@@ -995,6 +997,7 @@ public enum MacroDaemonRunner {
         let snapshot = MacroPermissionsSnapshot.make(
             accessibilityTrusted: accessibilityTrusted,
             inputMonitoringStatus: inputMonitoringStatus,
+            automationStatus: automationStatus,
             guiCapable: false
         )
         let status: String
@@ -1016,6 +1019,7 @@ public enum MacroDaemonRunner {
             "accessibility_status": .string(accessibilityTrusted ? MacroPermissionStatus.granted.rawValue : MacroPermissionStatus.denied.rawValue),
             "input_monitoring_trusted": .bool(inputMonitoringTrusted),
             "input_monitoring_status": .string(inputMonitoringStatus.rawValue),
+            "automation_status": .string(automationStatus.rawValue),
             "socket_path": socketPath.map { .string(redactPath($0)) } ?? .null,
             "socket_verified": .bool(socketReady),
         ]
@@ -1097,6 +1101,52 @@ public enum MacroDaemonRunner {
         ))
     }
 
+    /// Publishes `permissions` to `owod` `StateTable` and, when `auth` is online, forwards live
+    /// TCC status to `owo-authd` via `auth.perm_report`.
+    private static func publishAndReportPermissions(
+        _ snapshot: MacroPermissionsSnapshot,
+        to client: OwoCtlClient<UnixSocketStream>,
+        authServiceOnline: Bool,
+        lastReported: inout MacroPermissionsSnapshot?,
+        logError: ErrorLogger
+    ) throws {
+        try publishPermissions(snapshot, to: client)
+        if authServiceOnline {
+            try reportPermissionsToAuthd(
+                snapshot,
+                to: client,
+                lastReported: &lastReported,
+                logError: logError
+            )
+        }
+    }
+
+    /// Reports live non-prompting TCC status to `owo-authd` via `auth.perm_report` using its
+    /// exact canonical `PermReportRequest` schema (`bundle_id` + `permissions[{permission, status}]`).
+    /// Fails soft on `OwoCtlError.remoteError` (e.g. `auth` restarting) while propagating transport errors.
+    private static func reportPermissionsToAuthd<Transport: OwoCtlTransport>(
+        _ snapshot: MacroPermissionsSnapshot,
+        to client: OwoCtlClient<Transport>,
+        lastReported: inout MacroPermissionsSnapshot?,
+        logError: ErrorLogger
+    ) throws {
+        if let prev = lastReported, prev.isAuthReportEquivalent(to: snapshot) {
+            return
+        }
+        let params = ServiceCallParams(
+            serviceId: "auth",
+            action: "perm_report",
+            arguments: snapshot.authPermReportArguments(),
+            callStack: [MacroDispatcher.canonicalServiceId]
+        )
+        do {
+            _ = try client.callService(params)
+            lastReported = snapshot
+        } catch OwoCtlError.remoteError(let errObj) {
+            logError("auth_perm_report_error", OwoCtlError.remoteError(errObj), [:])
+        }
+    }
+
     private static func connectAndRegister(
         socketPath: String,
         dispatcher: MacroDispatcher,
@@ -1153,6 +1203,8 @@ public enum MacroDaemonRunner {
         defaultLayersById: [String: RegisteredMacroLayer],
         discoveredLayerIds: inout Set<String>,
         cachedState: inout [String: StateEntry],
+        authServiceOnline: inout Bool,
+        lastReportedAuthSnapshot: inout MacroPermissionsSnapshot?,
         initialLKG: MacroLKGConfig,
         syncConfig: Bool,
         runtimeBridge: MacroDaemonRuntimeBridge?,
@@ -1164,7 +1216,7 @@ public enum MacroDaemonRunner {
             permissionsSnapshot: permissionsSnapshot
         )
         do {
-            try discoverAndSyncLayers(
+            let discoveredAuthOnline = try discoverAndSyncLayers(
                 client: session.client,
                 layerManager: layerManager,
                 defaultLayersById: defaultLayersById,
@@ -1174,6 +1226,16 @@ public enum MacroDaemonRunner {
                 errorEvent: "service_discover_error",
                 logError: logError
             )
+            authServiceOnline = discoveredAuthOnline
+            lastReportedAuthSnapshot = nil
+            if discoveredAuthOnline {
+                try reportPermissionsToAuthd(
+                    permissionsSnapshot,
+                    to: session.client,
+                    lastReported: &lastReportedAuthSnapshot,
+                    logError: logError
+                )
+            }
 
             for entry in session.watchSnapshot {
                 cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
@@ -1346,6 +1408,7 @@ public enum MacroDaemonRunner {
         syncConfigOnConnect: Bool = false,
         seedWootingDefaultsIfMissing: Bool = false,
         guiCapable: Bool = false,
+        appleEventsStatusChecker: @escaping MacroPermissionCoordinator.AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
         openSettingsURL: @escaping MacroPermissionCoordinator.OpenSettingsHandler = { _ in false },
         activateAppBeforePrompt: @escaping MacroPermissionCoordinator.ActivateAppHandler = {},
         rearmIntervalSec: TimeInterval = 1.0,
@@ -1355,6 +1418,7 @@ public enum MacroDaemonRunner {
         onPanelOpen: MacroDispatcher.PanelHook? = nil,
         onPanelOpenTab: MacroDispatcher.PanelOpenTabHook? = nil,
         onPanelClose: MacroDispatcher.PanelHook? = nil,
+        onRelaunch: MacroDispatcher.RelaunchHandler? = nil,
         runtimeBridge: MacroDaemonRuntimeBridge? = nil,
         shouldContinue: (@Sendable () -> Bool)? = nil,
         onDispatcherReady: (@Sendable (MacroDispatcher) -> Void)? = nil,
@@ -1441,6 +1505,8 @@ public enum MacroDaemonRunner {
 
         var discoveredLayerIds = Set<String>()
         var cachedState: [String: StateEntry] = [:]
+        var authServiceOnline = false
+        var lastReportedAuthSnapshot: MacroPermissionsSnapshot? = nil
         var activeClient: OwoCtlClient<UnixSocketStream>? = nil
         var reconnectMachine = ReconnectMachine(
             seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53
@@ -1466,6 +1532,7 @@ public enum MacroDaemonRunner {
             }
         )
         dispatcher.onPanelOpenTab = onPanelOpenTab
+        dispatcher.onRelaunch = onRelaunch
         dispatcher.onDeadlineChanged = { wakePipe.signal() }
         defer { dispatcher.onDeadlineChanged = nil }
 
@@ -1476,6 +1543,7 @@ public enum MacroDaemonRunner {
             hidSource: hidSource,
             clock: clock,
             guiCapable: guiCapable,
+            appleEventsStatusChecker: appleEventsStatusChecker,
             hasDeviceBindings: { [weak dispatcher] in
                 dispatcher?.currentBindings().contains(where: { $0.enabled && $0.trigger?.scope == .device }) ?? false
             },
@@ -1522,6 +1590,8 @@ public enum MacroDaemonRunner {
         func demoteToStandalone(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
             client.close()
             activeClient = nil
+            authServiceOnline = false
+            lastReportedAuthSnapshot = nil
             switchableSink.replace(with: StandaloneControlPlaneSink())
             runtimeBridge?.recordConnectionChanged(false)
             if let error {
@@ -1549,6 +1619,8 @@ public enum MacroDaemonRunner {
                 defaultLayersById: defaultLayersById,
                 discoveredLayerIds: &discoveredLayerIds,
                 cachedState: &cachedState,
+                authServiceOnline: &authServiceOnline,
+                lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
                 initialLKG: initialLKG,
                 syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
                 runtimeBridge: runtimeBridge,
@@ -1699,10 +1771,16 @@ public enum MacroDaemonRunner {
                 }
             }
 
-            // Flush any updated `permissions` StateTable snapshot on the daemon loop thread.
+            // Flush any updated `permissions` StateTable snapshot and report to `owo-authd` on the daemon loop thread.
             if let client = activeClient, let updatedPermissions = pendingPermissions.take() {
                 do {
-                    try publishPermissions(updatedPermissions, to: client)
+                    try publishAndReportPermissions(
+                        updatedPermissions,
+                        to: client,
+                        authServiceOnline: authServiceOnline,
+                        lastReported: &lastReportedAuthSnapshot,
+                        logError: logError
+                    )
                 } catch OwoCtlError.remoteError(let errObj) {
                     logError("permissions_publish_error", OwoCtlError.remoteError(errObj), [:])
                 } catch {
@@ -1738,6 +1816,8 @@ public enum MacroDaemonRunner {
                             defaultLayersById: defaultLayersById,
                             discoveredLayerIds: &discoveredLayerIds,
                             cachedState: &cachedState,
+                            authServiceOnline: &authServiceOnline,
+                            lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
                             initialLKG: runtimeBridge?.latestConfig ?? initialLKG,
                             syncConfig: true,
                             runtimeBridge: runtimeBridge,
@@ -1907,6 +1987,9 @@ public enum MacroDaemonRunner {
                             defaultLayersById: defaultLayersById,
                             discoveredLayerIds: &discoveredLayerIds,
                             cachedState: cachedState,
+                            authServiceOnline: &authServiceOnline,
+                            lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
+                            permissionCoordinator: permissionCoordinator,
                             runtimeBridge: runtimeBridge,
                             logError: logError
                         )
@@ -1952,6 +2035,9 @@ public enum MacroDaemonRunner {
                         defaultLayersById: defaultLayersById,
                         discoveredLayerIds: &discoveredLayerIds,
                         cachedState: cachedState,
+                        authServiceOnline: &authServiceOnline,
+                        lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
+                        permissionCoordinator: permissionCoordinator,
                         runtimeBridge: runtimeBridge,
                         logError: logError
                     )
@@ -1965,11 +2051,16 @@ public enum MacroDaemonRunner {
                 }
 
             case .control(.notify("state.delta", _, _, let params)):
+                var authAppeared = false
                 do {
                     let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
                     let cacheKey = stateCacheKey(serviceId: delta.serviceId, key: delta.key)
                     if delta.removed {
                         cachedState.removeValue(forKey: cacheKey)
+                        if delta.serviceId == "auth" && delta.key == "permissions.local" {
+                            authServiceOnline = false
+                            lastReportedAuthSnapshot = nil
+                        }
                     } else {
                         cachedState[cacheKey] = StateEntry(
                             serviceId: delta.serviceId,
@@ -1979,10 +2070,31 @@ public enum MacroDaemonRunner {
                             updatedAtUnixMs: delta.updatedAtUnixMs,
                             hostId: delta.hostId
                         )
+                        if delta.serviceId == "auth" && !authServiceOnline {
+                            authServiceOnline = true
+                            authAppeared = true
+                        }
                     }
                     try layerManager.applyStateDelta(delta)
                 } catch {
                     logError("state_delta_error", error, [:])
+                }
+                if authAppeared {
+                    do {
+                        try reportPermissionsToAuthd(
+                            permissionCoordinator.currentSnapshot(),
+                            to: client,
+                            lastReported: &lastReportedAuthSnapshot,
+                            logError: logError
+                        )
+                    } catch {
+                        logError("transport_closed", error, [:])
+                        if reconnectOnDisconnect || startedInStandalone {
+                            demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                            continue
+                        }
+                        return 0
+                    }
                 }
 
             case .control(.req(let id, "service.call", let params)):
@@ -2008,7 +2120,13 @@ public enum MacroDaemonRunner {
                             try publishPause(paused, to: client)
                         } else if ok.action == "request_permission" {
                             if let updatedPerms = pendingPermissions.take() {
-                                try publishPermissions(updatedPerms, to: client)
+                                try publishAndReportPermissions(
+                                    updatedPerms,
+                                    to: client,
+                                    authServiceOnline: authServiceOnline,
+                                    lastReported: &lastReportedAuthSnapshot,
+                                    logError: logError
+                                )
                             }
                         }
                         try client.sendEnvelope(.resOk(id: id, result: ok.payload))
@@ -2056,13 +2174,16 @@ public enum MacroDaemonRunner {
         defaultLayersById: [String: RegisteredMacroLayer],
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
+        authServiceOnline: inout Bool,
+        lastReportedAuthSnapshot: inout MacroPermissionsSnapshot?,
+        permissionCoordinator: MacroPermissionCoordinator,
         runtimeBridge: MacroDaemonRuntimeBridge?,
         logError: ErrorLogger
     ) throws {
         if let originClientId, let mine = client.clientId, originClientId == mine {
             return
         }
-        try discoverAndSyncLayers(
+        let discoveredAuthOnline = try discoverAndSyncLayers(
             client: client,
             layerManager: layerManager,
             defaultLayersById: defaultLayersById,
@@ -2072,6 +2193,18 @@ public enum MacroDaemonRunner {
             errorEvent: "config_changed_discover_error",
             logError: logError
         )
+        let authBecameOnline = discoveredAuthOnline && (!authServiceOnline || lastReportedAuthSnapshot == nil)
+        authServiceOnline = discoveredAuthOnline
+        if !discoveredAuthOnline {
+            lastReportedAuthSnapshot = nil
+        } else if authBecameOnline {
+            try reportPermissionsToAuthd(
+                permissionCoordinator.currentSnapshot(),
+                to: client,
+                lastReported: &lastReportedAuthSnapshot,
+                logError: logError
+            )
+        }
         let hasRelevantConfigChange = changedKeys.isEmpty || changedKeys.contains { key in
             key == MacroLKGConfig.chordWindowKey
                 || key == MacroLKGConfig.doubleTapWindowKey
@@ -2091,6 +2224,7 @@ public enum MacroDaemonRunner {
         }
     }
 
+    @discardableResult
     private static func discoverAndSyncLayers<Transport: OwoCtlTransport>(
         client: OwoCtlClient<Transport>,
         layerManager: MacroLayerManager,
@@ -2100,7 +2234,7 @@ public enum MacroDaemonRunner {
         replayCachedState: Bool,
         errorEvent: String,
         logError: ErrorLogger
-    ) throws {
+    ) throws -> Bool {
         let discovered: ServiceDiscoverResult
         do {
             discovered = try client.discoverServices()
@@ -2108,11 +2242,13 @@ public enum MacroDaemonRunner {
             switch err {
             case .remoteError, .invalidParams:
                 logError(errorEvent, err, [:])
-                return
+                return false
             default:
                 throw err
             }
         }
+
+        let authOnline = discovered.products.contains { $0.online && $0.serviceId == "auth" }
 
         var nextDiscovered = Set<String>()
         var seenDefaultOverrides = Set<String>()
@@ -2196,5 +2332,6 @@ public enum MacroDaemonRunner {
                 }
             }
         }
+        return authOnline
     }
 }
