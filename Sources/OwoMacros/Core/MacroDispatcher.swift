@@ -1984,12 +1984,15 @@ public final class MacroDispatcher: @unchecked Sendable {
                         command: invocation.command,
                         args: invocation.args,
                         cwd: invocation.cwd
-                    ) { [actionExecutor] result in
+                    ) { [weak self, actionExecutor] result in
                         let passesKeyThrough: Bool
                         switch result {
                         case .success(let exitCode):
                             passesKeyThrough = exitCode == Self.passThroughExitCode
                         case .failure(let err):
+                            if err is MacroAutomationError {
+                                self?.onPermissionRequired?(.automation)
+                            }
                             errHandler?(binding, err)
                             passesKeyThrough = true
                         }

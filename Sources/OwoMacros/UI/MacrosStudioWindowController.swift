@@ -301,11 +301,15 @@ public final class MacrosStudioViewModel {
             applyPermissionsSnapshotOnly(snapshot)
         } else if let trust = dispatcher.trustStatusProvider?() {
             let hasDevice = bindings.contains { $0.enabled && $0.trigger?.scope == .device }
+            let existingAuto = permissionsSnapshot.item(for: .automation)
             let snapshot = MacroPermissionsSnapshot.make(
                 accessibilityTrusted: trust.accessibility,
                 inputMonitoringStatus: trust.inputMonitoring ? .granted : .denied,
+                automationStatus: existingAuto?.status ?? .notDetermined,
                 guiCapable: true,
-                inputMonitoringRequired: hasDevice
+                inputMonitoringRequired: hasDevice,
+                canPromptAccessibility: accessibilityPermissionItem?.canPrompt ?? true,
+                watchingAutomation: existingAuto?.watching ?? false
             )
             applyPermissionsSnapshotOnly(snapshot)
         }
@@ -820,15 +824,22 @@ public final class MacrosStudioViewModel {
                 let hidStatus: MacroPermissionStatus = (permission == .inputMonitoring)
                     ? status
                     : (inputMonitoringPermissionItem?.status ?? (inputMonitoringTrusted ? .granted : .denied))
+                let autoItem = permissionsSnapshot.item(for: .automation)
+                let autoStatus: MacroPermissionStatus = (permission == .automation)
+                    ? status
+                    : (autoItem?.status ?? .notDetermined)
                 let hidRestart = (permission == .inputMonitoring) ? requiresRestart : inputMonitoringRequiresRestart
                 let snap = MacroPermissionsSnapshot.make(
                     accessibilityTrusted: axTrusted,
                     inputMonitoringStatus: hidStatus,
+                    automationStatus: autoStatus,
                     guiCapable: true,
                     inputMonitoringRequired: inputMonitoringPermissionItem?.required ?? true,
                     inputMonitoringRequiresRestart: hidRestart,
+                    canPromptAccessibility: accessibilityPermissionItem?.canPrompt ?? true,
                     watchingAccessibility: (permission == .accessibility) ? watching : (accessibilityPermissionItem?.watching ?? false),
-                    watchingInputMonitoring: (permission == .inputMonitoring) ? watching : (inputMonitoringPermissionItem?.watching ?? false)
+                    watchingInputMonitoring: (permission == .inputMonitoring) ? watching : (inputMonitoringPermissionItem?.watching ?? false),
+                    watchingAutomation: (permission == .automation) ? watching : (autoItem?.watching ?? false)
                 )
                 applyPermissionsSnapshotOnly(snap)
             }
@@ -2052,43 +2063,21 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         label.lineBreakMode = .byTruncatingTail
         card.addSubview(label)
 
-        if requiresRestart {
-            let relaunchBtn = Self.makeButton(title: "Relaunch", frame: NSRect(x: width - 156, y: y + 1, width: 68, height: 26))
-            relaunchBtn.target = self
-            relaunchBtn.action = #selector(handleRelaunchAppTap(_:))
-            Self.styleButton(
-                relaunchBtn,
-                fill: theme.accent.nsColor,
-                border: theme.accent.nsColor,
-                borderWidth: CGFloat(theme.borderPx),
-                textColor: theme.accentInk.nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
-                cornerRadius: theme.controlCornerRadius
-            )
-            card.addSubview(relaunchBtn)
-            if permissionId == .inputMonitoring {
-                self.keypadInputMonitoringRelaunchButton = relaunchBtn
+        if requiresRestart || canPrompt {
+            let primaryBtn: NSButton
+            if requiresRestart {
+                primaryBtn = Self.makeButton(title: "Relaunch", frame: NSRect(x: width - 156, y: y + 1, width: 68, height: 26))
+                primaryBtn.action = #selector(handleRelaunchAppTap(_:))
+                if permissionId == .inputMonitoring {
+                    self.keypadInputMonitoringRelaunchButton = primaryBtn
+                }
+            } else {
+                primaryBtn = Self.makeButton(title: "Allow", frame: NSRect(x: width - 144, y: y + 1, width: 56, height: 26))
+                primaryBtn.action = allowAction
             }
-
-            let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: width - 82, y: y + 1, width: 70, height: 26))
-            settingsBtn.target = self
-            settingsBtn.action = settingsAction
+            primaryBtn.target = self
             Self.styleButton(
-                settingsBtn,
-                fill: theme.panel2.nsColor,
-                border: theme.borderHi.nsColor,
-                borderWidth: CGFloat(theme.borderPx),
-                textColor: theme.text.nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
-                cornerRadius: theme.controlCornerRadius
-            )
-            card.addSubview(settingsBtn)
-        } else if canPrompt {
-            let allowBtn = Self.makeButton(title: "Allow", frame: NSRect(x: width - 144, y: y + 1, width: 56, height: 26))
-            allowBtn.target = self
-            allowBtn.action = allowAction
-            Self.styleButton(
-                allowBtn,
+                primaryBtn,
                 fill: theme.accent.nsColor,
                 border: theme.accent.nsColor,
                 borderWidth: CGFloat(theme.borderPx),
@@ -2096,7 +2085,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
                 cornerRadius: theme.controlCornerRadius
             )
-            card.addSubview(allowBtn)
+            card.addSubview(primaryBtn)
 
             let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: width - 82, y: y + 1, width: 70, height: 26))
             settingsBtn.target = self

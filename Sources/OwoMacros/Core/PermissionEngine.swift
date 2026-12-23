@@ -57,22 +57,26 @@ public enum AppleEventsPreflight {
     public static let systemEventsBundleId = "com.apple.systemevents"
 
     /// Maps Carbon/AE `OSStatus` to canonical `MacroPermissionStatus`.
+    /// Only explicit `errAEEventNotPermitted` (-1743) maps to `.denied`; other non-zero errors
+    /// (e.g. `errAEEventWouldRequireUserConsent`, `procNotFound`, `paramErr`) map to `.notDetermined`
+    /// so unrelated errors are never misreported as a TCC denial.
     public static func mapStatus(_ status: OSStatus) -> MacroPermissionStatus {
         switch status {
         case noErr:
             return .granted
-        case OSStatus(errAEEventWouldRequireUserConsent), OSStatus(procNotFound):
-            return .notDetermined
-        default:
+        case OSStatus(errAEEventNotPermitted):
             return .denied
+        default:
+            return .notDetermined
         }
     }
 
     /// Pre-flights Automation permission for `targetBundleId` with `askUserIfNeeded = false`
     /// (strictly non-prompting, zero focus stealing).
     public static func checkStatus(targetBundleId: String = systemEventsBundleId) -> MacroPermissionStatus {
-        let bytes = Array(targetBundleId.utf8)
-        guard !bytes.isEmpty else { return .notDetermined }
+        let trimmed = targetBundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { return .notDetermined }
+        let bytes = Array(trimmed.utf8)
         var targetDesc = AEAddressDesc()
         let createRc = bytes.withUnsafeBytes { raw -> OSErr in
             AECreateDesc(DescType(typeApplicationBundleID), raw.baseAddress, raw.count, &targetDesc)
@@ -90,29 +94,43 @@ public enum AppleEventsPreflight {
         return mapStatus(rc)
     }
 
+    private static let shellCommandNames: Set<String> = ["sh", "bash", "zsh", "fish", "env"]
+
     /// Infers a target bundle identifier when a shell macro invokes `osascript` against a known app
     /// (e.g. `tell application "System Events"`, `"Finder"`, or `tell application id "<bundleId>"`).
     public static func inferredTargetBundleId(command: String, args: [String]) -> String? {
         let lowerCmd = (command as NSString).lastPathComponent.lowercased()
-        let joined = ([command] + args).joined(separator: " ")
-        let lowerJoined = joined.lowercased()
-        guard lowerCmd == "osascript" || lowerJoined.contains("osascript") else {
-            return nil
+        let argsText = args.joined(separator: " ")
+        let invokesOsascript: Bool
+        if lowerCmd == "osascript" {
+            invokesOsascript = true
+        } else if shellCommandNames.contains(lowerCmd),
+            let regex = try? NSRegularExpression(pattern: #"(?:^|[\s;/&|(`'"=])(?:[^\s;/&|(`'"=]*/)?osascript(?=$|[\s;/&|)'"`])"#, options: [.caseInsensitive])
+        {
+            invokesOsascript = regex.firstMatch(in: argsText, range: NSRange(argsText.startIndex..., in: argsText)) != nil
+        } else {
+            invokesOsascript = false
         }
+        guard invokesOsascript else { return nil }
+
+        let joined = ([command] + args).joined(separator: " ")
         if let explicitId = extractExplicitApplicationId(from: joined) {
             return explicitId
         }
+        let lowerJoined = joined.lowercased()
         if lowerJoined.contains("system events") {
             return systemEventsBundleId
         }
-        if lowerJoined.contains("application \"finder\"") || lowerJoined.contains("application 'finder'") {
+        if let finderRegex = try? NSRegularExpression(pattern: #"application\s+\\?["']finder\\?["']"#, options: [.caseInsensitive]),
+            finderRegex.firstMatch(in: joined, range: NSRange(joined.startIndex..., in: joined)) != nil
+        {
             return "com.apple.finder"
         }
         return nil
     }
 
     private static func extractExplicitApplicationId(from text: String) -> String? {
-        let pattern = #"application\s+id\s+["']([A-Za-z0-9._-]+)["']"#
+        let pattern = #"application\s+id\s+\\?["']([A-Za-z0-9._-]+)\\?["']"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
             let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
             match.numberOfRanges >= 2,
@@ -121,7 +139,14 @@ public enum AppleEventsPreflight {
             return nil
         }
         let candidate = String(text[range])
-        return candidate.contains(".") ? candidate : nil
+        guard candidate.contains("."),
+            !candidate.hasPrefix("."),
+            !candidate.hasSuffix("."),
+            !candidate.contains("..")
+        else {
+            return nil
+        }
+        return candidate
     }
 }
 
@@ -260,10 +285,25 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
         return zip(items, other.items).allSatisfy { $0.isEquivalentIgnoringTimestamp(to: $1) }
     }
 
+    /// Filtered `(permission, status)` pairs sent to `owo-authd` via `auth.perm_report`.
+    /// Omits reserved `code_signing` and optional (`!required`) `.notDetermined` entries so healthy
+    /// Macs without AppleScript usage do not pin `auth:permissions.local` to `SummaryState::Alert`.
+    private func authReportPairs() -> [(id: String, status: MacroPermissionStatus)] {
+        items.compactMap { item in
+            guard item.id != "code_signing" else { return nil }
+            if !item.required && item.status == .notDetermined {
+                return nil
+            }
+            return (item.id, item.status)
+        }
+    }
+
     /// Compares only the `(id, status)` pairs reported to `owo-authd` via `auth.perm_report`.
     public func isAuthReportEquivalent(to other: MacroPermissionsSnapshot) -> Bool {
-        guard items.count == other.items.count else { return false }
-        return zip(items, other.items).allSatisfy { $0.id == $1.id && $0.status == $1.status }
+        let lhs = authReportPairs()
+        let rhs = other.authReportPairs()
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { $0.id == $1.id && $0.status == $1.status }
     }
 
     /// Encodes the exact `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
@@ -271,11 +311,10 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
     public func authPermReportArguments(
         bundleId: String = MacroPermissionsSnapshot.canonicalBundleId
     ) -> [String: JSONValue] {
-        let entries: [JSONValue] = items.compactMap { item in
-            guard item.id != "code_signing" else { return nil }
-            return .object([
-                "permission": .string(item.id),
-                "status": .string(item.status.rawValue),
+        let entries: [JSONValue] = authReportPairs().map { pair in
+            .object([
+                "permission": .string(pair.id),
+                "status": .string(pair.status.rawValue),
             ])
         }
         return [
@@ -529,9 +568,9 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
     /// latches `hasPromptedAccessibility` so denied retries never loop on a 5-second prompt cycle.
     @discardableResult
     public func handleActionTimeMissingPermission(_ permission: MacroPermissionId) -> MacroPermissionRequestResult? {
-        let nowMs = clock.nowMs()
         lock.lock()
-        if let last = lastActionPromptAtMs[permission], nowMs &- last < actionPromptDebounceMs {
+        let nowMs = clock.nowMs()
+        if let last = lastActionPromptAtMs[permission], nowMs <= last || (nowMs - last) < actionPromptDebounceMs {
             lock.unlock()
             return nil
         }
@@ -655,7 +694,17 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         lock.lock()
         let (until, overflow) = nowMs.addingReportingOverflow(watchTTLMs)
         watchingUntilMs[permission] = overflow ? UInt64.max : until
-        let alreadyPromptedAx = hasPromptedAccessibility
+        let shouldPromptAccessibility: Bool
+        if guiCapable && permission == .accessibility {
+            if mode == .auto && hasPromptedAccessibility {
+                shouldPromptAccessibility = false
+            } else {
+                hasPromptedAccessibility = true
+                shouldPromptAccessibility = true
+            }
+        } else {
+            shouldPromptAccessibility = false
+        }
         lock.unlock()
 
         var actionTaken: String
@@ -665,15 +714,12 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         } else {
             switch permission {
             case .accessibility:
-                if mode == .auto && alreadyPromptedAx {
+                if !shouldPromptAccessibility {
                     // Already prompted once: deep-link System Settings only for explicit user clicks.
                     actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
                         ? "opened_settings"
                         : "settings_url_returned"
                 } else {
-                    lock.lock()
-                    hasPromptedAccessibility = true
-                    lock.unlock()
                     if allowAppActivation {
                         activateAppBeforePrompt()
                     }
@@ -753,48 +799,79 @@ public enum MacrosRelauncher {
         public let arguments: [String]
     }
 
-    /// Builds a `/bin/sh -c` command that waits for `currentPid` to exit and reopens the exact `.app`
-    /// bundle (or re-execs the raw CLI binary) using strictly positional arguments (zero shell interpolation).
+    /// Returns `true` when running as a `launchd` `KeepAlive` job (`dev.owo.macrosd`), where
+    /// exiting cleanly lets `launchd` respawn with the original `--socket` args without racing `open`.
+    public static func isLaunchdSupervised(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if environment["LAUNCH_JOB_LABEL"] == MacroPermissionsSnapshot.canonicalBundleId {
+            return true
+        }
+        return environment["XPC_SERVICE_NAME"] == MacroPermissionsSnapshot.canonicalBundleId
+    }
+
+    /// Builds a bounded `/bin/sh -c` command that waits up to 10 s for `currentPid` to exit and
+    /// reopens the exact `.app` bundle (forwarding non-`-psn_*` args) or re-execs the raw CLI binary
+    /// using strictly positional arguments (zero shell interpolation).
     public static func planCommand(
         currentPid: Int32,
         bundlePath: String?,
         executablePath: String,
         processArguments: [String]
     ) -> LaunchCommand {
+        let filteredArgs = processArguments.filter { !$0.hasPrefix("-psn_") }
         if let bundlePath, bundlePath.hasSuffix(".app") {
+            if filteredArgs.isEmpty {
+                return LaunchCommand(
+                    executablePath: "/bin/sh",
+                    arguments: [
+                        "-c",
+                        "pid=\"$1\"; app=\"$2\"; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; /usr/bin/open -- \"$app\"",
+                        "_",
+                        String(currentPid),
+                        bundlePath,
+                    ]
+                )
+            }
             return LaunchCommand(
                 executablePath: "/bin/sh",
                 arguments: [
                     "-c",
-                    "pid=\"$1\"; app=\"$2\"; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done; open \"$app\"",
+                    "pid=\"$1\"; app=\"$2\"; shift 2; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; /usr/bin/open \"$app\" --args \"$@\"",
                     "_",
                     String(currentPid),
                     bundlePath,
-                ]
+                ] + filteredArgs
             )
         }
         return LaunchCommand(
             executablePath: "/bin/sh",
             arguments: [
                 "-c",
-                "pid=\"$1\"; shift; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done; exec \"$@\"",
+                "pid=\"$1\"; shift; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; exec \"$@\"",
                 "_",
                 String(currentPid),
                 executablePath,
-            ] + processArguments
+            ] + filteredArgs
         )
     }
 
-    /// Spawns the detached relaunch helper and calls `initiateShutdown` to exit the current process cleanly.
+    /// Spawns the detached relaunch helper (skipped when `launchd` `KeepAlive` already supervises
+    /// respawn) and calls `initiateShutdown` to exit the current process cleanly.
     public static func relaunchCurrentProcess(
         currentPid: Int32 = Darwin.getpid(),
         bundlePath: String? = Bundle.main.bundlePath,
         executablePath: String = CommandLine.arguments.first ?? "",
         processArguments: [String] = Array(CommandLine.arguments.dropFirst()),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         spawn: (LaunchCommand) throws -> Void = defaultSpawn,
         initiateShutdown: () -> Void
     ) -> Bool {
         guard currentPid > 0 else { return false }
+        if isLaunchdSupervised(environment: environment) {
+            initiateShutdown()
+            return true
+        }
         let normalizedBundle = bundlePath.flatMap { $0.hasSuffix(".app") ? $0 : nil }
         if normalizedBundle == nil && executablePath.isEmpty {
             return false

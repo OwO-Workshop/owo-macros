@@ -1101,6 +1101,26 @@ public enum MacroDaemonRunner {
         ))
     }
 
+    /// Publishes `permissions` to `owod` `StateTable` and, when `auth` is online, forwards live
+    /// TCC status to `owo-authd` via `auth.perm_report`.
+    private static func publishAndReportPermissions(
+        _ snapshot: MacroPermissionsSnapshot,
+        to client: OwoCtlClient<UnixSocketStream>,
+        authServiceOnline: Bool,
+        lastReported: inout MacroPermissionsSnapshot?,
+        logError: ErrorLogger
+    ) throws {
+        try publishPermissions(snapshot, to: client)
+        if authServiceOnline {
+            try reportPermissionsToAuthd(
+                snapshot,
+                to: client,
+                lastReported: &lastReported,
+                logError: logError
+            )
+        }
+    }
+
     /// Reports live non-prompting TCC status to `owo-authd` via `auth.perm_report` using its
     /// exact canonical `PermReportRequest` schema (`bundle_id` + `permissions[{permission, status}]`).
     /// Fails soft on `OwoCtlError.remoteError` (e.g. `auth` restarting) while propagating transport errors.
@@ -1219,15 +1239,6 @@ public enum MacroDaemonRunner {
 
             for entry in session.watchSnapshot {
                 cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
-                if entry.serviceId == "auth" && !authServiceOnline {
-                    authServiceOnline = true
-                    try reportPermissionsToAuthd(
-                        permissionsSnapshot,
-                        to: session.client,
-                        lastReported: &lastReportedAuthSnapshot,
-                        logError: logError
-                    )
-                }
                 do {
                     try layerManager.applyStateEntry(entry)
                 } catch {
@@ -1763,15 +1774,13 @@ public enum MacroDaemonRunner {
             // Flush any updated `permissions` StateTable snapshot and report to `owo-authd` on the daemon loop thread.
             if let client = activeClient, let updatedPermissions = pendingPermissions.take() {
                 do {
-                    try publishPermissions(updatedPermissions, to: client)
-                    if authServiceOnline {
-                        try reportPermissionsToAuthd(
-                            updatedPermissions,
-                            to: client,
-                            lastReported: &lastReportedAuthSnapshot,
-                            logError: logError
-                        )
-                    }
+                    try publishAndReportPermissions(
+                        updatedPermissions,
+                        to: client,
+                        authServiceOnline: authServiceOnline,
+                        lastReported: &lastReportedAuthSnapshot,
+                        logError: logError
+                    )
                 } catch OwoCtlError.remoteError(let errObj) {
                     logError("permissions_publish_error", OwoCtlError.remoteError(errObj), [:])
                 } catch {
@@ -2042,12 +2051,14 @@ public enum MacroDaemonRunner {
                 }
 
             case .control(.notify("state.delta", _, _, let params)):
+                var authAppeared = false
                 do {
                     let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
                     let cacheKey = stateCacheKey(serviceId: delta.serviceId, key: delta.key)
                     if delta.removed {
                         cachedState.removeValue(forKey: cacheKey)
                         if delta.serviceId == "auth" && delta.key == "permissions.local" {
+                            authServiceOnline = false
                             lastReportedAuthSnapshot = nil
                         }
                     } else {
@@ -2059,20 +2070,31 @@ public enum MacroDaemonRunner {
                             updatedAtUnixMs: delta.updatedAtUnixMs,
                             hostId: delta.hostId
                         )
-                        if delta.serviceId == "auth" && (!authServiceOnline || lastReportedAuthSnapshot == nil) {
+                        if delta.serviceId == "auth" && !authServiceOnline {
                             authServiceOnline = true
-                            let snap = permissionCoordinator.currentSnapshot()
-                            try reportPermissionsToAuthd(
-                                snap,
-                                to: client,
-                                lastReported: &lastReportedAuthSnapshot,
-                                logError: logError
-                            )
+                            authAppeared = true
                         }
                     }
                     try layerManager.applyStateDelta(delta)
                 } catch {
                     logError("state_delta_error", error, [:])
+                }
+                if authAppeared {
+                    do {
+                        try reportPermissionsToAuthd(
+                            permissionCoordinator.currentSnapshot(),
+                            to: client,
+                            lastReported: &lastReportedAuthSnapshot,
+                            logError: logError
+                        )
+                    } catch {
+                        logError("transport_closed", error, [:])
+                        if reconnectOnDisconnect || startedInStandalone {
+                            demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                            continue
+                        }
+                        return 0
+                    }
                 }
 
             case .control(.req(let id, "service.call", let params)):
@@ -2098,15 +2120,13 @@ public enum MacroDaemonRunner {
                             try publishPause(paused, to: client)
                         } else if ok.action == "request_permission" {
                             if let updatedPerms = pendingPermissions.take() {
-                                try publishPermissions(updatedPerms, to: client)
-                                if authServiceOnline {
-                                    try reportPermissionsToAuthd(
-                                        updatedPerms,
-                                        to: client,
-                                        lastReported: &lastReportedAuthSnapshot,
-                                        logError: logError
-                                    )
-                                }
+                                try publishAndReportPermissions(
+                                    updatedPerms,
+                                    to: client,
+                                    authServiceOnline: authServiceOnline,
+                                    lastReported: &lastReportedAuthSnapshot,
+                                    logError: logError
+                                )
                             }
                         }
                         try client.sendEnvelope(.resOk(id: id, result: ok.payload))

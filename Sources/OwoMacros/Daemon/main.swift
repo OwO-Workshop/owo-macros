@@ -159,13 +159,35 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
 }
 
 private final class ShutdownFlag: @unchecked Sendable {
+    enum RelaunchClaim {
+        case claimed
+        case alreadyClaimed
+        case shuttingDown
+    }
+
     private let lock = NSLock()
     private var running = true
+    private var relaunchClaimed = false
 
     func isRunning() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return running
+    }
+
+    func claimRelaunch() -> RelaunchClaim {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running else { return .shuttingDown }
+        if relaunchClaimed { return .alreadyClaimed }
+        relaunchClaimed = true
+        return .claimed
+    }
+
+    func releaseRelaunchClaim() {
+        lock.lock()
+        relaunchClaimed = false
+        lock.unlock()
     }
 
     func stop() {
@@ -473,11 +495,21 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                 return true
             },
             onRelaunch: {
-                guard shutdownFlag.isRunning() else { return false }
-                return MacrosRelauncher.relaunchCurrentProcess {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
-                        session.stopApp()
+                switch shutdownFlag.claimRelaunch() {
+                case .shuttingDown:
+                    return false
+                case .alreadyClaimed:
+                    return true
+                case .claimed:
+                    let scheduled = MacrosRelauncher.relaunchCurrentProcess {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+                            session.stopApp()
+                        }
                     }
+                    if !scheduled {
+                        shutdownFlag.releaseRelaunchClaim()
+                    }
+                    return scheduled
                 }
             },
             runtimeBridge: bridge,

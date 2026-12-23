@@ -1255,6 +1255,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(AppleEventsPreflight.mapStatus(noErr), .granted)
         XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(errAEEventWouldRequireUserConsent)), .notDetermined)
         XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(procNotFound)), .notDetermined)
+        XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(paramErr)), .notDetermined)
         XCTAssertEqual(AppleEventsPreflight.mapStatus(OSStatus(errAEEventNotPermitted)), .denied)
 
         XCTAssertEqual(
@@ -1273,14 +1274,49 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(
             AppleEventsPreflight.inferredTargetBundleId(
+                command: "/bin/sh",
+                args: ["-c", "osascript -e \"tell application \\\"Finder\\\" to activate\""]
+            ),
+            "com.apple.finder"
+        )
+        XCTAssertEqual(
+            AppleEventsPreflight.inferredTargetBundleId(
                 command: "osascript",
                 args: ["-e", "tell application id \"com.example.App\" to activate"]
             ),
             "com.example.App"
         )
         XCTAssertNil(
-            AppleEventsPreflight.inferredTargetBundleId(command: "/bin/echo", args: ["hello"])
+            AppleEventsPreflight.inferredTargetBundleId(
+                command: "osascript",
+                args: ["-e", "tell application id \"..\" to activate"]
+            )
         )
+        XCTAssertNil(
+            AppleEventsPreflight.inferredTargetBundleId(command: "/bin/echo", args: ["osascript", "System Events"])
+        )
+
+        // Healthy snapshot with optional automation == .notDetermined omits automation from auth.perm_report
+        // so owo-authd does not pin auth:permissions.local to Alert on Macs with no AppleScript history.
+        let healthySnap = MacroPermissionsSnapshot.make(
+            accessibilityTrusted: true,
+            inputMonitoringStatus: .granted,
+            automationStatus: .notDetermined
+        )
+        let healthyReport = healthySnap.authPermReportArguments()
+        XCTAssertEqual(
+            healthyReport["permissions"],
+            .array([
+                .object(["permission": .string("accessibility"), "status": .string("granted")]),
+                .object(["permission": .string("input_monitoring"), "status": .string("granted")]),
+            ])
+        )
+        let deniedAutoSnap = MacroPermissionsSnapshot.make(
+            accessibilityTrusted: true,
+            inputMonitoringStatus: .granted,
+            automationStatus: .denied
+        )
+        XCTAssertEqual(deniedAutoSnap.authPermReportArguments()["permissions"]?.arrayValue?.count, 3)
 
         final class CheckedBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -1374,17 +1410,20 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
     @MainActor
     func testOneClickRelaunchInStudioBannerKeypadRowAndTier5ControlPlane() async throws {
-        // 1. Pure command planner uses positional args (zero shell injection) for both .app and raw CLI.
+        // 1. Pure command planner uses positional args (zero shell injection), bounded wait, and forwards CLI args.
         let appCmd = MacrosRelauncher.planCommand(
             currentPid: 4242,
             bundlePath: "/Applications/OwO Macros's \"Test\".app",
             executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
-            processArguments: ["--window"]
+            processArguments: ["-psn_0_123", "--socket", "/tmp/custom.sock"]
         )
         XCTAssertEqual(appCmd.executablePath, "/bin/sh")
         XCTAssertEqual(appCmd.arguments.prefix(3), ["-c", appCmd.arguments[1], "_"])
         XCTAssertEqual(appCmd.arguments[3], "4242")
         XCTAssertEqual(appCmd.arguments[4], "/Applications/OwO Macros's \"Test\".app")
+        XCTAssertEqual(Array(appCmd.arguments.dropFirst(5)), ["--socket", "/tmp/custom.sock"])
+        XCTAssertTrue(appCmd.arguments[1].contains("-lt 100"), "wait loop must be bounded")
+        XCTAssertTrue(appCmd.arguments[1].contains("/usr/bin/open"), "must use full /usr/bin/open path")
         XCTAssertFalse(appCmd.arguments[1].contains("4242"), "pid must be passed positionally, not interpolated")
         XCTAssertFalse(appCmd.arguments[1].contains("Test"), "bundle path must be passed positionally, not interpolated")
 
@@ -1395,12 +1434,29 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             bundlePath: "/Applications/OwO Macros.app",
             executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
             processArguments: [],
+            environment: [:],
             spawn: { spawnedCmd = $0 },
             initiateShutdown: { shutdownCalled = true }
         )
         XCTAssertTrue(ok)
         XCTAssertNotNil(spawnedCmd)
         XCTAssertTrue(shutdownCalled)
+
+        // Under launchd KeepAlive supervision (dev.owo.macrosd), skip spawning `open` and exit cleanly for respawn.
+        var launchdSpawned = false
+        var launchdShutdown = false
+        let launchdOk = MacrosRelauncher.relaunchCurrentProcess(
+            currentPid: 99,
+            bundlePath: "/Applications/OwO Macros.app",
+            executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
+            processArguments: ["--socket", "/tmp/owod.sock"],
+            environment: ["LAUNCH_JOB_LABEL": "dev.owo.macrosd"],
+            spawn: { _ in launchdSpawned = true },
+            initiateShutdown: { launchdShutdown = true }
+        )
+        XCTAssertTrue(launchdOk)
+        XCTAssertFalse(launchdSpawned, "launchd-supervised job should exit cleanly without racing open")
+        XCTAssertTrue(launchdShutdown)
 
         // 2. Tier 5 manifest & owner handler for macros.relaunch.
         let manifest = MacroDispatcher.defaultAbilityManifest()
@@ -1608,6 +1664,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 once: false,
                 hotkeySource: hotkey,
                 hidSource: hid,
+                baseBindings: MacroDispatcher.defaultWootingUwUBindings(),
                 appleEventsStatusChecker: { .granted },
                 distributedNotificationCenter: distCenter,
                 appNotificationCenter: NotificationCenter(),
