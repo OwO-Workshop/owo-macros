@@ -546,6 +546,21 @@ public final class MacroLayerManager: @unchecked Sendable {
         return expiredIds
     }
 
+    /// Returns milliseconds remaining until the earliest active `ttl_ms` lease expires relative to
+    /// `nowMs` (`0` if already expired, `nil` when no timed layer is active).
+    public func nextDeadlineMs(nowMs: UInt64? = nil) -> UInt64? {
+        let now = nowMs ?? clock.nowMs()
+        lock.lock()
+        defer { lock.unlock() }
+        var earliest: UInt64?
+        for layer in active.values {
+            guard let exp = layer.expiresAtMs else { continue }
+            let remaining = exp > now ? (exp - now) : 0
+            earliest = earliest.map { min($0, remaining) } ?? remaining
+        }
+        return earliest
+    }
+
     /// Auto-pops all active layers owned by `pid` when `EVFILT_PROC` signals `NOTE_EXIT`.
     @discardableResult
     public func handleProcessExit(pid: Int32) -> [String] {

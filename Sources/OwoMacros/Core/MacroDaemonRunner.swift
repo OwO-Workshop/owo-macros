@@ -126,6 +126,7 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
     private var pendingConfigUpdates: [String: JSONValue] = [:]
     private var _latestConfig: MacroLKGConfig = .default
     private var _isSyncedToOwod: Bool = false
+    private var wakeHandler: (@Sendable () -> Void)?
 
     public var onPauseChanged: (@Sendable (Bool) -> Void)?
     public var onCaptured: KeybindCaptureController.CaptureHandler?
@@ -174,9 +175,25 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
         _latestConfig = updated
         pendingConfigUpdates[key] = value
         let cb = onConfigUpdated
+        let wake = wakeHandler
         lock.unlock()
         cb?(updated)
+        wake?()
         return updated
+    }
+
+    /// Wakes the daemon runner's blocking `poll(2)` loop immediately (e.g. on app shutdown).
+    public func requestWake() {
+        lock.lock()
+        let wake = wakeHandler
+        lock.unlock()
+        wake?()
+    }
+
+    func setWakeHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        wakeHandler = handler
+        lock.unlock()
     }
 
     func recordConfigFromDaemon(_ config: MacroLKGConfig) {
@@ -219,6 +236,116 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
             pendingConfigUpdates[entry.key] = entry.value
         }
         lock.unlock()
+    }
+}
+
+/// Non-blocking POSIX self-pipe (`FD_CLOEXEC`, `O_NONBLOCK`, `F_SETNOSIGPIPE`) used to wake
+/// `MacroDaemonRunner`'s `Darwin.poll(2)` loop immediately from background input, watcher, or UI threads.
+final class WakePipe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var readFD: Int32
+    private var writeFD: Int32
+
+    init() throws {
+        var fds: [Int32] = [-1, -1]
+        if Darwin.pipe(&fds) != 0 {
+            let code = errno
+            throw OwoCtlError.ioError(
+                context: "pipe(WakePipe)",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
+        do {
+            try Self.configure(fd: fds[0], noSigPipe: false)
+            try Self.configure(fd: fds[1], noSigPipe: true)
+        } catch {
+            _ = Darwin.close(fds[0])
+            _ = Darwin.close(fds[1])
+            throw error
+        }
+        self.readFD = fds[0]
+        self.writeFD = fds[1]
+    }
+
+    deinit {
+        close()
+    }
+
+    var readFileDescriptor: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return readFD
+    }
+
+    /// Writes a single non-blocking wake byte; full-pipe `EAGAIN` is coalesced naturally.
+    func signal() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard writeFD >= 0 else { return }
+        var byte: UInt8 = 1
+        while true {
+            let n = Darwin.write(writeFD, &byte, 1)
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+    }
+
+    /// Drains all coalesced wake bytes without blocking.
+    func drain() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard readFD >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 64)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(readFD, base, raw.count)
+            }
+            if n > 0 { continue }
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+    }
+
+    func close() {
+        lock.lock()
+        let w = writeFD
+        let r = readFD
+        writeFD = -1
+        readFD = -1
+        lock.unlock()
+        if w >= 0 { _ = Darwin.close(w) }
+        if r >= 0 { _ = Darwin.close(r) }
+    }
+
+    private static func configure(fd: Int32, noSigPipe: Bool) throws {
+        let fdFlags = Darwin.fcntl(fd, F_GETFD)
+        if fdFlags < 0 || Darwin.fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) < 0 {
+            let code = errno
+            throw OwoCtlError.ioError(
+                context: "fcntl(WakePipe, FD_CLOEXEC)",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
+        let statusFlags = Darwin.fcntl(fd, F_GETFL)
+        if statusFlags < 0 || Darwin.fcntl(fd, F_SETFL, statusFlags | O_NONBLOCK) < 0 {
+            let code = errno
+            throw OwoCtlError.ioError(
+                context: "fcntl(WakePipe, O_NONBLOCK)",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
+        if noSigPipe && Darwin.fcntl(fd, F_SETNOSIGPIPE, 1) < 0 {
+            let code = errno
+            throw OwoCtlError.ioError(
+                context: "fcntl(WakePipe, F_SETNOSIGPIPE)",
+                code: code,
+                message: String(cString: Darwin.strerror(code))
+            )
+        }
     }
 }
 
@@ -500,6 +627,7 @@ final class DaemonInputLoop: @unchecked Sendable {
             Self.runWorker(state: shared)
         }
         thread.name = "owo-macros.input-runloop"
+        thread.qualityOfService = .userInteractive
         thread.start()
         shared.startedSem.wait()
     }
@@ -728,6 +856,18 @@ final class DaemonInputLoop: @unchecked Sendable {
     }
 
     private static func runWorker(state: State) {
+        let qosRc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+        if qosRc != 0 {
+            state.onError(
+                "input_qos_error",
+                OwoCtlError.ioError(
+                    context: "pthread_set_qos_class_self_np",
+                    code: qosRc,
+                    message: String(cString: Darwin.strerror(qosRc))
+                ),
+                [:]
+            )
+        }
         var signaledStart = false
         func signalStartOnce() {
             if !signaledStart {
@@ -1176,6 +1316,20 @@ public enum MacroDaemonRunner {
         hidSource?.setSeizeWootingUwU(config.seizeWootingUwU)
     }
 
+    static func pollTimeoutMs(
+        dispatcher: MacroDispatcher,
+        nowMs: UInt64,
+        reconnectDeadlineMs: UInt64?
+    ) -> Int32 {
+        var earliest = dispatcher.nextDeadlineMs(nowMs: nowMs)
+        if let reconnectDeadlineMs {
+            let reconnectWait = reconnectDeadlineMs > nowMs ? (reconnectDeadlineMs - nowMs) : 0
+            earliest = earliest.map { min($0, reconnectWait) } ?? reconnectWait
+        }
+        guard let waitMs = earliest else { return -1 }
+        return Int32(min(waitMs, UInt64(Int32.max)))
+    }
+
     /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
     /// `IOHIDManager` USB keypad ingestion, live auto-rearming `DaemonInputLoop`, background `ReconnectMachine`
     /// with directory/wake acceleration, and live `config.changed` / `permissions` sync.
@@ -1204,7 +1358,8 @@ public enum MacroDaemonRunner {
         runtimeBridge: MacroDaemonRuntimeBridge? = nil,
         shouldContinue: (@Sendable () -> Bool)? = nil,
         onDispatcherReady: (@Sendable (MacroDispatcher) -> Void)? = nil,
-        onError: ErrorLogger? = nil
+        onError: ErrorLogger? = nil,
+        onPollWait: (@Sendable (Int32) -> Void)? = nil
     ) -> Int32 {
         let logError: ErrorLogger = onError ?? { event, error, extra in
             logDaemonError(event, error, extra: extra)
@@ -1251,6 +1406,17 @@ public enum MacroDaemonRunner {
         }
 
         let clock = UptimeClock()
+        let wakePipe: WakePipe
+        do {
+            wakePipe = try WakePipe()
+        } catch {
+            logError("wake_pipe_init_error", error, [:])
+            return 1
+        }
+        defer { wakePipe.close() }
+        runtimeBridge?.setWakeHandler { wakePipe.signal() }
+        defer { runtimeBridge?.setWakeHandler(nil) }
+
         let procWatcher: KqueueProcessWatcher
         do {
             procWatcher = try KqueueProcessWatcher()
@@ -1300,6 +1466,8 @@ public enum MacroDaemonRunner {
             }
         )
         dispatcher.onPanelOpenTab = onPanelOpenTab
+        dispatcher.onDeadlineChanged = { wakePipe.signal() }
+        defer { dispatcher.onDeadlineChanged = nil }
 
         let hotkeyBox = HotkeySourceBox(hotkeySource)
         let pendingPermissions = PendingPermissionsPublish()
@@ -1315,6 +1483,7 @@ public enum MacroDaemonRunner {
             activateAppBeforePrompt: activateAppBeforePrompt,
             onSnapshotChanged: { snapshot in
                 pendingPermissions.set(snapshot)
+                wakePipe.signal()
                 runtimeBridge?.recordPermissionsFromDaemon(snapshot)
             }
         )
@@ -1436,7 +1605,10 @@ public enum MacroDaemonRunner {
             rearmIntervalSec: rearmIntervalSec,
             distributedNotificationCenter: distributedNotificationCenter,
             appNotificationCenter: appNotificationCenter,
-            onEvent: { event in inputQueue.push(event) },
+            onEvent: { event in
+                inputQueue.push(event)
+                wakePipe.signal()
+            },
             onDevicesChanged: { devices in
                 runtimeBridge?.onDevicesChanged?(devices)
             },
@@ -1464,6 +1636,7 @@ public enum MacroDaemonRunner {
         let reconnectWakeFlag = ReconnectWakeFlag()
         let dirWatcher = SocketDirWatcher(socketPath: socketPath) {
             reconnectWakeFlag.mark()
+            wakePipe.signal()
         }
         dirWatcher.start()
         defer { dirWatcher.stop() }
@@ -1474,6 +1647,7 @@ public enum MacroDaemonRunner {
             queue: nil
         ) { _ in
             reconnectWakeFlag.mark()
+            wakePipe.signal()
         }
         defer {
             if let wakeObserverToken {
@@ -1483,8 +1657,11 @@ public enum MacroDaemonRunner {
 
         onDispatcherReady?(dispatcher)
 
-        let pollIntervalMs: Int32 = 15
-        while shouldContinue?() ?? true {
+        while true {
+            // Drain before inspecting shutdown/queues/flags/deadlines so concurrent producers cannot lose a wakeup.
+            wakePipe.drain()
+            guard shouldContinue?() ?? true else { break }
+
             for inputEvent in inputQueue.drain() {
                 runtimeBridge?.onInputObserved?(inputEvent)
                 do {
@@ -1582,13 +1759,87 @@ public enum MacroDaemonRunner {
                         nextReconnectAtMs = clock.nowMs() &+ delayMs
                     }
                 }
-                usleep(useconds_t(pollIntervalMs) * 1_000)
+                let timeoutMs = pollTimeoutMs(
+                    dispatcher: dispatcher,
+                    nowMs: clock.nowMs(),
+                    reconnectDeadlineMs: reconnectMachine.isSecurityHalted ? nil : nextReconnectAtMs
+                )
+                onPollWait?(timeoutMs)
+                var wakePfd = pollfd(fd: wakePipe.readFileDescriptor, events: Int16(POLLIN), revents: 0)
+                let rc = Darwin.poll(&wakePfd, 1, timeoutMs)
+                if rc < 0 && errno != EINTR {
+                    let code = errno
+                    logError(
+                        "wake_poll_error",
+                        OwoCtlError.ioError(
+                            context: "poll(wakePipe)",
+                            code: code,
+                            message: String(cString: Darwin.strerror(code))
+                        ),
+                        [:]
+                    )
+                    return 1
+                }
+                if rc > 0 && (wakePfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                    logError(
+                        "wake_poll_error",
+                        OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe error"),
+                        [:]
+                    )
+                    return 1
+                }
                 continue
             }
 
-            let maybeFrame: WireFrame?
+            let frame: WireFrame
             do {
-                maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
+                if !client.hasBufferedIncoming {
+                    let sockFD = client.socketFileDescriptor
+                    guard sockFD >= 0 else {
+                        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+                    }
+                    let timeoutMs = pollTimeoutMs(
+                        dispatcher: dispatcher,
+                        nowMs: clock.nowMs(),
+                        reconnectDeadlineMs: nil
+                    )
+                    onPollWait?(timeoutMs)
+                    var pfds = [
+                        pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0),
+                        pollfd(fd: wakePipe.readFileDescriptor, events: Int16(POLLIN), revents: 0),
+                    ]
+                    let rc = pfds.withUnsafeMutableBufferPointer { buf in
+                        Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
+                    }
+                    if rc < 0 {
+                        let code = errno
+                        if code == EINTR { continue }
+                        throw OwoCtlError.ioError(
+                            context: "poll",
+                            code: code,
+                            message: String(cString: Darwin.strerror(code))
+                        )
+                    }
+                    if rc == 0 { continue }
+                    if (pfds[1].revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                        logError(
+                            "wake_poll_error",
+                            OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe error"),
+                            [:]
+                        )
+                        return 1
+                    }
+                    if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
+                        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "invalid socket descriptor")
+                    }
+                    if (pfds[1].revents & Int16(POLLIN)) != 0 && !(shouldContinue?() ?? true) {
+                        break
+                    }
+                    guard (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 else {
+                        continue
+                    }
+                }
+                frame = try client.nextWireFrame()
             } catch {
                 logError("transport_closed", error, [:])
                 if reconnectOnDisconnect || startedInStandalone {
@@ -1596,10 +1847,6 @@ public enum MacroDaemonRunner {
                     continue
                 }
                 return 0
-            }
-
-            guard let frame = maybeFrame else {
-                continue
             }
 
             switch frame {

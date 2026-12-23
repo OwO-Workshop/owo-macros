@@ -186,9 +186,7 @@ private final class MacrosWindowSession {
     let statusItemController: MacrosStatusItemController
 
     private var studioViewModel: MacrosStudioViewModel?
-    private var studioWindowController: MacrosStudioWindowController?
-    private var pendingOpen = false
-    private var pendingTab: MacrosPanelTab?
+    private let studioWindowHost = MacrosStudioWindowHost()
     private var stopped = false
 
     init(
@@ -243,44 +241,26 @@ private final class MacrosWindowSession {
                 wootingConnected: wootingConnected
             )
         }
-        let controller = MacrosStudioWindowController(viewModel: vm)
         self.studioViewModel = vm
-        self.studioWindowController = controller
+        studioWindowHost.attach(viewModel: vm)
 
         statusItemController.apply(
             isPaused: vm.isPaused,
             isRecording: vm.isRecording,
             wootingConnected: vm.isWootingConnected
         )
-
-        if pendingOpen {
-            pendingOpen = false
-            let tab = pendingTab
-            pendingTab = nil
-            controller.open(tab: tab, activateApp: true)
-        }
     }
 
     func openWindow(tab: MacrosPanelTab?) {
-        if let controller = studioWindowController {
-            controller.open(tab: tab, activateApp: true)
-        } else {
-            pendingOpen = true
-            pendingTab = tab
-        }
+        studioWindowHost.openWindow(tab: tab, activateApp: true)
     }
 
     func closeWindow() {
-        pendingOpen = false
-        studioWindowController?.close()
+        studioWindowHost.closeWindow()
     }
 
     func toggleWindow() {
-        if let controller = studioWindowController {
-            controller.toggle(activateApp: true)
-        } else {
-            pendingOpen.toggle()
-        }
+        studioWindowHost.toggleWindow(activateApp: true)
     }
 
     func togglePause() {
@@ -327,7 +307,8 @@ private final class MacrosWindowSession {
         guard !stopped else { return }
         stopped = true
         shutdownFlag.stop()
-        studioWindowController?.close()
+        bridge.requestWake()
+        studioWindowHost.closeWindow()
         statusItemController.remove()
         let app = NSApplication.shared
         if app.isRunning {

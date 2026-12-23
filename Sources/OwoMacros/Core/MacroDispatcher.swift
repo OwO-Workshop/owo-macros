@@ -178,6 +178,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     private var _onRequestPermission: PermissionRequestHandler?
     private var _onPermissionRequired: PermissionRequiredHandler?
     private var _pendingPermissionRetries: [PendingPermissionRetry] = []
+    private var _onDeadlineChanged: (@Sendable () -> Void)?
     private var _onBindingsChanged: BindingsChangedHandler?
     private var _bindingsObservers: [UUID: BindingsChangedHandler] = [:]
 
@@ -189,9 +190,16 @@ public final class MacroDispatcher: @unchecked Sendable {
             let changed = _isPaused != newValue
             _isPaused = newValue
             let bindings = _baseBindings
+            let deadlineHandler = _onDeadlineChanged
             lock.unlock()
             // Observers push `globalSwallowedShortcuts()` to the tap, so a paused daemon swallows nothing.
-            if changed { notifyBindingsObservers(bindings) }
+            if changed {
+                notifyBindingsObservers(bindings)
+                if !newValue {
+                    deadlineHandler?()
+                    retryPendingPermissionActionsIfTrusted()
+                }
+            }
         }
     }
 
@@ -255,6 +263,11 @@ public final class MacroDispatcher: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _pendingPermissionRetries.count
+    }
+
+    var onDeadlineChanged: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onDeadlineChanged }
+        set { lock.lock(); _onDeadlineChanged = newValue; lock.unlock() }
     }
 
     public var onBindingsChanged: BindingsChangedHandler? {
@@ -1302,6 +1315,7 @@ public final class MacroDispatcher: @unchecked Sendable {
             let timeoutMs = arguments["timeout_ms"]?.uintValue ?? KeybindCaptureController.defaultTimeoutMs
             let boundedTimeout = max(500, min(60_000, timeoutMs))
             let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout, onCaptured: onCaptured)
+            onDeadlineChanged?()
             if let requiredHandler = onPermissionRequired,
                 let trust = trustStatusProvider?(),
                 !trust.accessibility
@@ -1649,6 +1663,28 @@ public final class MacroDispatcher: @unchecked Sendable {
         return outcomes
     }
 
+    /// Returns milliseconds remaining until the earliest pending gesture timer, capture timeout,
+    /// layer lease expiration, or permission-retry TTL relative to `nowMs` (`0` if already due,
+    /// `nil` when completely idle so the daemon loop can block in `poll(-1)`).
+    public func nextDeadlineMs(nowMs: UInt64? = nil) -> UInt64? {
+        let now = nowMs ?? clock.nowMs()
+        lock.lock()
+        defer { lock.unlock() }
+
+        var earliest = gestureEngine.nextDeadlineMs(nowMs: now)
+        if let captureWait = captureController.nextDeadlineMs(nowMs: now) {
+            earliest = earliest.map { min($0, captureWait) } ?? captureWait
+        }
+        if let layerWait = layerManager.nextDeadlineMs(nowMs: now) {
+            earliest = earliest.map { min($0, layerWait) } ?? layerWait
+        }
+        for retry in _pendingPermissionRetries {
+            let remaining = retry.expiresAtMs > now ? (retry.expiresAtMs - now) : 0
+            earliest = earliest.map { min($0, remaining) } ?? remaining
+        }
+        return earliest
+    }
+
     /// Replays unexpired `sendKeystroke` / `autoPaste` actions queued on `accessibilityPermissionDenied`
     /// as soon as Accessibility becomes trusted (never while paused, and never evaluating TCC IPC under `lock`).
     public func retryPendingPermissionActionsIfTrusted(atMs: UInt64? = nil) {
@@ -1670,7 +1706,9 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
         _pendingPermissionRetries.append(PendingPermissionRetry(binding: binding, action: action, expiresAtMs: expiresAtMs))
         let requiredHandler = _onPermissionRequired
+        let deadlineHandler = _onDeadlineChanged
         lock.unlock()
+        deadlineHandler?()
         requiredHandler?(.accessibility)
     }
 

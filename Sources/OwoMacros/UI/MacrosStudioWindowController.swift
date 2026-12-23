@@ -2446,3 +2446,79 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         )
     }
 }
+
+/// Lazy `@MainActor` host for `MacrosStudioWindowController` that defers AppKit panel/view
+/// construction until the user first opens or toggles the Studio window.
+@MainActor
+public final class MacrosStudioWindowHost {
+    public typealias ControllerFactory = @MainActor (MacrosStudioViewModel) -> MacrosStudioWindowController
+
+    private let makeController: ControllerFactory
+    private var viewModel: MacrosStudioViewModel?
+    private var controller: MacrosStudioWindowController?
+    private var pendingOpen = false
+    private var pendingTab: MacrosPanelTab?
+
+    public init(
+        makeController: @escaping ControllerFactory = { MacrosStudioWindowController(viewModel: $0) }
+    ) {
+        self.makeController = makeController
+    }
+
+    public var isWindowInstantiated: Bool {
+        controller != nil
+    }
+
+    public func attach(viewModel: MacrosStudioViewModel, activatePendingOpen: Bool = true) {
+        if let existing = self.viewModel, existing !== viewModel {
+            controller?.close()
+            controller = nil
+        }
+        self.viewModel = viewModel
+        if pendingOpen {
+            pendingOpen = false
+            let tab = pendingTab
+            pendingTab = nil
+            ensureController(for: viewModel).open(tab: tab, activateApp: activatePendingOpen)
+        }
+    }
+
+    public func openWindow(tab: MacrosPanelTab?, activateApp: Bool = true) {
+        guard let viewModel else {
+            pendingOpen = true
+            pendingTab = tab
+            return
+        }
+        ensureController(for: viewModel).open(tab: tab, activateApp: activateApp)
+    }
+
+    public func toggleWindow(activateApp: Bool = true) {
+        if let controller {
+            controller.toggle(activateApp: activateApp)
+            return
+        }
+        guard let viewModel else {
+            pendingOpen.toggle()
+            if !pendingOpen {
+                pendingTab = nil
+            }
+            return
+        }
+        ensureController(for: viewModel).toggle(activateApp: activateApp)
+    }
+
+    public func closeWindow() {
+        pendingOpen = false
+        pendingTab = nil
+        controller?.close()
+    }
+
+    private func ensureController(for viewModel: MacrosStudioViewModel) -> MacrosStudioWindowController {
+        if let controller {
+            return controller
+        }
+        let created = makeController(viewModel)
+        self.controller = created
+        return created
+    }
+}

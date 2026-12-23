@@ -208,6 +208,35 @@ public final class GestureEngine {
         return emitted
     }
 
+    /// Returns milliseconds remaining until the next pending tap flush or hold threshold fires
+    /// relative to `nowMs` (`0` if already due, `nil` when no time-based gesture is pending).
+    public func nextDeadlineMs(nowMs: UInt64) -> UInt64? {
+        var earliest: UInt64?
+
+        for pending in pendingSingleTaps.values {
+            let (wSum, wOv) = pending.upMs.addingReportingOverflow(config.doubleTapWindowMs)
+            let (deadline, rOv) = wSum.addingReportingOverflow(1)
+            guard !wOv && !rOv else { continue }
+            let remaining = deadline > nowMs ? (deadline - nowMs) : 0
+            earliest = earliest.map { min($0, remaining) } ?? remaining
+        }
+
+        for press in activePresses.values {
+            guard press.mask.contains(.hold),
+                !press.consumedByChord,
+                !press.consumedByHold,
+                !press.consumedByDoubleTap,
+                !press.consumedByImmediateDown
+            else { continue }
+            let (deadline, ov) = press.downMs.addingReportingOverflow(config.holdThresholdMs)
+            guard !ov else { continue }
+            let remaining = deadline > nowMs ? (deadline - nowMs) : 0
+            earliest = earliest.map { min($0, remaining) } ?? remaining
+        }
+
+        return earliest
+    }
+
     private func handleKeyDown(
         _ event: UnifiedInputEvent,
         mask: KeyCapabilityMask,
