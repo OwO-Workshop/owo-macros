@@ -312,6 +312,11 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
 }
 
 extension OwoCtlClient where Transport == UnixSocketStream {
+    /// Underlying Unix socket file descriptor for external `poll(2)` multiplexing (`-1` when closed).
+    public var socketFileDescriptor: Int32 {
+        transport.fd
+    }
+
     /// Connects to a verified `0600` `AF_UNIX` `owod.sock` with automatic post-handshake
     /// `LOCAL_PEERTOKEN` re-verification on cold `launchd` activation.
     public static func connect(

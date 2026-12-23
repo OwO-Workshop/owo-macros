@@ -91,6 +91,15 @@ public final class KeybindCaptureController: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Returns milliseconds remaining until an active capture session times out relative to `nowMs`
+    /// (`0` if already expired, `nil` when capture is inactive).
+    public func nextDeadlineMs(nowMs: UInt64) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, let deadline = deadlineMs else { return nil }
+        return deadline > nowMs ? (deadline - nowMs) : 0
+    }
+
     /// Intercepts an incoming `UnifiedInputEvent` when press-to-record is active.
     /// Returns `true` if the event was consumed by capture (suppressing normal macro dispatch).
     public func intercept(_ event: UnifiedInputEvent) -> Bool {
