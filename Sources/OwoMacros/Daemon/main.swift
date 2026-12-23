@@ -472,6 +472,14 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                 }
                 return true
             },
+            onRelaunch: {
+                guard shutdownFlag.isRunning() else { return false }
+                return MacrosRelauncher.relaunchCurrentProcess {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+                        session.stopApp()
+                    }
+                }
+            },
             runtimeBridge: bridge,
             shouldContinue: { shutdownFlag.isRunning() },
             onDispatcherReady: { dispatcher in

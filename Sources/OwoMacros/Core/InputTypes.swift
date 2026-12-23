@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import IOKit.hid
 import OwoCtlSwift
 
 /// Origin of a unified macro input event.
@@ -207,7 +208,7 @@ public protocol GlobalHotkeySource: AnyObject {
 
 public extension GlobalHotkeySource {
     func isInputMonitoringTrusted() -> Bool {
-        CGPreflightListenEventAccess()
+        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
 
     func requestAccessibilityAccess() -> Bool {
@@ -273,7 +274,9 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
     public init(
         clock: MacroClock = UptimeClock(),
         trustChecker: @escaping TrustChecker = { AXIsProcessTrusted() },
-        inputMonitoringChecker: @escaping TrustChecker = { CGPreflightListenEventAccess() },
+        inputMonitoringChecker: @escaping TrustChecker = {
+            IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        },
         accessibilityPrompter: @escaping TrustChecker = {
             AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         }
@@ -289,7 +292,9 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
     public convenience init(
         clock: MacroClock = UptimeClock(),
         trustChecker: @escaping TrustChecker,
-        inputMonitoringChecker: @escaping TrustChecker = { CGPreflightListenEventAccess() }
+        inputMonitoringChecker: @escaping TrustChecker = {
+            IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        }
     ) {
         self.init(
             clock: clock,

@@ -1,3 +1,5 @@
+import ApplicationServices
+import Darwin
 import Foundation
 import OwoCtlSwift
 
@@ -5,11 +7,13 @@ import OwoCtlSwift
 public enum MacroPermissionId: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
     case accessibility
     case inputMonitoring = "input_monitoring"
+    case automation
 
     public var label: String {
         switch self {
         case .accessibility: return "Accessibility"
         case .inputMonitoring: return "Input Monitoring"
+        case .automation: return "Automation"
         }
     }
 
@@ -19,6 +23,8 @@ public enum MacroPermissionId: String, Codable, CaseIterable, Sendable, Equatabl
             return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         case .inputMonitoring:
             return "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        case .automation:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         }
     }
 
@@ -28,7 +34,94 @@ public enum MacroPermissionId: String, Codable, CaseIterable, Sendable, Equatabl
             return ["macros.hotkeys", "macros.send_keystroke", "macros.auto_paste", "macros.capture"]
         case .inputMonitoring:
             return ["macros.hid_keypad", "macros.capture"]
+        case .automation:
+            return ["macros.shell_command"]
         }
+    }
+}
+
+/// Errors raised when pre-flighting native AppleEvents / Automation macros.
+public enum MacroAutomationError: Error, Sendable, Equatable, CustomStringConvertible {
+    case appleEventsPermissionDenied(targetBundleId: String)
+
+    public var description: String {
+        switch self {
+        case .appleEventsPermissionDenied(let targetBundleId):
+            return "AUTOMATION_DENIED: macOS Automation (AppleEvents) permission for '\(targetBundleId)' is denied (-1743). Enable OwO Macros in System Settings -> Privacy & Security -> Automation."
+        }
+    }
+}
+
+/// Non-prompting native AppleEvents (`AEDeterminePermissionToAutomateTarget(..., false)`) pre-flight helper.
+public enum AppleEventsPreflight {
+    public static let systemEventsBundleId = "com.apple.systemevents"
+
+    /// Maps Carbon/AE `OSStatus` to canonical `MacroPermissionStatus`.
+    public static func mapStatus(_ status: OSStatus) -> MacroPermissionStatus {
+        switch status {
+        case noErr:
+            return .granted
+        case OSStatus(errAEEventWouldRequireUserConsent), OSStatus(procNotFound):
+            return .notDetermined
+        default:
+            return .denied
+        }
+    }
+
+    /// Pre-flights Automation permission for `targetBundleId` with `askUserIfNeeded = false`
+    /// (strictly non-prompting, zero focus stealing).
+    public static func checkStatus(targetBundleId: String = systemEventsBundleId) -> MacroPermissionStatus {
+        let bytes = Array(targetBundleId.utf8)
+        guard !bytes.isEmpty else { return .notDetermined }
+        var targetDesc = AEAddressDesc()
+        let createRc = bytes.withUnsafeBytes { raw -> OSErr in
+            AECreateDesc(DescType(typeApplicationBundleID), raw.baseAddress, raw.count, &targetDesc)
+        }
+        guard createRc == noErr else {
+            return .notDetermined
+        }
+        defer { AEDisposeDesc(&targetDesc) }
+        let rc = AEDeterminePermissionToAutomateTarget(
+            &targetDesc,
+            AEEventClass(typeWildCard),
+            AEEventID(typeWildCard),
+            false
+        )
+        return mapStatus(rc)
+    }
+
+    /// Infers a target bundle identifier when a shell macro invokes `osascript` against a known app
+    /// (e.g. `tell application "System Events"`, `"Finder"`, or `tell application id "<bundleId>"`).
+    public static func inferredTargetBundleId(command: String, args: [String]) -> String? {
+        let lowerCmd = (command as NSString).lastPathComponent.lowercased()
+        let joined = ([command] + args).joined(separator: " ")
+        let lowerJoined = joined.lowercased()
+        guard lowerCmd == "osascript" || lowerJoined.contains("osascript") else {
+            return nil
+        }
+        if let explicitId = extractExplicitApplicationId(from: joined) {
+            return explicitId
+        }
+        if lowerJoined.contains("system events") {
+            return systemEventsBundleId
+        }
+        if lowerJoined.contains("application \"finder\"") || lowerJoined.contains("application 'finder'") {
+            return "com.apple.finder"
+        }
+        return nil
+    }
+
+    private static func extractExplicitApplicationId(from text: String) -> String? {
+        let pattern = #"application\s+id\s+["']([A-Za-z0-9._-]+)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+            let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            match.numberOfRanges >= 2,
+            let range = Range(match.range(at: 1), in: text)
+        else {
+            return nil
+        }
+        let candidate = String(text[range])
+        return candidate.contains(".") ? candidate : nil
     }
 }
 
@@ -115,6 +208,7 @@ public struct MacroPermissionItem: Codable, Sendable, Equatable, Hashable {
 public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
     public static let stateKey = "permissions"
     public static let currentSchemaVersion = 1
+    public static let canonicalBundleId = "dev.owo.macrosd"
 
     public let schemaVersion: Int
     public let serviceId: String
@@ -166,14 +260,41 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
         return zip(items, other.items).allSatisfy { $0.isEquivalentIgnoringTimestamp(to: $1) }
     }
 
+    /// Compares only the `(id, status)` pairs reported to `owo-authd` via `auth.perm_report`.
+    public func isAuthReportEquivalent(to other: MacroPermissionsSnapshot) -> Bool {
+        guard items.count == other.items.count else { return false }
+        return zip(items, other.items).allSatisfy { $0.id == $1.id && $0.status == $1.status }
+    }
+
+    /// Encodes the exact `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
+    /// `{"bundle_id": "dev.owo.macrosd", "permissions": [{"permission": "...", "status": "..."}]}`.
+    public func authPermReportArguments(
+        bundleId: String = MacroPermissionsSnapshot.canonicalBundleId
+    ) -> [String: JSONValue] {
+        let entries: [JSONValue] = items.compactMap { item in
+            guard item.id != "code_signing" else { return nil }
+            return .object([
+                "permission": .string(item.id),
+                "status": .string(item.status.rawValue),
+            ])
+        }
+        return [
+            "bundle_id": .string(bundleId),
+            "permissions": .array(entries),
+        ]
+    }
+
     public static func make(
         accessibilityTrusted: Bool,
         inputMonitoringStatus: MacroPermissionStatus,
+        automationStatus: MacroPermissionStatus = .notDetermined,
         guiCapable: Bool = false,
         inputMonitoringRequired: Bool = true,
         inputMonitoringRequiresRestart: Bool = false,
+        canPromptAccessibility: Bool = true,
         watchingAccessibility: Bool = false,
         watchingInputMonitoring: Bool = false,
+        watchingAutomation: Bool = false,
         checkedAtUnixMs: UInt64 = UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
     ) -> MacroPermissionsSnapshot {
         let axStatus: MacroPermissionStatus = accessibilityTrusted ? .granted : .denied
@@ -182,7 +303,7 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
             label: MacroPermissionId.accessibility.label,
             required: true,
             status: axStatus,
-            canPrompt: guiCapable && !accessibilityTrusted,
+            canPrompt: guiCapable && !accessibilityTrusted && canPromptAccessibility,
             settingsUrl: MacroPermissionId.accessibility.settingsURL,
             requiresRestart: false,
             watching: watchingAccessibility && !accessibilityTrusted,
@@ -201,11 +322,23 @@ public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
             affects: MacroPermissionId.inputMonitoring.affects,
             checkedAtUnixMs: checkedAtUnixMs
         )
+        let automationItem = MacroPermissionItem(
+            id: MacroPermissionId.automation.rawValue,
+            label: MacroPermissionId.automation.label,
+            required: false,
+            status: automationStatus,
+            canPrompt: false,
+            settingsUrl: MacroPermissionId.automation.settingsURL,
+            requiresRestart: false,
+            watching: watchingAutomation && automationStatus != .granted,
+            affects: MacroPermissionId.automation.affects,
+            checkedAtUnixMs: checkedAtUnixMs
+        )
         return MacroPermissionsSnapshot(
             schemaVersion: currentSchemaVersion,
             serviceId: MacroDispatcher.canonicalServiceId,
             guiCapable: guiCapable,
-            items: [axItem, hidItem]
+            items: [axItem, hidItem, automationItem]
         )
     }
 }
@@ -258,6 +391,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
     public typealias RearmHandler = @Sendable () -> Void
     public typealias SnapshotHandler = @Sendable (MacroPermissionsSnapshot) -> Void
     public typealias UnixTimeProvider = @Sendable () -> UInt64
+    public typealias AppleEventsStatusChecker = @Sendable () -> MacroPermissionStatus
 
     private let lock = NSLock()
     private let hotkeySource: GlobalHotkeySource
@@ -266,6 +400,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
     private let guiCapable: Bool
     private let watchTTLMs: UInt64
     private let actionPromptDebounceMs: UInt64
+    private let appleEventsStatusChecker: AppleEventsStatusChecker
     private let hasDeviceBindings: @Sendable () -> Bool
     private let openSettingsURL: OpenSettingsHandler
     private let activateAppBeforePrompt: ActivateAppHandler
@@ -274,6 +409,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
     private var onRearmRequested: RearmHandler?
     private var onSnapshotChanged: SnapshotHandler?
     private var hidRequiresRestart: Bool = false
+    private var hasPromptedAccessibility: Bool = false
     private var watchingUntilMs: [MacroPermissionId: UInt64] = [:]
     private var lastActionPromptAtMs: [MacroPermissionId: UInt64] = [:]
     private var lastNotifiedSnapshot: MacroPermissionsSnapshot?
@@ -285,6 +421,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         guiCapable: Bool = false,
         watchTTLMs: UInt64 = MacroPermissionCoordinator.defaultWatchTTLMs,
         actionPromptDebounceMs: UInt64 = MacroPermissionCoordinator.defaultActionPromptDebounceMs,
+        appleEventsStatusChecker: @escaping AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
         hasDeviceBindings: @escaping @Sendable () -> Bool = { true },
         openSettingsURL: @escaping OpenSettingsHandler = { _ in false },
         activateAppBeforePrompt: @escaping ActivateAppHandler = {},
@@ -298,6 +435,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         self.guiCapable = guiCapable
         self.watchTTLMs = watchTTLMs
         self.actionPromptDebounceMs = actionPromptDebounceMs
+        self.appleEventsStatusChecker = appleEventsStatusChecker
         self.hasDeviceBindings = hasDeviceBindings
         self.openSettingsURL = openSettingsURL
         self.activateAppBeforePrompt = activateAppBeforePrompt
@@ -319,33 +457,47 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         return hotkeySource.isInputMonitoringTrusted() ? .granted : .denied
     }
 
+    public func automationStatus() -> MacroPermissionStatus {
+        appleEventsStatusChecker()
+    }
+
     public func currentSnapshot(nowMs: UInt64? = nil) -> MacroPermissionsSnapshot {
         let monoNow = nowMs ?? clock.nowMs()
         let axTrusted = hotkeySource.isAccessibilityTrusted()
         let hidStatus = inputMonitoringStatus()
+        let autoStatus = automationStatus()
         let deviceRequired = hasDeviceBindings()
         let checkedAt = unixTimeProvider()
 
         lock.lock()
         if axTrusted {
             watchingUntilMs.removeValue(forKey: .accessibility)
+            hasPromptedAccessibility = false
         }
         if hidStatus == .granted && !hidRequiresRestart {
             watchingUntilMs.removeValue(forKey: .inputMonitoring)
         }
+        if autoStatus == .granted {
+            watchingUntilMs.removeValue(forKey: .automation)
+        }
         let axWatching = isWatchingLocked(.accessibility, nowMs: monoNow)
         let hidWatching = isWatchingLocked(.inputMonitoring, nowMs: monoNow)
+        let autoWatching = isWatchingLocked(.automation, nowMs: monoNow)
+        let canPromptAx = !hasPromptedAccessibility
         let restart = hidRequiresRestart
         lock.unlock()
 
         return MacroPermissionsSnapshot.make(
             accessibilityTrusted: axTrusted,
             inputMonitoringStatus: hidStatus,
+            automationStatus: autoStatus,
             guiCapable: guiCapable,
             inputMonitoringRequired: deviceRequired,
             inputMonitoringRequiresRestart: restart,
+            canPromptAccessibility: canPromptAx,
             watchingAccessibility: axWatching,
             watchingInputMonitoring: hidWatching,
+            watchingAutomation: autoWatching,
             checkedAtUnixMs: checkedAt
         )
     }
@@ -371,8 +523,10 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         return snapshot
     }
 
-    /// Debounced action-time permission request triggered when `sendKeystroke`, `autoPaste`, or `capture_start`
-    /// encounters missing TCC permissions.
+    /// Non-focus-stealing action-time permission check triggered when `sendKeystroke`, `autoPaste`,
+    /// or `capture_start` encounters missing TCC permissions.
+    /// Never calls `activateAppBeforePrompt` or opens System Settings from background retries, and
+    /// latches `hasPromptedAccessibility` so denied retries never loop on a 5-second prompt cycle.
     @discardableResult
     public func handleActionTimeMissingPermission(_ permission: MacroPermissionId) -> MacroPermissionRequestResult? {
         let nowMs = clock.nowMs()
@@ -382,13 +536,42 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
             return nil
         }
         lastActionPromptAtMs[permission] = nowMs
+        let alreadyPromptedAx = hasPromptedAccessibility
         lock.unlock()
-        return requestPermission(permission: permission, mode: .auto)
+
+        if (permission == .accessibility && alreadyPromptedAx) || permission == .automation {
+            return requestPermissionInternal(
+                permission: permission,
+                mode: .recheck,
+                allowAppActivation: false,
+                allowSettingsLaunch: false
+            )
+        }
+        return requestPermissionInternal(
+            permission: permission,
+            mode: .auto,
+            allowAppActivation: false,
+            allowSettingsLaunch: false
+        )
     }
 
     public func requestPermission(
         permission: MacroPermissionId,
         mode: MacroPermissionRequestMode = .auto
+    ) -> MacroPermissionRequestResult {
+        requestPermissionInternal(
+            permission: permission,
+            mode: mode,
+            allowAppActivation: true,
+            allowSettingsLaunch: true
+        )
+    }
+
+    private func requestPermissionInternal(
+        permission: MacroPermissionId,
+        mode: MacroPermissionRequestMode,
+        allowAppActivation: Bool,
+        allowSettingsLaunch: Bool
     ) -> MacroPermissionRequestResult {
         let nowMs = clock.nowMs()
         lock.lock()
@@ -401,6 +584,8 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
                 return hotkeySource.isAccessibilityTrusted() ? .granted : .denied
             case .inputMonitoring:
                 return inputMonitoringStatus()
+            case .automation:
+                return automationStatus()
             }
         }
 
@@ -415,7 +600,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
             }
             lock.unlock()
 
-            let actionTaken = (guiCapable && openSettingsURL(permission.settingsURL))
+            let actionTaken = (guiCapable && allowSettingsLaunch && openSettingsURL(permission.settingsURL))
                 ? "opened_settings"
                 : "settings_url_returned"
             let snap = refreshAndNotifyIfChanged()
@@ -436,6 +621,9 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
             let restart = (permission == .inputMonitoring) ? hidRequiresRestart : false
             if !restart {
                 watchingUntilMs.removeValue(forKey: permission)
+            }
+            if permission == .accessibility {
+                hasPromptedAccessibility = false
             }
             lock.unlock()
             let snap = refreshAndNotifyIfChanged()
@@ -467,6 +655,7 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         lock.lock()
         let (until, overflow) = nowMs.addingReportingOverflow(watchTTLMs)
         watchingUntilMs[permission] = overflow ? UInt64.max : until
+        let alreadyPromptedAx = hasPromptedAccessibility
         lock.unlock()
 
         var actionTaken: String
@@ -476,20 +665,35 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         } else {
             switch permission {
             case .accessibility:
-                activateAppBeforePrompt()
-                let grantedNow = hotkeySource.requestAccessibilityAccess()
-                if grantedNow || hotkeySource.isAccessibilityTrusted() {
-                    lock.lock()
-                    watchingUntilMs.removeValue(forKey: .accessibility)
-                    lock.unlock()
-                    actionTaken = "rearmed"
+                if mode == .auto && alreadyPromptedAx {
+                    // Already prompted once: deep-link System Settings only for explicit user clicks.
+                    actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
+                        ? "opened_settings"
+                        : "settings_url_returned"
                 } else {
-                    actionTaken = "prompted"
+                    lock.lock()
+                    hasPromptedAccessibility = true
+                    lock.unlock()
+                    if allowAppActivation {
+                        activateAppBeforePrompt()
+                    }
+                    let grantedNow = hotkeySource.requestAccessibilityAccess()
+                    if grantedNow || hotkeySource.isAccessibilityTrusted() {
+                        lock.lock()
+                        watchingUntilMs.removeValue(forKey: .accessibility)
+                        hasPromptedAccessibility = false
+                        lock.unlock()
+                        actionTaken = "rearmed"
+                    } else {
+                        actionTaken = "prompted"
+                    }
                 }
 
             case .inputMonitoring:
                 if initialStatus == .notDetermined {
-                    activateAppBeforePrompt()
+                    if allowAppActivation {
+                        activateAppBeforePrompt()
+                    }
                     let grantedNow = hidSource?.requestInputMonitoringAccess() ?? false
                     if grantedNow || inputMonitoringStatus() == .granted {
                         lock.lock()
@@ -503,10 +707,15 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
                     }
                 } else {
                     // Once denied on macOS, IOHIDRequestAccess does not re-show a prompt; deep-link Settings.
-                    actionTaken = openSettingsURL(permission.settingsURL)
+                    actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
                         ? "opened_settings"
                         : "settings_url_returned"
                 }
+
+            case .automation:
+                actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
+                    ? "opened_settings"
+                    : "settings_url_returned"
             }
         }
 
@@ -533,5 +742,85 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
             return false
         }
         return true
+    }
+}
+
+/// Plans and executes a clean, injection-free process relaunch for `OwO Macros.app`
+/// (required on macOS 15 when `IOHIDManagerOpen` caches an earlier Input Monitoring denial).
+public enum MacrosRelauncher {
+    public struct LaunchCommand: Sendable, Equatable {
+        public let executablePath: String
+        public let arguments: [String]
+    }
+
+    /// Builds a `/bin/sh -c` command that waits for `currentPid` to exit and reopens the exact `.app`
+    /// bundle (or re-execs the raw CLI binary) using strictly positional arguments (zero shell interpolation).
+    public static func planCommand(
+        currentPid: Int32,
+        bundlePath: String?,
+        executablePath: String,
+        processArguments: [String]
+    ) -> LaunchCommand {
+        if let bundlePath, bundlePath.hasSuffix(".app") {
+            return LaunchCommand(
+                executablePath: "/bin/sh",
+                arguments: [
+                    "-c",
+                    "pid=\"$1\"; app=\"$2\"; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done; open \"$app\"",
+                    "_",
+                    String(currentPid),
+                    bundlePath,
+                ]
+            )
+        }
+        return LaunchCommand(
+            executablePath: "/bin/sh",
+            arguments: [
+                "-c",
+                "pid=\"$1\"; shift; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done; exec \"$@\"",
+                "_",
+                String(currentPid),
+                executablePath,
+            ] + processArguments
+        )
+    }
+
+    /// Spawns the detached relaunch helper and calls `initiateShutdown` to exit the current process cleanly.
+    public static func relaunchCurrentProcess(
+        currentPid: Int32 = Darwin.getpid(),
+        bundlePath: String? = Bundle.main.bundlePath,
+        executablePath: String = CommandLine.arguments.first ?? "",
+        processArguments: [String] = Array(CommandLine.arguments.dropFirst()),
+        spawn: (LaunchCommand) throws -> Void = defaultSpawn,
+        initiateShutdown: () -> Void
+    ) -> Bool {
+        guard currentPid > 0 else { return false }
+        let normalizedBundle = bundlePath.flatMap { $0.hasSuffix(".app") ? $0 : nil }
+        if normalizedBundle == nil && executablePath.isEmpty {
+            return false
+        }
+        let command = planCommand(
+            currentPid: currentPid,
+            bundlePath: normalizedBundle,
+            executablePath: executablePath,
+            processArguments: processArguments
+        )
+        do {
+            try spawn(command)
+        } catch {
+            return false
+        }
+        initiateShutdown()
+        return true
+    }
+
+    public static func defaultSpawn(_ command: LaunchCommand) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: command.executablePath)
+        process.arguments = command.arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
     }
 }

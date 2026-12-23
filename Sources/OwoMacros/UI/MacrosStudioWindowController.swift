@@ -53,6 +53,7 @@ public enum MacroDraftActionKind: Int, CaseIterable, Sendable, Equatable {
 public enum MacrosSystemSettingsPane: String, Sendable, Equatable {
     case accessibility
     case inputMonitoring
+    case automation
 
     public var urlString: String {
         switch self {
@@ -60,6 +61,8 @@ public enum MacrosSystemSettingsPane: String, Sendable, Equatable {
             return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         case .inputMonitoring:
             return "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        case .automation:
+            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         }
     }
 }
@@ -832,7 +835,12 @@ public final class MacrosStudioViewModel {
 
             let actionTaken = result["action_taken"]?.stringValue ?? ""
             if actionTaken == "settings_url_returned" {
-                let pane: MacrosSystemSettingsPane = (permission == .accessibility) ? .accessibility : .inputMonitoring
+                let pane: MacrosSystemSettingsPane
+                switch permission {
+                case .accessibility: pane = .accessibility
+                case .inputMonitoring: pane = .inputMonitoring
+                case .automation: pane = .automation
+                }
                 onOpenSystemSettingsAction(pane)
             }
             if result["requires_restart"]?.boolValue == true {
@@ -843,6 +851,19 @@ public final class MacrosStudioViewModel {
                 lastFeedbackMessage = "Opened \(permission.label) Settings"
             } else {
                 lastFeedbackMessage = "Requested \(permission.label)"
+            }
+        }
+    }
+
+    /// Requests a clean process relaunch through the single Tier 5 `macros.relaunch` owner action
+    /// (used when macOS 15 caches Input Monitoring denial and requires restarting OwO Macros).
+    @discardableResult
+    public func relaunchApp() -> Bool {
+        submit("relaunch") { [self] result in
+            if result["relaunching"]?.boolValue == true {
+                lastFeedbackMessage = "Relaunching OwO Macros…"
+            } else {
+                lastErrorMessage = "Quit and reopen OwO Macros to apply Input Monitoring."
             }
         }
     }
@@ -997,6 +1018,8 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     private var lastKeyReadoutLabel: NSTextField?
     private var permissionBannerView: NSView?
     private var permissionBannerLabel: NSTextField?
+    private var permissionBannerRelaunchButton: NSButton?
+    private var keypadInputMonitoringRelaunchButton: NSButton?
 
     private var lastRenderedTab: MacrosPanelTab?
     private var lastContentSignature: Int = 0
@@ -1017,6 +1040,16 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     public var hasCancelEditButton: Bool { addCancelButton != nil }
     public var hasMissingPermissionBanner: Bool { permissionBannerView != nil }
     public var missingPermissionBannerText: String { permissionBannerLabel?.stringValue ?? "" }
+    public var hasBannerRelaunchButton: Bool { permissionBannerRelaunchButton != nil }
+    public var hasKeypadRelaunchButton: Bool { keypadInputMonitoringRelaunchButton != nil }
+
+    public func triggerBannerRelaunch() {
+        permissionBannerRelaunchButton?.performClick(nil)
+    }
+
+    public func triggerKeypadRelaunch() {
+        keypadInputMonitoringRelaunchButton?.performClick(nil)
+    }
 
     public init(
         viewModel: MacrosStudioViewModel,
@@ -1417,6 +1450,8 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         lastKeyReadoutLabel = nil
         permissionBannerView = nil
         permissionBannerLabel = nil
+        permissionBannerRelaunchButton = nil
+        keypadInputMonitoringRelaunchButton = nil
 
         switch viewModel.selectedTab {
         case .macros:
@@ -1471,8 +1506,9 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             dot.layer?.backgroundColor = theme.warn.cgColor
             banner.addSubview(dot)
 
-            let showAllow = primaryMissing.canPrompt && !primaryMissing.requiresRestart
-            let buttonsWidth: CGFloat = showAllow ? 140 : 80
+            let showRelaunch = primaryMissing.requiresRestart
+            let showAllow = primaryMissing.canPrompt && !showRelaunch
+            let buttonsWidth: CGFloat = showRelaunch ? 154 : (showAllow ? 140 : 80)
             let bannerText = Self.makeLabel(frame: NSRect(x: 24, y: 12, width: max(80, rowW - buttonsWidth - 32), height: 18))
             bannerText.stringValue = viewModel.missingPermissionBannerSummary
             bannerText.font = Self.uiFont(size: 11, monospace: isFun, weight: .semibold)
@@ -1480,7 +1516,22 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             bannerText.lineBreakMode = .byTruncatingTail
             banner.addSubview(bannerText)
 
-            if showAllow {
+            if showRelaunch {
+                let relaunchBtn = Self.makeButton(title: "Relaunch", frame: NSRect(x: rowW - 148, y: 8, width: 68, height: 26))
+                relaunchBtn.target = self
+                relaunchBtn.action = #selector(handleRelaunchAppTap(_:))
+                Self.styleButton(
+                    relaunchBtn,
+                    fill: theme.accent.nsColor,
+                    border: theme.accent.nsColor,
+                    borderWidth: borderW,
+                    textColor: theme.accentInk.nsColor,
+                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .semibold),
+                    cornerRadius: radius
+                )
+                banner.addSubview(relaunchBtn)
+                self.permissionBannerRelaunchButton = relaunchBtn
+            } else if showAllow {
                 let allowBtn = Self.makeButton(title: "Allow", frame: NSRect(x: rowW - 134, y: 8, width: 54, height: 26))
                 allowBtn.identifier = NSUserInterfaceItemIdentifier(primaryMissing.id)
                 allowBtn.target = self
@@ -1993,7 +2044,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         dot.layer?.backgroundColor = (granted ? theme.ok : theme.warn).cgColor
         card.addSubview(dot)
 
-        let controlsWidth: CGFloat = canPrompt ? 148 : 112
+        let controlsWidth: CGFloat = requiresRestart ? 158 : (canPrompt ? 148 : 112)
         let label = Self.makeLabel(frame: NSRect(x: 28, y: y + 5, width: max(80, width - controlsWidth - 36), height: 18))
         label.stringValue = title
         label.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .medium)
@@ -2001,7 +2052,38 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         label.lineBreakMode = .byTruncatingTail
         card.addSubview(label)
 
-        if canPrompt {
+        if requiresRestart {
+            let relaunchBtn = Self.makeButton(title: "Relaunch", frame: NSRect(x: width - 156, y: y + 1, width: 68, height: 26))
+            relaunchBtn.target = self
+            relaunchBtn.action = #selector(handleRelaunchAppTap(_:))
+            Self.styleButton(
+                relaunchBtn,
+                fill: theme.accent.nsColor,
+                border: theme.accent.nsColor,
+                borderWidth: CGFloat(theme.borderPx),
+                textColor: theme.accentInk.nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
+                cornerRadius: theme.controlCornerRadius
+            )
+            card.addSubview(relaunchBtn)
+            if permissionId == .inputMonitoring {
+                self.keypadInputMonitoringRelaunchButton = relaunchBtn
+            }
+
+            let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: width - 82, y: y + 1, width: 70, height: 26))
+            settingsBtn.target = self
+            settingsBtn.action = settingsAction
+            Self.styleButton(
+                settingsBtn,
+                fill: theme.panel2.nsColor,
+                border: theme.borderHi.nsColor,
+                borderWidth: CGFloat(theme.borderPx),
+                textColor: theme.text.nsColor,
+                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                cornerRadius: theme.controlCornerRadius
+            )
+            card.addSubview(settingsBtn)
+        } else if canPrompt {
             let allowBtn = Self.makeButton(title: "Allow", frame: NSRect(x: width - 144, y: y + 1, width: 56, height: 26))
             allowBtn.target = self
             allowBtn.action = allowAction
@@ -2309,6 +2391,10 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
 
     @objc private func handleOpenInputMonitoringSettings(_ sender: Any?) {
         _ = viewModel.requestPermission(.inputMonitoring, mode: .openSettings)
+    }
+
+    @objc private func handleRelaunchAppTap(_ sender: Any?) {
+        _ = viewModel.relaunchApp()
     }
 
     @objc private func handleTimingSliderChanged(_ sender: NSSlider) {

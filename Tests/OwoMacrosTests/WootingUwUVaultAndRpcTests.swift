@@ -732,7 +732,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
             "macros.inject", "macros.list_layers", "macros.status",
             "macros.list", "macros.upsert", "macros.delete", "macros.trigger",
             "macros.devices", "macros.capture_start", "macros.capture_stop",
-            "macros.panel_open", "macros.panel_close", "macros.request_permission",
+            "macros.panel_open", "macros.panel_close", "macros.request_permission", "macros.relaunch",
         ] {
             XCTAssertTrue(cmdNames.contains(expected), "AbilityManifest missing command \(expected)")
         }
