@@ -724,7 +724,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
         XCTAssertEqual(delRes["deleted"]?.boolValue, true)
         XCTAssertEqual(try vault.loadBindings()?.count, 1)
 
-        // 9. Verify AbilityManifest v2 exposes all 15 commands cleanly
+        // 9. Verify AbilityManifest v2 exposes all expected commands cleanly
         let manifest = MacroDispatcher.defaultAbilityManifest()
         try manifest.validate()
         let cmdNames = Set(manifest.commands.map(\.name))
