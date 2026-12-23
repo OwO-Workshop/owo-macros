@@ -417,7 +417,9 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
                 }
 
                 // Wait until test confirms post-hold idle, then push a socket request while daemon is in poll(-1).
-                _ = sendStatusGate.wait(timeout: .now() + .seconds(5))
+                guard sendStatusGate.wait(timeout: .now() + .seconds(5)) == .success else {
+                    throw OwoCtlError.timeout("timed out waiting for sendStatusGate")
+                }
                 try send(.req(id: 55, method: "service.call", params: [
                     "service_id": .string("macros"),
                     "action": .string("status"),
@@ -432,7 +434,9 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
                 }
 
                 // Keep socket open until test shuts down daemon via WakePipe (verifies shutdown wakes poll(-1)!).
-                _ = closeServerGate.wait(timeout: .now() + .seconds(5))
+                guard closeServerGate.wait(timeout: .now() + .seconds(5)) == .success else {
+                    throw OwoCtlError.timeout("timed out waiting for closeServerGate")
+                }
             } catch {
                 serverBox.setErr(error)
             }
@@ -458,7 +462,7 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
         try vault.saveBindings([holdBinding])
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let code = MacroDaemonRunner.runForTesting(
+            let code = MacroDaemonRunner.run(
                 socketPath: sockPath,
                 once: false,
                 hotkeySource: hotkey,
@@ -600,7 +604,66 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
         XCTAssertTrue(host2.isWindowInstantiated)
         XCTAssertEqual(buildCount2, 1)
         XCTAssertTrue(vm2.isVisible)
+
+        // Case C: toggleWindow off before attach clears stale pendingTab; re-attaching a new VM drops old controller.
+        let host3 = MacrosStudioWindowHost { MacrosStudioWindowController(viewModel: $0) }
+        host3.openWindow(tab: .settings, activateApp: false)
+        host3.toggleWindow(activateApp: false) // cancels pendingOpen and clears pendingTab
+        host3.toggleWindow(activateApp: false) // re-queues pendingOpen with nil tab
+        let vm3 = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
+        host3.attach(viewModel: vm3, activatePendingOpen: false)
+        XCTAssertTrue(host3.isWindowInstantiated)
+        XCTAssertEqual(vm3.selectedTab, .macros, "Stale pendingTab must be cleared when pre-attach toggle cancels open")
+        let vm4 = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
+        host3.attach(viewModel: vm4, activatePendingOpen: false)
+        XCTAssertFalse(host3.isWindowInstantiated, "Re-attaching a different viewModel must release the old controller")
         host2.closeWindow()
+        host3.closeWindow()
+    }
+
+    func testUnpausingTriggersPendingPermissionRetryImmediately() throws {
+        let clock = ManualClock(initialMs: 1_000)
+        let sink = IdleWakeSpySink()
+        final class ToggleTrustExecutor: MacroActionExecutor, @unchecked Sendable {
+            private let lock = NSLock()
+            var allow = false
+            var succeeded = 0
+            func executeShellCommand(command: String, args: [String], cwd: String?, completion: @escaping @Sendable (Result<Int32, Error>) -> Void) { completion(.success(0)) }
+            func executeClipboardText(text: String, autoPaste: Bool, completion: @escaping @Sendable (Result<Void, Error>) -> Void) { completion(.success(())) }
+            func repostKeystroke(key: String, modifiers: [String], completion: @escaping @Sendable (Result<Void, Error>) -> Void) { completion(.success(())) }
+            func executeKeystroke(key: String, modifiers: [String], completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+                lock.lock()
+                let ok = allow
+                if ok { succeeded += 1 }
+                lock.unlock()
+                completion(ok ? .success(()) : .failure(GlobalHotkeyError.accessibilityPermissionDenied))
+            }
+            func setAllowed(_ value: Bool) { lock.lock(); allow = value; lock.unlock() }
+            func isAllowed() -> Bool { lock.lock(); defer { lock.unlock() }; return allow }
+            func successCount() -> Int { lock.lock(); defer { lock.unlock() }; return succeeded }
+        }
+        let executor = ToggleTrustExecutor()
+        let binding = MacroBinding(
+            id: "enter-key",
+            key: "k1",
+            gesture: .singleTap,
+            action: .sendKeystroke(key: "return", modifiers: [])
+        )
+        let dispatcher = MacroDispatcher(clock: clock, baseBindings: [binding], sink: sink, actionExecutor: executor)
+        dispatcher.trustStatusProvider = { (accessibility: executor.isAllowed(), inputMonitoring: true) }
+
+        _ = try dispatcher.triggerBinding(id: "enter-key")
+        XCTAssertEqual(dispatcher.pendingPermissionRetryCount, 1)
+
+        // Pause, grant Accessibility while paused, then unpause -> must replay immediately.
+        dispatcher.setPaused(true)
+        executor.setAllowed(true)
+        dispatcher.retryPendingPermissionActionsIfTrusted()
+        XCTAssertEqual(dispatcher.pendingPermissionRetryCount, 1, "Must not replay while paused")
+
+        dispatcher.setPaused(false)
+        XCTAssertEqual(dispatcher.pendingPermissionRetryCount, 0)
+        XCTAssertEqual(executor.successCount(), 1)
     }
 
     // MARK: - 5. DaemonInputLoop USER_INTERACTIVE QoS

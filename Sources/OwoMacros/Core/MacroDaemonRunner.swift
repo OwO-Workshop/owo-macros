@@ -241,12 +241,12 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
 
 /// Non-blocking POSIX self-pipe (`FD_CLOEXEC`, `O_NONBLOCK`, `F_SETNOSIGPIPE`) used to wake
 /// `MacroDaemonRunner`'s `Darwin.poll(2)` loop immediately from background input, watcher, or UI threads.
-public final class WakePipe: @unchecked Sendable {
+final class WakePipe: @unchecked Sendable {
     private let lock = NSLock()
     private var readFD: Int32
     private var writeFD: Int32
 
-    public init() throws {
+    init() throws {
         var fds: [Int32] = [-1, -1]
         if Darwin.pipe(&fds) != 0 {
             let code = errno
@@ -272,23 +272,27 @@ public final class WakePipe: @unchecked Sendable {
         close()
     }
 
-    public var readFileDescriptor: Int32 {
+    var readFileDescriptor: Int32 {
         lock.lock()
         defer { lock.unlock() }
         return readFD
     }
 
     /// Writes a single non-blocking wake byte; full-pipe `EAGAIN` is coalesced naturally.
-    public func signal() {
+    func signal() {
         lock.lock()
         defer { lock.unlock() }
         guard writeFD >= 0 else { return }
         var byte: UInt8 = 1
-        _ = Darwin.write(writeFD, &byte, 1)
+        while true {
+            let n = Darwin.write(writeFD, &byte, 1)
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
     }
 
     /// Drains all coalesced wake bytes without blocking.
-    public func drain() {
+    func drain() {
         lock.lock()
         defer { lock.unlock() }
         guard readFD >= 0 else { return }
@@ -304,7 +308,7 @@ public final class WakePipe: @unchecked Sendable {
         }
     }
 
-    public func close() {
+    func close() {
         lock.lock()
         let w = writeFD
         let r = readFD
@@ -852,7 +856,18 @@ final class DaemonInputLoop: @unchecked Sendable {
     }
 
     private static func runWorker(state: State) {
-        _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+        let qosRc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+        if qosRc != 0 {
+            state.onError(
+                "input_qos_error",
+                OwoCtlError.ioError(
+                    context: "pthread_set_qos_class_self_np",
+                    code: qosRc,
+                    message: String(cString: Darwin.strerror(qosRc))
+                ),
+                [:]
+            )
+        }
         var signaledStart = false
         func signalStartOnce() {
             if !signaledStart {
@@ -1301,66 +1316,6 @@ public enum MacroDaemonRunner {
         hidSource?.setSeizeWootingUwU(config.seizeWootingUwU)
     }
 
-    /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
-    /// `IOHIDManager` USB keypad ingestion, live auto-rearming `DaemonInputLoop`, background `ReconnectMachine`
-    /// with directory/wake acceleration, and live `config.changed` / `permissions` sync.
-    public static func run(
-        socketPath: String,
-        once: Bool,
-        hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
-        hidSource: HidKeypadSource? = nil,
-        baseBindings: [MacroBinding] = MacroDispatcher.defaultBaseBindings(),
-        vault: MacroVault? = nil,
-        actionExecutor: MacroActionExecutor = SystemMacroActionExecutor(),
-        standaloneFallback: Bool = false,
-        reconnectOnDisconnect: Bool = false,
-        syncConfigOnConnect: Bool = false,
-        seedWootingDefaultsIfMissing: Bool = false,
-        guiCapable: Bool = false,
-        openSettingsURL: @escaping MacroPermissionCoordinator.OpenSettingsHandler = { _ in false },
-        activateAppBeforePrompt: @escaping MacroPermissionCoordinator.ActivateAppHandler = {},
-        rearmIntervalSec: TimeInterval = 1.0,
-        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
-        appNotificationCenter: NotificationCenter? = NotificationCenter.default,
-        wakeNotificationCenter: NotificationCenter? = nil,
-        onPanelOpen: MacroDispatcher.PanelHook? = nil,
-        onPanelOpenTab: MacroDispatcher.PanelOpenTabHook? = nil,
-        onPanelClose: MacroDispatcher.PanelHook? = nil,
-        runtimeBridge: MacroDaemonRuntimeBridge? = nil,
-        shouldContinue: (@Sendable () -> Bool)? = nil,
-        onDispatcherReady: (@Sendable (MacroDispatcher) -> Void)? = nil,
-        onError: ErrorLogger? = nil
-    ) -> Int32 {
-        runForTesting(
-            socketPath: socketPath,
-            once: once,
-            hotkeySource: hotkeySource,
-            hidSource: hidSource,
-            baseBindings: baseBindings,
-            vault: vault,
-            actionExecutor: actionExecutor,
-            standaloneFallback: standaloneFallback,
-            reconnectOnDisconnect: reconnectOnDisconnect,
-            syncConfigOnConnect: syncConfigOnConnect,
-            seedWootingDefaultsIfMissing: seedWootingDefaultsIfMissing,
-            guiCapable: guiCapable,
-            openSettingsURL: openSettingsURL,
-            activateAppBeforePrompt: activateAppBeforePrompt,
-            rearmIntervalSec: rearmIntervalSec,
-            distributedNotificationCenter: distributedNotificationCenter,
-            appNotificationCenter: appNotificationCenter,
-            wakeNotificationCenter: wakeNotificationCenter,
-            onPanelOpen: onPanelOpen,
-            onPanelOpenTab: onPanelOpenTab,
-            onPanelClose: onPanelClose,
-            runtimeBridge: runtimeBridge,
-            shouldContinue: shouldContinue,
-            onDispatcherReady: onDispatcherReady,
-            onError: onError,
-            onPollWait: nil
-        )
-    }
-
     static func pollTimeoutMs(
         dispatcher: MacroDispatcher,
         nowMs: UInt64,
@@ -1375,7 +1330,10 @@ public enum MacroDaemonRunner {
         return Int32(min(waitMs, UInt64(Int32.max)))
     }
 
-    static func runForTesting(
+    /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
+    /// `IOHIDManager` USB keypad ingestion, live auto-rearming `DaemonInputLoop`, background `ReconnectMachine`
+    /// with directory/wake acceleration, and live `config.changed` / `permissions` sync.
+    public static func run(
         socketPath: String,
         once: Bool,
         hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
@@ -1699,9 +1657,10 @@ public enum MacroDaemonRunner {
 
         onDispatcherReady?(dispatcher)
 
-        while shouldContinue?() ?? true {
-            // Drain before inspecting queues/flags/deadlines so concurrent producers cannot lose a wakeup.
+        while true {
+            // Drain before inspecting shutdown/queues/flags/deadlines so concurrent producers cannot lose a wakeup.
             wakePipe.drain()
+            guard shouldContinue?() ?? true else { break }
 
             for inputEvent in inputQueue.drain() {
                 runtimeBridge?.onInputObserved?(inputEvent)
@@ -1821,95 +1780,73 @@ public enum MacroDaemonRunner {
                     )
                     return 1
                 }
-                continue
-            }
-
-            let maybeFrame: WireFrame?
-            if client.hasBufferedIncoming {
-                do {
-                    maybeFrame = try client.nextWireFrame()
-                } catch {
-                    logError("transport_closed", error, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                        continue
-                    }
-                    return 0
-                }
-            } else {
-                let sockFD = client.socketFileDescriptor
-                guard sockFD >= 0 else {
-                    let err = OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-                    logError("transport_closed", err, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: err)
-                        continue
-                    }
-                    return 0
-                }
-
-                let timeoutMs = pollTimeoutMs(
-                    dispatcher: dispatcher,
-                    nowMs: clock.nowMs(),
-                    reconnectDeadlineMs: nil
-                )
-                onPollWait?(timeoutMs)
-                var pfds = [
-                    pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0),
-                    pollfd(fd: wakePipe.readFileDescriptor, events: Int16(POLLIN), revents: 0),
-                ]
-                let rc = pfds.withUnsafeMutableBufferPointer { buf in
-                    Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
-                }
-                if rc < 0 {
-                    let code = errno
-                    if code == EINTR {
-                        continue
-                    }
-                    let err = OwoCtlError.ioError(
-                        context: "poll",
-                        code: code,
-                        message: String(cString: Darwin.strerror(code))
+                if rc > 0 && (wakePfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                    logError(
+                        "wake_poll_error",
+                        OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe error"),
+                        [:]
                     )
-                    logError("transport_closed", err, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: err)
-                        continue
-                    }
-                    return 0
+                    return 1
                 }
-                if rc == 0 {
-                    continue
-                }
-                if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
-                    let err = OwoCtlError.ioError(context: "poll", code: EBADF, message: "invalid socket descriptor")
-                    logError("transport_closed", err, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: err)
-                        continue
-                    }
-                    return 0
-                }
-                if (pfds[1].revents & Int16(POLLIN)) != 0 && !(shouldContinue?() ?? true) {
-                    break
-                }
-                guard (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 else {
-                    continue
-                }
-                do {
-                    maybeFrame = try client.nextWireFrame()
-                } catch {
-                    logError("transport_closed", error, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                        continue
-                    }
-                    return 0
-                }
+                continue
             }
 
-            guard let frame = maybeFrame else {
-                continue
+            let frame: WireFrame
+            do {
+                if !client.hasBufferedIncoming {
+                    let sockFD = client.socketFileDescriptor
+                    guard sockFD >= 0 else {
+                        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+                    }
+                    let timeoutMs = pollTimeoutMs(
+                        dispatcher: dispatcher,
+                        nowMs: clock.nowMs(),
+                        reconnectDeadlineMs: nil
+                    )
+                    onPollWait?(timeoutMs)
+                    var pfds = [
+                        pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0),
+                        pollfd(fd: wakePipe.readFileDescriptor, events: Int16(POLLIN), revents: 0),
+                    ]
+                    let rc = pfds.withUnsafeMutableBufferPointer { buf in
+                        Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
+                    }
+                    if rc < 0 {
+                        let code = errno
+                        if code == EINTR { continue }
+                        throw OwoCtlError.ioError(
+                            context: "poll",
+                            code: code,
+                            message: String(cString: Darwin.strerror(code))
+                        )
+                    }
+                    if rc == 0 { continue }
+                    if (pfds[1].revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                        logError(
+                            "wake_poll_error",
+                            OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe error"),
+                            [:]
+                        )
+                        return 1
+                    }
+                    if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
+                        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "invalid socket descriptor")
+                    }
+                    if (pfds[1].revents & Int16(POLLIN)) != 0 && !(shouldContinue?() ?? true) {
+                        break
+                    }
+                    guard (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 else {
+                        continue
+                    }
+                }
+                frame = try client.nextWireFrame()
+            } catch {
+                logError("transport_closed", error, [:])
+                if reconnectOnDisconnect || startedInStandalone {
+                    demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                    continue
+                }
+                return 0
             }
 
             switch frame {

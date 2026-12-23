@@ -2470,6 +2470,10 @@ public final class MacrosStudioWindowHost {
     }
 
     public func attach(viewModel: MacrosStudioViewModel, activatePendingOpen: Bool = true) {
+        if let existing = self.viewModel, existing !== viewModel {
+            controller?.close()
+            controller = nil
+        }
         self.viewModel = viewModel
         if pendingOpen {
             pendingOpen = false
@@ -2495,6 +2499,9 @@ public final class MacrosStudioWindowHost {
         }
         guard let viewModel else {
             pendingOpen.toggle()
+            if !pendingOpen {
+                pendingTab = nil
+            }
             return
         }
         ensureController(for: viewModel).toggle(activateApp: activateApp)

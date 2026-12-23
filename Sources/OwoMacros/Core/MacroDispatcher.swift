@@ -190,9 +190,16 @@ public final class MacroDispatcher: @unchecked Sendable {
             let changed = _isPaused != newValue
             _isPaused = newValue
             let bindings = _baseBindings
+            let deadlineHandler = _onDeadlineChanged
             lock.unlock()
             // Observers push `globalSwallowedShortcuts()` to the tap, so a paused daemon swallows nothing.
-            if changed { notifyBindingsObservers(bindings) }
+            if changed {
+                notifyBindingsObservers(bindings)
+                if !newValue {
+                    deadlineHandler?()
+                    retryPendingPermissionActionsIfTrusted()
+                }
+            }
         }
     }
 
