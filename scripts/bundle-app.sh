@@ -7,6 +7,7 @@ VERSION_OVERRIDE=""
 BUNDLE_VERSION_OVERRIDE=""
 NO_SIGN=0
 DRY_RUN_SIGN=0
+USE_TIMESTAMP=0
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
@@ -51,8 +52,12 @@ while [ "$#" -gt 0 ]; do
       DRY_RUN_SIGN=1
       shift
       ;;
+    --timestamp)
+      USE_TIMESTAMP=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: bash scripts/bundle-app.sh [--version <VER>] [--bundle-version <VER>] [--no-sign] [--dry-run-sign] [BINARY_PATH] [OUT_DIR]"
+      echo "Usage: bash scripts/bundle-app.sh [--version <VER>] [--bundle-version <VER>] [--no-sign] [--dry-run-sign] [--timestamp] [BINARY_PATH] [OUT_DIR]"
       exit 0
       ;;
     --)
@@ -158,7 +163,8 @@ resolve_team_id() {
 build_designated_requirement() {
   local bundle_id="$1"
   local team_id="$2"
-  printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */) or (certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */))' \
+  # Leading '=' tells codesign(1) this -r argument is a literal requirement, not a file path.
+  printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */) or (certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */))' \
     "$bundle_id" "$team_id"
 }
 
@@ -243,6 +249,10 @@ fi
 
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 
+# Strip extended attributes (quarantine/FinderInfo/detritus) and remove group/other write bits pre-sign.
+chmod -R go-w "$BUNDLE_DIR"
+xattr -cr "$BUNDLE_DIR"
+
 if [ "$NO_SIGN" -eq 0 ]; then
   if ! RESOLVED_ID="$(resolve_signing_identity)"; then
     echo "ERROR: no Developer ID Application or Apple Development signing identity found in Keychain. Set OWO_CODESIGN_IDENTITY or pass --no-sign for CI." >&2
@@ -262,15 +272,19 @@ if [ "$NO_SIGN" -eq 0 ]; then
 
   # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
   CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime)
-  case "$SIGN_DISPLAY_CN" in
-    "Developer ID Application"*)
-      CODESIGN_ARGS+=(--timestamp)
-      ;;
-    *)
-      CODESIGN_ARGS+=(--timestamp=none)
-      ;;
-  esac
-  CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS_FILE" -i "$CANONICAL_BUNDLE_ID" -r="$DESIGNATED_REQ" "$BUNDLE_DIR")
+  if [ "$USE_TIMESTAMP" -eq 1 ]; then
+    CODESIGN_ARGS+=(--timestamp)
+  else
+    case "$SIGN_DISPLAY_CN" in
+      "Developer ID Application"*)
+        CODESIGN_ARGS+=(--timestamp)
+        ;;
+      *)
+        CODESIGN_ARGS+=(--timestamp=none)
+        ;;
+    esac
+  fi
+  CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS_FILE" -i "$CANONICAL_BUNDLE_ID" -r "$DESIGNATED_REQ" "$BUNDLE_DIR")
 
   if [ "$DRY_RUN_SIGN" -eq 1 ]; then
     printf 'DRY_RUN_CODESIGN:'
@@ -282,16 +296,43 @@ if [ "$NO_SIGN" -eq 0 ]; then
   else
     codesign "${CODESIGN_ARGS[@]}"
     codesign --verify --deep --strict -v "$BUNDLE_DIR"
-    DR_OUT="$(codesign -d -r - "$BUNDLE_DIR" 2>&1)"
-    if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$CANONICAL_BUNDLE_ID\"" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+
+    if ! DR_OUT="$(codesign -d -r- "$BUNDLE_DIR" 2>/dev/null)"; then
+      echo "ERROR: failed to inspect Designated Requirement for $BUNDLE_DIR" >&2
+      exit 1
+    fi
+    if ! printf '%s\n' "$DR_OUT" | grep -Fq "designated =>" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$CANONICAL_BUNDLE_ID\"" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "anchor apple generic" \
+      || [ "$(printf '%s\n' "$DR_OUT" | grep -Fo 'subject.OU' | wc -l | tr -d '[:space:]')" != "1" ] \
+      || ! printf '%s\n' "$DR_OUT" | grep -Eq "certificate leaf\[subject\.OU\] = (\"${TEAM_ID}\"|${TEAM_ID}([[:space:]);]|$))" \
       || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.6" \
       || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.13" \
       || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.1" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.2"; then
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.2" \
+      || printf '%s\n' "$DR_OUT" | grep -Eiq 'cdhash'; then
       echo "ERROR: signed bundle Designated Requirement verification failed: $DR_OUT" >&2
       exit 1
     fi
+
+    if ! DVV_OUT="$(codesign -dvv "$BUNDLE_DIR" 2>&1)"; then
+      echo "ERROR: failed to inspect signature metadata for $BUNDLE_DIR: $DVV_OUT" >&2
+      exit 1
+    fi
+    if ! printf '%s\n' "$DVV_OUT" | grep -Fqx "Identifier=$CANONICAL_BUNDLE_ID"; then
+      echo "ERROR: signed bundle Identifier verification failed (expected Identifier=$CANONICAL_BUNDLE_ID)" >&2
+      exit 1
+    fi
+    if ! printf '%s\n' "$DVV_OUT" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
+      echo "ERROR: signed bundle Hardened Runtime (runtime) verification failed" >&2
+      exit 1
+    fi
+    DVV_TEAM_ID="$(printf '%s\n' "$DVV_OUT" | sed -n 's/^TeamIdentifier=//p' | head -n 1 | tr -d '\r')"
+    if [ -z "$DVV_TEAM_ID" ] || [ "$DVV_TEAM_ID" = "not set" ] || [ "$DVV_TEAM_ID" != "$TEAM_ID" ]; then
+      echo "ERROR: signed bundle TeamIdentifier verification failed (expected '$TEAM_ID', got '${DVV_TEAM_ID:-empty}')" >&2
+      exit 1
+    fi
+
     echo "Signed $BUNDLE_DIR with '$SIGN_DISPLAY_CN' (id=$CANONICAL_BUNDLE_ID, team=$TEAM_ID)"
   fi
 else
