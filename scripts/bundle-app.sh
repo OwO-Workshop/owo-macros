@@ -83,11 +83,13 @@ OUT_DIR="${POSITIONAL[1]:-$ROOT_DIR/.build/release}"
 BUNDLE_DIR="$OUT_DIR/OwO Macros.app"
 
 is_sha1_hex() {
-  printf '%s\n' "$1" | grep -Eq '^[0-9A-Fa-f]{40}$'
+  local LC_ALL=C
+  [[ "$1" =~ ^[0-9A-Fa-f]{40}$ ]]
 }
 
 validate_team_id() {
-  printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9]{10}$'
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9]{10}$ ]]
 }
 
 # Resolves signing target as "<sign_arg>\t<display_cn>" preferring Developer ID Application -> Apple Development.
@@ -272,17 +274,10 @@ if [ "$NO_SIGN" -eq 0 ]; then
 
   # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
   CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime)
-  if [ "$USE_TIMESTAMP" -eq 1 ]; then
+  if [ "$USE_TIMESTAMP" -eq 1 ] || [[ "$SIGN_DISPLAY_CN" == "Developer ID Application"* ]]; then
     CODESIGN_ARGS+=(--timestamp)
   else
-    case "$SIGN_DISPLAY_CN" in
-      "Developer ID Application"*)
-        CODESIGN_ARGS+=(--timestamp)
-        ;;
-      *)
-        CODESIGN_ARGS+=(--timestamp=none)
-        ;;
-    esac
+    CODESIGN_ARGS+=(--timestamp=none)
   fi
   CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS_FILE" -i "$CANONICAL_BUNDLE_ID" -r "$DESIGNATED_REQ" "$BUNDLE_DIR")
 
@@ -301,15 +296,16 @@ if [ "$NO_SIGN" -eq 0 ]; then
       echo "ERROR: failed to inspect Designated Requirement for $BUNDLE_DIR" >&2
       exit 1
     fi
-    if ! printf '%s\n' "$DR_OUT" | grep -Fq "designated =>" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$CANONICAL_BUNDLE_ID\"" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "anchor apple generic" \
-      || [ "$(printf '%s\n' "$DR_OUT" | grep -Fo 'subject.OU' | wc -l | tr -d '[:space:]')" != "1" ] \
-      || ! printf '%s\n' "$DR_OUT" | grep -Eq "certificate leaf\[subject\.OU\] = (\"${TEAM_ID}\"|${TEAM_ID}([[:space:]);]|$))" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.6" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.13" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.2.1" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "1.2.840.113635.100.6.1.2" \
+    DR_LINE="$(printf '%s\n' "$DR_OUT" | sed -n '/^designated => /p')"
+    if [ "$(printf '%s\n' "$DR_LINE" | grep -c '^designated => ')" != "1" ] \
+      || ! printf '%s\n' "$DR_LINE" | grep -Fq "identifier \"$CANONICAL_BUNDLE_ID\"" \
+      || ! printf '%s\n' "$DR_LINE" | grep -Fq "anchor apple generic" \
+      || [ "$(printf '%s\n' "$DR_LINE" | grep -Fo 'subject.OU' | wc -l | tr -d '[:space:]')" != "1" ] \
+      || ! printf '%s\n' "$DR_LINE" | grep -Eq "certificate leaf\[subject\.OU\] = (\"${TEAM_ID}\"|${TEAM_ID}([[:space:]);]|$))" \
+      || ! printf '%s\n' "$DR_LINE" | grep -Fq "1.2.840.113635.100.6.2.6" \
+      || ! printf '%s\n' "$DR_LINE" | grep -Fq "1.2.840.113635.100.6.1.13" \
+      || ! printf '%s\n' "$DR_LINE" | grep -Fq "1.2.840.113635.100.6.2.1" \
+      || ! printf '%s\n' "$DR_LINE" | grep -Fq "1.2.840.113635.100.6.1.2" \
       || printf '%s\n' "$DR_OUT" | grep -Eiq 'cdhash'; then
       echo "ERROR: signed bundle Designated Requirement verification failed: $DR_OUT" >&2
       exit 1
@@ -328,7 +324,7 @@ if [ "$NO_SIGN" -eq 0 ]; then
       exit 1
     fi
     DVV_TEAM_ID="$(printf '%s\n' "$DVV_OUT" | sed -n 's/^TeamIdentifier=//p' | head -n 1 | tr -d '\r')"
-    if [ -z "$DVV_TEAM_ID" ] || [ "$DVV_TEAM_ID" = "not set" ] || [ "$DVV_TEAM_ID" != "$TEAM_ID" ]; then
+    if [ "$DVV_TEAM_ID" != "$TEAM_ID" ]; then
       echo "ERROR: signed bundle TeamIdentifier verification failed (expected '$TEAM_ID', got '${DVV_TEAM_ID:-empty}')" >&2
       exit 1
     fi
