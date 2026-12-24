@@ -211,4 +211,57 @@ final class SocketDirectoryWatcherTests: XCTestCase {
         XCTAssertTrue(FileManager.default.createFile(atPath: socketPath, contents: Data()))
         XCTAssertTrue(waitUntil(timeoutSec: 2.0) { events.count > before })
     }
+
+    func testMultiLevelIncrementalCreationUpgradesAtEveryLevelAndBeforeCallback() throws {
+        final class ObservationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var watcher: SocketDirectoryWatcher?
+            private var paths: [String?] = []
+
+            func bind(_ w: SocketDirectoryWatcher) {
+                lock.withLock { watcher = w }
+            }
+
+            func record() {
+                let w = lock.withLock { watcher }
+                let path = w?.currentWatchedPath
+                lock.withLock { paths.append(path) }
+            }
+
+            var seenPaths: [String?] {
+                lock.withLock { paths }
+            }
+        }
+
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let levelA = root.appendingPathComponent("a", isDirectory: true)
+        let levelB = levelA.appendingPathComponent("b", isDirectory: true)
+        let targetDir = levelB.appendingPathComponent("run", isDirectory: true)
+        let socketPath = targetDir.appendingPathComponent("owod.sock").path
+
+        let box = ObservationBox()
+        let watcher = SocketDirectoryWatcher(socketPath: socketPath) {
+            box.record()
+        }
+        box.bind(watcher)
+        defer { watcher.stop() }
+        watcher.start()
+
+        XCTAssertEqual(watcher.currentWatchedPath, root.standardizedFileURL.path)
+
+        // Step-by-step creation: root -> a -> a/b -> a/b/run
+        try FileManager.default.createDirectory(at: levelA, withIntermediateDirectories: false)
+        XCTAssertTrue(waitUntil(timeoutSec: 2.0) { watcher.currentWatchedPath == levelA.standardizedFileURL.path })
+
+        try FileManager.default.createDirectory(at: levelB, withIntermediateDirectories: false)
+        XCTAssertTrue(waitUntil(timeoutSec: 2.0) { watcher.currentWatchedPath == levelB.standardizedFileURL.path })
+
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: false)
+        XCTAssertTrue(waitUntil(timeoutSec: 2.0) { watcher.currentWatchedPath == targetDir.standardizedFileURL.path })
+
+        // Verify currentWatchedPath was already upgraded when onDirEvent fired.
+        XCTAssertTrue(box.seenPaths.contains(targetDir.standardizedFileURL.path))
+    }
 }

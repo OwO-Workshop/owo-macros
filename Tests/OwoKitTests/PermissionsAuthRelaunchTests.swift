@@ -163,12 +163,15 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
                 makeItem(id: "automation", required: false, status: .notDetermined, checkedAtUnixMs: 200),
             ]
         )
-        XCTAssertTrue(AuthPermReport.isEquivalent(snap1, snap1Same))
         let didSendDup = latch.reportIfChanged(bundleId: "dev.owo.macrosd", snapshot: snap1Same) { payload in
             sentPayloads.append(payload)
         }
         XCTAssertFalse(didSendDup)
         XCTAssertEqual(sentPayloads.count, 1)
+
+        // 2b. Different bundleId with identical pairs is NOT suppressed.
+        let otherBundle = try XCTUnwrap(latch.prepareIfChanged(bundleId: "dev.owo-workshop.owo-speak", snapshot: snap1Same))
+        XCTAssertEqual(otherBundle.arguments["bundle_id"], .string("dev.owo-workshop.owo-speak"))
 
         // 3. Status change triggers send; if send throws, latch stays uncommitted so retry succeeds.
         let snap2 = PermissionsSnapshotV1(
@@ -189,7 +192,7 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
         XCTAssertTrue(didRetrySend)
         XCTAssertEqual(sentPayloads.count, 2)
 
-        // 4. Stale in-flight token prepared before reset() must be rejected by markReported(_:).
+        // 4. Out-of-order concurrent commit within same generation cannot overwrite newer committed state.
         let snap3 = PermissionsSnapshotV1(
             serviceId: "macros",
             guiCapable: true,
@@ -197,11 +200,25 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
                 makeItem(id: "accessibility", required: true, status: .granted, checkedAtUnixMs: 400),
             ]
         )
-        let prepared = try XCTUnwrap(latch.prepareIfChanged(bundleId: "dev.owo.macrosd", snapshot: snap3))
+        let snap4 = PermissionsSnapshotV1(
+            serviceId: "macros",
+            guiCapable: true,
+            items: [
+                makeItem(id: "accessibility", required: true, status: .restricted, checkedAtUnixMs: 500),
+            ]
+        )
+        let olderPrepared = try XCTUnwrap(latch.prepareIfChanged(bundleId: "dev.owo.macrosd", snapshot: snap3))
+        let newerPrepared = try XCTUnwrap(latch.prepareIfChanged(bundleId: "dev.owo.macrosd", snapshot: snap4))
+        XCTAssertTrue(latch.markReported(newerPrepared.token))
+        XCTAssertFalse(latch.markReported(olderPrepared.token), "older concurrent token must not regress newer committed state")
+        XCTAssertEqual(latch.lastReportedPairs, [AuthPermReportPair(permission: "accessibility", status: .restricted)])
+
+        // 5. Stale in-flight token prepared before reset() must be rejected by markReported(_:).
+        let preparedBeforeReset = try XCTUnwrap(latch.prepareIfChanged(bundleId: "dev.owo.macrosd", snapshot: snap3))
         let genBefore = latch.currentGeneration
         latch.reset()
         XCTAssertEqual(latch.currentGeneration, genBefore &+ 1)
-        XCTAssertFalse(latch.markReported(prepared.token), "stale token from before reset() must not commit")
+        XCTAssertFalse(latch.markReported(preparedBeforeReset.token), "stale token from before reset() must not commit")
         XCTAssertNil(latch.lastReportedPairs)
 
         // After reset(), even snap2 must be sent fresh.
@@ -226,7 +243,8 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
         XCTAssertEqual(appCmd.arguments[4], "/Applications/OwO Macros's \"Test\".app")
         XCTAssertEqual(Array(appCmd.arguments.dropFirst(5)), ["--socket", "/tmp/custom.sock"])
         XCTAssertTrue(appCmd.arguments[1].contains("-lt 100"), "wait loop must be bounded")
-        XCTAssertTrue(appCmd.arguments[1].contains("/usr/bin/open -g"), "default relaunch must pass -g (non-focus-stealing)")
+        XCTAssertTrue(appCmd.arguments[1].contains("kill -0 -- \"$pid\""), "kill must use -- separator")
+        XCTAssertTrue(appCmd.arguments[1].contains("/usr/bin/open -g"), "relaunch must pass -g (non-focus-stealing)")
         XCTAssertFalse(appCmd.arguments[1].contains("4242"), "pid must be passed positionally")
         XCTAssertFalse(appCmd.arguments[1].contains("Test"), "bundle path must be passed positionally")
 
@@ -240,28 +258,35 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
         XCTAssertTrue(noArgsCmd.arguments[1].contains("/usr/bin/open -g -- \"$app\""))
         XCTAssertEqual(noArgsCmd.arguments.count, 5)
 
-        // 3. Explicit background: false omits -g.
-        let fgCmd = ProcessRelauncher.planCommand(
+        // 3. Relative or `-`-prefixed bundlePath is normalized with `./` to prevent option/URL injection.
+        let dashBundleCmd = ProcessRelauncher.planCommand(
             currentPid: 99,
-            bundlePath: "/Applications/OwO Speak.app",
-            executablePath: "/Applications/OwO Speak.app/Contents/MacOS/owo-speak",
-            processArguments: [],
-            background: false
+            bundlePath: "-evil.app",
+            executablePath: "",
+            processArguments: ["--flag"]
         )
-        XCTAssertTrue(fgCmd.arguments[1].contains("/usr/bin/open -- \"$app\""))
-        XCTAssertFalse(fgCmd.arguments[1].contains("-g"))
+        XCTAssertEqual(dashBundleCmd.arguments[4], "./-evil.app")
 
-        // 4. Raw CLI binary uses exec "$@" with positional args.
+        // 4. Raw CLI binary uses `exec -- "$@"` with positional args (blocks `-l` option injection).
         let cliCmd = ProcessRelauncher.planCommand(
             currentPid: 123,
             bundlePath: nil,
             executablePath: "/usr/local/bin/owo-macrosd",
             processArguments: ["--standalone"]
         )
-        XCTAssertTrue(cliCmd.arguments[1].contains("exec \"$@\""))
+        XCTAssertTrue(cliCmd.arguments[1].contains("exec -- \"$@\""))
         XCTAssertEqual(Array(cliCmd.arguments.dropFirst(3)), ["123", "/usr/local/bin/owo-macrosd", "--standalone"])
 
-        // 5. launchd supervision skips spawning `open` and calls initiateShutdown cleanly.
+        // 5. launchd supervision matches exact LAUNCH_JOB_LABEL or XPC_SERVICE_NAME, rejecting LaunchServices prefixes.
+        XCTAssertTrue(ProcessRelauncher.isLaunchdSupervised(
+            serviceLabel: "dev.owo.macrosd",
+            environment: ["XPC_SERVICE_NAME": "dev.owo.macrosd"]
+        ))
+        XCTAssertFalse(ProcessRelauncher.isLaunchdSupervised(
+            serviceLabel: "dev.owo.macrosd",
+            environment: ["XPC_SERVICE_NAME": "application.dev.owo.macrosd.12345"]
+        ))
+
         var launchdSpawned = false
         var launchdShutdown = false
         let launchdOk = ProcessRelauncher.relaunchCurrentProcess(
@@ -297,6 +322,7 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
         var badPidShutdown = false
         XCTAssertFalse(
             ProcessRelauncher.relaunchCurrentProcess(
+                serviceLabel: nil,
                 currentPid: 0,
                 bundlePath: "/Applications/OwO Macros.app",
                 executablePath: "",

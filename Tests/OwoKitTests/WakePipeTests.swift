@@ -184,9 +184,34 @@ final class WakePipeTests: XCTestCase {
         XCTAssertEqual(frameFinished.wait(timeout: .now() + 1.0), .success)
         let received = try XCTUnwrap(receivedFrameBox.get()).get()
         XCTAssertEqual(received, .control(.ping(tsMs: 123_456)))
+
+        // 3. Simultaneous frame + wakePipe.signal() must return the frame AND preserve the wake signal
+        //    so the caller's next 0 Hz loop iteration wakes immediately without losing the wakeup.
+        let ping2Bytes = try WireCodec.encodeEnvelope(.ping(tsMs: 789_012))
+        try serverStream.writeAll(ping2Bytes)
+        wakePipe.signal()
+
+        let simultaneousFrame = try waitForFrameOrWake(client: client, wakePipe: wakePipe, timeoutMs: 200)
+        XCTAssertEqual(simultaneousFrame, .control(.ping(tsMs: 789_012)))
+
+        // Next call must observe the preserved wake signal immediately (returning nil) and drain it.
+        let preservedWake = try waitForFrameOrWake(client: client, wakePipe: wakePipe, timeoutMs: 0)
+        XCTAssertNil(preservedWake)
+        XCTAssertEqual(try pollSocketOrWake(socketFD: nil, wakePipe: wakePipe, timeoutMs: 0), .timedOut)
+
+        // 4. Optional wakePipe == nil works cleanly for socket-only polling (Wave 3 parity).
+        let ping3Bytes = try WireCodec.encodeEnvelope(.ping(tsMs: 333_444))
+        try serverStream.writeAll(ping3Bytes)
+        let sockOnlyOutcome = try pollSocketOrWake(
+            socketFD: client.socketFileDescriptor,
+            wakePipe: nil,
+            timeoutMs: 200
+        )
+        XCTAssertEqual(sockOnlyOutcome, .socketReadable)
+        XCTAssertEqual(try client.nextWireFrame(), .control(.ping(tsMs: 333_444)))
     }
 
-    func testClosedWakePipeAndCloseFDErrorCleanly() throws {
+    func testClosedWakePipeCloseFDNegativeAndConcurrentCloseWakeBlockedPoller() throws {
         let pipe = try WakePipe()
         pipe.close()
 
@@ -198,8 +223,29 @@ final class WakePipeTests: XCTestCase {
             XCTAssertEqual(code, EBADF)
         }
 
+        // Passing both socketFD == nil and wakePipe == nil must fail closed with EINVAL.
+        XCTAssertThrowsError(try pollSocketOrWake(socketFD: nil, wakePipe: nil, timeoutMs: 0)) { error in
+            guard case OwoCtlError.ioError(_, let code, _) = error else {
+                XCTFail("Expected OwoCtlError.ioError(EINVAL), got \(error)")
+                return
+            }
+            XCTAssertEqual(code, EINVAL)
+        }
+
         let livePipe = try WakePipe()
         defer { livePipe.close() }
+
+        // Passing an already-closed closeFD (-1) must fail closed with EBADF (never block indefinitely).
+        XCTAssertThrowsError(
+            try pollSocketOrWake(socketFD: nil, wakePipe: livePipe, closeFD: -1, timeoutMs: 100)
+        ) { error in
+            guard case OwoCtlError.ioError(_, let code, _) = error else {
+                XCTFail("Expected OwoCtlError.ioError(EBADF) for closeFD == -1, got \(error)")
+                return
+            }
+            XCTAssertEqual(code, EBADF)
+        }
+
         let closePipe = try WakePipe()
         defer { closePipe.close() }
         closePipe.signal()
@@ -214,6 +260,39 @@ final class WakePipeTests: XCTestCase {
         ) { error in
             guard case OwoCtlError.ioError(_, let code, _) = error else {
                 XCTFail("Expected OwoCtlError.ioError(EBADF) on closeFD signal, got \(error)")
+                return
+            }
+            XCTAssertEqual(code, EBADF)
+        }
+
+        // Concurrent WakePipe.close() must wake an active 0 Hz pollSocketOrWake with EBADF cleanly.
+        let closingPipe = try WakePipe()
+        let started = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let closeResult = LockedResult<Result<WakePollOutcome, Error>>()
+        let thread = Thread {
+            started.signal()
+            do {
+                let res = try pollSocketOrWake(socketFD: nil, wakePipe: closingPipe, timeoutMs: -1)
+                closeResult.set(.success(res))
+            } catch {
+                closeResult.set(.failure(error))
+            }
+            finished.signal()
+        }
+        thread.start()
+        XCTAssertEqual(started.wait(timeout: .now() + 1.0), .success)
+        XCTAssertEqual(finished.wait(timeout: .now() + 0.04), .timedOut)
+
+        closingPipe.close()
+        XCTAssertEqual(finished.wait(timeout: .now() + 1.0), .success)
+        let result = try XCTUnwrap(closeResult.get())
+        switch result {
+        case .success(let outcome):
+            XCTFail("Expected EBADF on concurrent WakePipe.close(), got \(outcome)")
+        case .failure(let error):
+            guard case OwoCtlError.ioError(_, let code, _) = error else {
+                XCTFail("Expected OwoCtlError.ioError(EBADF), got \(error)")
                 return
             }
             XCTAssertEqual(code, EBADF)

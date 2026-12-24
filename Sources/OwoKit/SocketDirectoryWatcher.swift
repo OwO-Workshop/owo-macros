@@ -129,12 +129,17 @@ public final class SocketDirectoryWatcher: @unchecked Sendable {
 
         attachSourceLocked(path: opened.path, fd: opened.fd)
 
-        // Close the creation window where `targetDirectoryPath` appeared after falling back to an ancestor
-        // but before the ancestor watch resumed — using a single direct open (zero `access`/`fileExists` TOCTOU).
-        if opened.path != targetDirectoryPath,
-            let targetFD = Self.openDirectoryFD(at: targetDirectoryPath)
-        {
-            attachSourceLocked(path: targetDirectoryPath, fd: targetFD)
+        // Close the multi-level creation window where intermediate or target directories appeared
+        // after falling back to an ancestor but before the ancestor watch resumed.
+        for _ in 0..<Self.maxWalkUpDepth {
+            guard !stopped, watchedPath != targetDirectoryPath else { break }
+            guard let deeper = openWatchableDirectory() else { break }
+            if deeper.path != watchedPath {
+                attachSourceLocked(path: deeper.path, fd: deeper.fd)
+            } else {
+                _ = Darwin.close(deeper.fd)
+                break
+            }
         }
     }
 
@@ -145,17 +150,20 @@ public final class SocketDirectoryWatcher: @unchecked Sendable {
             eventMask: [.write, .rename, .link, .delete],
             queue: queue
         )
-        src.setEventHandler { [weak self] in
+        src.setEventHandler { [weak self, weak src] in
             guard let self else { return }
-            let eventData = src.data
-            self.onDirEvent()
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            guard !self.stopped, self.source === src else { return }
-            let mustReopen = eventData.contains(.rename) || eventData.contains(.delete)
-            let needsUpgrade = self.watchedPath != self.targetDirectoryPath
-            if mustReopen || needsUpgrade {
-                self.installWatchLocked(forceReopen: mustReopen)
+            let shouldNotify: Bool = self.lock.withLock {
+                guard !self.stopped, let src, self.source === src else { return false }
+                let eventData = src.data
+                let mustReopen = eventData.contains(.rename) || eventData.contains(.delete)
+                let needsUpgrade = self.watchedPath != self.targetDirectoryPath
+                if mustReopen || needsUpgrade {
+                    self.installWatchLocked(forceReopen: mustReopen)
+                }
+                return true
+            }
+            if shouldNotify {
+                self.onDirEvent()
             }
         }
         src.setCancelHandler {

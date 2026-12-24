@@ -27,8 +27,8 @@ public enum InstanceLockError: Error, Sendable, Equatable, CustomStringConvertib
 ///
 /// Enforces:
 /// - Ancestor and target symlink refusal (permitting only macOS system `/tmp` and `/var` root links)
-/// - `0700` user-owned parent directory
-/// - `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` with mode `0o600`
+/// - `0700` user-owned parent directory opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// - `openat` leaf with `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and mode `0o600`
 /// - `fstat` regular-file (`S_IFREG`) and `st_uid == geteuid()` verification
 /// - `fchmod(fd, 0o600)` tightening prior to `flock(fd, LOCK_EX | LOCK_NB)`
 public final class InstanceLock: @unchecked Sendable {
@@ -36,10 +36,9 @@ public final class InstanceLock: @unchecked Sendable {
     private var fd: Int32
     public let lockURL: URL
 
-    /// Resolves the canonical `~/.owo/products/<serviceId>/<fileName>` lockfile location.
+    /// Resolves the canonical `~/.owo/products/<serviceId>/<serviceId>.lock` lockfile location.
     public static func defaultLockURL(
         serviceId: String,
-        fileName: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
         let base: URL
@@ -50,11 +49,10 @@ public final class InstanceLock: @unchecked Sendable {
         } else {
             base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".owo", isDirectory: true)
         }
-        let resolvedFile = fileName ?? "\(serviceId).lock"
         return base
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent(serviceId, isDirectory: true)
-            .appendingPathComponent(resolvedFile, isDirectory: false)
+            .appendingPathComponent("\(serviceId).lock", isDirectory: false)
     }
 
     /// Acquires an exclusive non-blocking `flock` lock on `lockURL`.
@@ -75,17 +73,57 @@ public final class InstanceLock: @unchecked Sendable {
         try validateLockPath(lockPath)
         try refuseSymlinksOnAncestors(lockPath)
 
-        let parentPath = parentDirectory(of: lockPath)
+        let collapsed = collapseRepeatedSlashes(lockPath)
+        let parentPath = parentDirectory(of: collapsed)
+        let leafName = (collapsed as NSString).lastPathComponent
+        guard !leafName.isEmpty, leafName != "/", leafName != ".", leafName != ".." else {
+            throw OwoCtlError.invalidPath(path: lockPath, reason: "lockfile path must end in a regular file name")
+        }
+
         try OwoCtlSwift.ensureSocketDir(parentPath)
         try refuseSymlinksOnAncestors(lockPath)
 
-        let opened = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        // Pin verified parent directory via O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC before openat(2)
+        // so swapping parentPath for a symlink cannot redirect O_CREAT/ftruncate.
+        let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            let code = errno
+            if code == ELOOP {
+                throw OwoCtlError.symlinkRefused(parentPath)
+            }
+            throw InstanceLockError.ioError(context: "open(parent)", code: code, path: parentPath)
+        }
+        defer { _ = Darwin.close(dirFD) }
+
+        var dirStat = Darwin.stat()
+        guard Darwin.fstat(dirFD, &dirStat) == 0 else {
+            let code = errno
+            throw InstanceLockError.ioError(context: "fstat(parent)", code: code, path: parentPath)
+        }
+        let euid = Darwin.geteuid()
+        let dirMode = UInt32(dirStat.st_mode) & 0o7777
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR, dirStat.st_uid == euid, (dirMode & 0o077) == 0 else {
+            throw OwoCtlError.insecurePermissions(
+                path: parentPath,
+                mode: dirMode,
+                uid: dirStat.st_uid,
+                expectedUid: euid,
+                reason: "lock parent directory must be a user-owned 0700 directory"
+            )
+        }
+
+        let opened = Darwin.openat(
+            dirFD,
+            leafName,
+            O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+            mode_t(0o600)
+        )
         guard opened >= 0 else {
             let code = errno
             if code == ELOOP {
                 throw OwoCtlError.symlinkRefused(lockPath)
             }
-            throw InstanceLockError.ioError(context: "open", code: code, path: lockPath)
+            throw InstanceLockError.ioError(context: "openat", code: code, path: lockPath)
         }
 
         var st = Darwin.stat()
@@ -114,8 +152,13 @@ public final class InstanceLock: @unchecked Sendable {
             _ = Darwin.close(opened)
             throw InstanceLockError.ioError(context: "fchmod", code: code, path: lockPath)
         }
-        if posixFlock(opened, LOCK_EX | LOCK_NB) != 0 {
+
+        while true {
+            if posixFlock(opened, LOCK_EX | LOCK_NB) == 0 {
+                break
+            }
             let code = errno
+            if code == EINTR { continue }
             let existingPid = readPid(fd: opened)
             _ = Darwin.close(opened)
             if code == EWOULDBLOCK || code == EAGAIN {
@@ -209,9 +252,8 @@ public final class InstanceLock: @unchecked Sendable {
         return isAbsolute ? "/" + joined : joined
     }
 
-    private static func parentDirectory(of path: String) -> String {
-        let collapsed = collapseRepeatedSlashes(path)
-        let parent = (collapsed as NSString).deletingLastPathComponent
+    private static func parentDirectory(of collapsedPath: String) -> String {
+        let parent = (collapsedPath as NSString).deletingLastPathComponent
         return parent.isEmpty ? "." : parent
     }
 

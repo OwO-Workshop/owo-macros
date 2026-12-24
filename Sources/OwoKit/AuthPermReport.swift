@@ -61,15 +61,6 @@ public enum AuthPermReport {
         return filteredPairs(from: entries)
     }
 
-    /// Returns `true` when two snapshots produce identical `auth.perm_report` payloads.
-    public static func isEquivalent(
-        _ lhs: PermissionsSnapshotV1,
-        _ rhs: PermissionsSnapshotV1,
-        permissionId: (PermissionItemV1) -> String? = { $0.id }
-    ) -> Bool {
-        filteredPairs(from: lhs, permissionId: permissionId) == filteredPairs(from: rhs, permissionId: permissionId)
-    }
-
     /// Encodes the exact `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
     /// `{"bundle_id": "<bundleId>", "permissions": [{"permission": "...", "status": "..."}]}`.
     public static func arguments(
@@ -102,31 +93,23 @@ public enum AuthPermReport {
     ) -> [String: JSONValue] {
         arguments(bundleId: bundleId, pairs: filteredPairs(from: snapshot, permissionId: permissionId))
     }
-
-    /// Builds a ready-to-send `ServiceCallParams` targeting `auth.perm_report`.
-    public static func serviceCallParams(
-        bundleId: String,
-        callerServiceId: String,
-        snapshot: PermissionsSnapshotV1,
-        permissionId: (PermissionItemV1) -> String? = { $0.id }
-    ) -> ServiceCallParams {
-        ServiceCallParams(
-            serviceId: serviceId,
-            action: action,
-            arguments: arguments(bundleId: bundleId, snapshot: snapshot, permissionId: permissionId),
-            callStack: [callerServiceId]
-        )
-    }
 }
 
-/// Thread-safe generation-tracked deduplication latch for `auth.perm_report`.
+/// Thread-safe generation- and sequence-tracked deduplication latch for `auth.perm_report`.
 ///
-/// Prevents redundant RPCs when filtered permission pairs have not changed, leaves the latch
-/// uncommitted when a send fails so callers can retry, and invalidates in-flight tokens across `reset()`
-/// (e.g. on `owod` disconnect/reconnect).
+/// Prevents redundant RPCs when `(bundleId, filteredPairs)` have not changed, leaves the latch
+/// uncommitted when a send fails so callers can retry, rejects out-of-order stale commits within the
+/// same generation, and invalidates in-flight tokens across `reset()` (e.g. on `owod` reconnect).
 public final class AuthPermReportLatch: @unchecked Sendable {
+    private struct ReportKey: Equatable {
+        let bundleId: String
+        let pairs: [AuthPermReportPair]
+    }
+
     public struct Token: Sendable, Equatable {
         public let generation: UInt64
+        public let sequence: UInt64
+        public let bundleId: String
         public let pairs: [AuthPermReportPair]
     }
 
@@ -136,8 +119,10 @@ public final class AuthPermReportLatch: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var lastReported: [AuthPermReportPair]?
+    private var lastReported: ReportKey?
     private var generation: UInt64 = 0
+    private var nextSequence: UInt64 = 1
+    private var lastCommittedSequence: UInt64 = 0
 
     public init() {}
 
@@ -146,21 +131,41 @@ public final class AuthPermReportLatch: @unchecked Sendable {
     }
 
     public var lastReportedPairs: [AuthPermReportPair]? {
-        lock.withLock { lastReported }
+        lock.withLock { lastReported?.pairs }
     }
 
-    /// Returns a `PreparedReport` if the filtered pairs differ from the last committed report, or `nil` if unchanged.
-    /// Does not commit until `markReported(_:)` is called after a successful send.
+    /// Returns a `PreparedReport` if `(bundleId, filteredPairs)` differ from the last committed report,
+    /// or `nil` if unchanged. Does not commit until `markReported(_:)` is called after a successful send.
     public func prepareIfChanged(
         bundleId: String,
         entries: [AuthPermReportEntry]
     ) -> PreparedReport? {
-        let pairs = AuthPermReport.filteredPairs(from: entries)
+        prepareIfChanged(bundleId: bundleId, pairs: AuthPermReport.filteredPairs(from: entries))
+    }
+
+    public func prepareIfChanged(
+        bundleId: String,
+        snapshot: PermissionsSnapshotV1,
+        permissionId: (PermissionItemV1) -> String? = { $0.id }
+    ) -> PreparedReport? {
+        prepareIfChanged(
+            bundleId: bundleId,
+            pairs: AuthPermReport.filteredPairs(from: snapshot, permissionId: permissionId)
+        )
+    }
+
+    private func prepareIfChanged(
+        bundleId: String,
+        pairs: [AuthPermReportPair]
+    ) -> PreparedReport? {
+        let candidate = ReportKey(bundleId: bundleId, pairs: pairs)
         let token: Token? = lock.withLock {
-            if lastReported == pairs {
+            if lastReported == candidate {
                 return nil
             }
-            return Token(generation: generation, pairs: pairs)
+            let seq = nextSequence
+            nextSequence &+= 1
+            return Token(generation: generation, sequence: seq, bundleId: bundleId, pairs: pairs)
         }
         guard let token else { return nil }
         return PreparedReport(
@@ -169,24 +174,15 @@ public final class AuthPermReportLatch: @unchecked Sendable {
         )
     }
 
-    public func prepareIfChanged(
-        bundleId: String,
-        snapshot: PermissionsSnapshotV1,
-        permissionId: (PermissionItemV1) -> String? = { $0.id }
-    ) -> PreparedReport? {
-        let entries: [AuthPermReportEntry] = snapshot.items.compactMap { item in
-            guard let slug = permissionId(item) else { return nil }
-            return AuthPermReportEntry(permission: slug, status: item.status, required: item.required)
-        }
-        return prepareIfChanged(bundleId: bundleId, entries: entries)
-    }
-
-    /// Commits a previously prepared report if no `reset()` occurred since preparation.
+    /// Commits a previously prepared report if no `reset()` occurred and no newer token already committed.
     @discardableResult
     public func markReported(_ token: Token) -> Bool {
         lock.withLock {
-            guard token.generation == generation else { return false }
-            lastReported = token.pairs
+            guard token.generation == generation, token.sequence > lastCommittedSequence else {
+                return false
+            }
+            lastCommittedSequence = token.sequence
+            lastReported = ReportKey(bundleId: token.bundleId, pairs: token.pairs)
             return true
         }
     }
@@ -196,24 +192,11 @@ public final class AuthPermReportLatch: @unchecked Sendable {
         lock.withLock {
             lastReported = nil
             generation &+= 1
+            lastCommittedSequence = 0
         }
     }
 
     /// Convenience helper: builds arguments if changed, calls `send`, and commits only if `send` succeeds.
-    @discardableResult
-    public func reportIfChanged(
-        bundleId: String,
-        entries: [AuthPermReportEntry],
-        send: ([String: JSONValue]) throws -> Void
-    ) rethrows -> Bool {
-        guard let prepared = prepareIfChanged(bundleId: bundleId, entries: entries) else {
-            return false
-        }
-        try send(prepared.arguments)
-        _ = markReported(prepared.token)
-        return true
-    }
-
     @discardableResult
     public func reportIfChanged(
         bundleId: String,

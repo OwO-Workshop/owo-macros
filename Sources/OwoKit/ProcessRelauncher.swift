@@ -27,30 +27,32 @@ public enum ProcessRelauncher {
         return environment["XPC_SERVICE_NAME"] == serviceLabel
     }
 
-    /// Builds a bounded `/bin/sh -c` command that waits up to 10 s for `currentPid` to exit and
-    /// reopens the `.app` bundle (forwarding non-`-psn_*` args) or re-execs the raw CLI binary using
-    /// strictly positional arguments (zero shell interpolation).
-    ///
-    /// Defaults to `background: true` (`/usr/bin/open -g`) so companion app restarts never steal focus.
+    /// Builds a bounded `/bin/sh -c` command that waits up to 10 s for `currentPid` (`> 0`) to exit and
+    /// reopens the `.app` bundle via `/usr/bin/open -g` (strictly non-focus-stealing, forwarding
+    /// non-`-psn_*` args) or re-execs the raw CLI binary using strictly positional arguments.
     public static func planCommand(
         currentPid: Int32,
         bundlePath: String?,
         executablePath: String,
-        processArguments: [String],
-        background: Bool = true
+        processArguments: [String]
     ) -> LaunchCommand {
         let filteredArgs = processArguments.filter { !$0.hasPrefix("-psn_") }
-        let openCmd = background ? "/usr/bin/open -g" : "/usr/bin/open"
+        let waitLoop = "i=0; while kill -0 -- \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 -- \"$pid\" 2>/dev/null && exit 0"
         if let bundlePath, bundlePath.hasSuffix(".app") {
+            // Prefix relative paths with "./" so `-`-prefixed names or scheme-like strings cannot be
+            // parsed as `/usr/bin/open` options or URLs even when `--args` prevents using `--`.
+            let safeBundlePath = (bundlePath.hasPrefix("/") || bundlePath.hasPrefix("./"))
+                ? bundlePath
+                : "./" + bundlePath
             if filteredArgs.isEmpty {
                 return LaunchCommand(
                     executablePath: "/bin/sh",
                     arguments: [
                         "-c",
-                        "pid=\"$1\"; app=\"$2\"; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; \(openCmd) -- \"$app\"",
+                        "pid=\"$1\"; app=\"$2\"; \(waitLoop); /usr/bin/open -g -- \"$app\"",
                         "_",
                         String(currentPid),
-                        bundlePath,
+                        safeBundlePath,
                     ]
                 )
             }
@@ -58,10 +60,10 @@ public enum ProcessRelauncher {
                 executablePath: "/bin/sh",
                 arguments: [
                     "-c",
-                    "pid=\"$1\"; app=\"$2\"; shift 2; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; \(openCmd) \"$app\" --args \"$@\"",
+                    "pid=\"$1\"; app=\"$2\"; shift 2; \(waitLoop); /usr/bin/open -g \"$app\" --args \"$@\"",
                     "_",
                     String(currentPid),
-                    bundlePath,
+                    safeBundlePath,
                 ] + filteredArgs
             )
         }
@@ -69,7 +71,7 @@ public enum ProcessRelauncher {
             executablePath: "/bin/sh",
             arguments: [
                 "-c",
-                "pid=\"$1\"; shift; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; exec \"$@\"",
+                "pid=\"$1\"; shift; \(waitLoop); exec -- \"$@\"",
                 "_",
                 String(currentPid),
                 executablePath,
@@ -79,13 +81,15 @@ public enum ProcessRelauncher {
 
     /// Spawns the detached relaunch helper (skipped when `launchd` `KeepAlive` already supervises
     /// `serviceLabel`) and calls `initiateShutdown` to exit the current process cleanly.
+    ///
+    /// `serviceLabel` is required without a default so daemon callers explicitly declare their `launchd`
+    /// job label (or pass `nil` for non-supervised CLI invocations).
     public static func relaunchCurrentProcess(
-        serviceLabel: String? = nil,
+        serviceLabel: String?,
         currentPid: Int32 = Darwin.getpid(),
         bundlePath: String? = Bundle.main.bundlePath,
         executablePath: String = CommandLine.arguments.first ?? "",
         processArguments: [String] = Array(CommandLine.arguments.dropFirst()),
-        background: Bool = true,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         spawn: (LaunchCommand) throws -> Void = defaultSpawn,
         initiateShutdown: () -> Void
@@ -103,8 +107,7 @@ public enum ProcessRelauncher {
             currentPid: currentPid,
             bundlePath: normalizedBundle,
             executablePath: executablePath,
-            processArguments: processArguments,
-            background: background
+            processArguments: processArguments
         )
         do {
             try spawn(command)

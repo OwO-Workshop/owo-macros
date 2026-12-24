@@ -198,7 +198,18 @@ final class InstanceLockTests: XCTestCase {
             XCTAssertEqual(expectedUid, wrongUid)
         }
 
-        // 3. Path traversal '..' refused
+        // 3. Existing directory at lockfile path refused (EISDIR).
+        let dirAtLock = parentDir.appendingPathComponent("dir-as-lock", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirAtLock, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try InstanceLock.acquire(at: dirAtLock, pid: 100)) { error in
+            guard case InstanceLockError.ioError(_, let code, _) = error else {
+                XCTFail("Expected InstanceLockError.ioError(EISDIR) for directory at lockPath, got \(error)")
+                return
+            }
+            XCTAssertEqual(code, EISDIR)
+        }
+
+        // 4. Path traversal '..' refused
         let traversalURL = URL(fileURLWithPath: "\(parentDir.path)/../evil.lock")
         XCTAssertThrowsError(try InstanceLock.acquire(at: traversalURL, pid: 100)) { error in
             guard case OwoCtlError.invalidPath = error else {
