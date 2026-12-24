@@ -350,10 +350,7 @@ public final class MacrosStudioViewModel {
     public func applyTheme(biome: String?) {
         let trimmed = biome?.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetBiome = (trimmed?.isEmpty == false ? trimmed : nil) ?? MacroLKGConfig.defaultDisplayBiome
-        let updated = config.withDisplayTheme(biome: targetBiome)
-        config = updated
-        theme = MacrosBiomePalette.resolve(from: updated)
-        onDidChange?()
+        applyConfig(config.withDisplayTheme(biome: targetBiome))
     }
 
     public func applyConnection(isSynced: Bool) {

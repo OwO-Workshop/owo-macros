@@ -97,6 +97,8 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
             ("xmas", .christmas),
             ("spooky", .halloween),
             ("space", .space),
+            ("PAPER_LIGHT", .paperLight),
+            ("  CYBER_ARCADE ", .cyberArcade),
         ]
         for (alias, expected) in aliasChecks {
             let resolved = MacrosBiomePalette.resolve(biome: alias)
@@ -131,9 +133,15 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
 
         let authoritativeBiome = try JSONDecoder().decode(
             MacroLKGConfig.self,
-            from: Data(#"{"config_rev":304,"display_mode":"boring","display_palette":"paper-light","display_biome":"cyber-arcade"}"#.utf8)
+            from: Data(#"{"config_rev":304,"display_mode":"boring","display_palette":123,"display_biome":"cyber-arcade"}"#.utf8)
         )
         XCTAssertEqual(authoritativeBiome.displayBiome, "cyber-arcade")
+
+        let emptyBiomeLegacyFallback = try JSONDecoder().decode(
+            MacroLKGConfig.self,
+            from: Data(#"{"config_rev":305,"display_biome":"  ","display_palette":"nord-clean"}"#.utf8)
+        )
+        XCTAssertEqual(emptyBiomeLegacyFallback.displayBiome, "nord-clean")
 
         let encoded = try JSONEncoder().encode(authoritativeBiome)
         let encodedObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
@@ -230,11 +238,17 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertFalse(controller.currentTheme.usesPixelChrome)
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
 
-        // Nil biome falls back to slate-dark cleanly.
+        // Nil, whitespace, and unknown biome fall back to slate-dark cleanly.
         controller.applyTheme(biome: nil)
         XCTAssertEqual(controller.currentTheme.id, "slate-dark")
         XCTAssertEqual(vm.config.displayBiome, "slate-dark")
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
+
+        controller.applyTheme(biome: "unknown-pack")
+        XCTAssertEqual(controller.currentTheme.id, "slate-dark")
+        controller.applyTheme(biome: "   ")
+        XCTAssertEqual(controller.currentTheme.id, "slate-dark")
+        XCTAssertEqual(vm.config.displayBiome, "slate-dark")
     }
 
     func testGlobalConfigFileAndOwodThemeEventHydration() throws {
@@ -270,6 +284,10 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         try Data(legacyGlobalJson.utf8).write(to: globalConfigURL)
         XCTAssertEqual(vault.loadGlobalDisplayConfig(environment: [:]), "nord-clean")
 
+        // Mode-only global/config.json returns nil so LKG default is preserved.
+        try Data(#"{"display":{"mode":"boring"}}"#.utf8).write(to: globalConfigURL)
+        XCTAssertNil(vault.loadGlobalDisplayConfig(environment: [:]))
+
         // Verify owod config.get parsing with display.biome authoritative over legacy display.mode / display.palette.
         let parsed = MacroLKGConfig.parse(fromConfigResult: [
             "config_rev": .int(9),
@@ -281,6 +299,16 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         ])
         XCTAssertEqual(parsed.displayBiome, "deep-ocean")
         XCTAssertEqual(parsed.configRev, 9)
+
+        // Empty flat display.biome does not shadow nested display.biome.
+        let nestedParsed = MacroLKGConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("   "),
+                "display": .object(["biome": .string("space")]),
+                "appearance.biome": .string("halloween"),
+            ])
+        ])
+        XCTAssertEqual(nestedParsed.displayBiome, "space")
 
         // Legacy config.get lacking display.biome falls back to display.palette, else slate-dark.
         let legacyParsed = MacroLKGConfig.parse(fromConfigResult: [
@@ -294,12 +322,19 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         let emptyParsed = MacroLKGConfig.parse(fromConfigResult: ["config": .object([:])])
         XCTAssertEqual(emptyParsed.displayBiome, "slate-dark")
 
-        // Verify owo.theme.changed event payload application: biome is authoritative, legacy palette fallback works, mode-only is ignored.
+        // Verify owo.theme.changed event payload application: biome is authoritative, nested display beats appearance,
+        // legacy palette fallback works, and mode-only is ignored.
         let updatedByBiome = MacroDaemonRunner.applyThemeChangedPayload(
             ["mode": .string("boring"), "biome": .string("enchanted-forest"), "palette": .string("paper-light")],
             baseConfig: parsed
         )
         XCTAssertEqual(updatedByBiome.displayBiome, "enchanted-forest")
+
+        let updatedByNestedDisplay = MacroDaemonRunner.applyThemeChangedPayload(
+            ["display": .object(["biome": .string("space")]), "appearance.biome": .string("halloween")],
+            baseConfig: parsed
+        )
+        XCTAssertEqual(updatedByNestedDisplay.displayBiome, "space")
 
         let updatedByLegacyPalette = MacroDaemonRunner.applyThemeChangedPayload(
             ["mode": .string("boring"), "palette": .string("paper-light")],
@@ -317,6 +352,7 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("cozy-studio", to: .default).displayBiome, "cozy-studio")
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("paper-light", to: .default).displayBiome, "paper-light")
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("owo_brass", to: .default), .default)
+        XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("owo-brass", to: .default), .default)
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("default", to: .default), .default)
     }
 

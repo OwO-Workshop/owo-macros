@@ -1060,23 +1060,9 @@ public enum MacroDaemonRunner {
         _ payload: [String: JSONValue],
         baseConfig: MacroLKGConfig
     ) -> MacroLKGConfig {
-        let display = payload["display"]?.objectValue
-        let appearance = payload["appearance"]?.objectValue
-        let candidates: [JSONValue?] = [
-            payload["biome"],
-            payload["display.biome"],
-            payload["appearance.biome"],
-            display?["biome"],
-            appearance?["biome"],
-            payload["palette"],
-            payload["display.palette"],
-            payload["appearance.palette"],
-            display?["palette"],
-            appearance?["palette"],
-        ]
-        let biome = candidates.lazy
-            .compactMap { $0?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty })
+        let biome = MacroLKGConfig.nonEmptyTrimmed(payload["biome"]?.stringValue)
+            ?? MacroLKGConfig.parseDisplayBiome(in: payload)
+            ?? MacroLKGConfig.nonEmptyTrimmed(payload["palette"]?.stringValue)
         return baseConfig.withDisplayTheme(biome: biome)
     }
 
@@ -1088,6 +1074,7 @@ public enum MacroDaemonRunner {
         guard let raw = themePreset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty,
               raw != "owo_brass",
+              raw != "owo-brass",
               raw != "default"
         else {
             return config

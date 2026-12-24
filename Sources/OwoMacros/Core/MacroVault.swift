@@ -446,14 +446,19 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         let chord = try c.decodeIfPresent(UInt64.self, forKey: .chordWindowMs) ?? DEFAULT_CHORD_WINDOW_MS
         let doubleTap = try c.decodeIfPresent(UInt64.self, forKey: .doubleTapWindowMs) ?? DEFAULT_DOUBLE_TAP_WINDOW_MS
         let hold = try c.decodeIfPresent(UInt64.self, forKey: .holdThresholdMs) ?? DEFAULT_HOLD_THRESHOLD_MS
         let seize = try c.decodeIfPresent(Bool.self, forKey: .seizeWootingUwU) ?? false
         let decodedBiome = Self.nonEmptyTrimmed(try c.decodeIfPresent(String.self, forKey: .displayBiome))
-        let legacyPalette = Self.nonEmptyTrimmed(try legacy.decodeIfPresent(String.self, forKey: .displayPalette))
-        let biome = decodedBiome ?? legacyPalette ?? Self.defaultDisplayBiome
+        let biome: String
+        if let decodedBiome {
+            biome = decodedBiome
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            biome = Self.nonEmptyTrimmed(try legacy.decodeIfPresent(String.self, forKey: .displayPalette))
+                ?? Self.defaultDisplayBiome
+        }
         let rev = try c.decodeIfPresent(UInt64.self, forKey: .configRev) ?? 0
         let dirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
@@ -579,11 +584,7 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         let doubleTap = lookup(key: doubleTapWindowKey, in: map)?.uintValue ?? DEFAULT_DOUBLE_TAP_WINDOW_MS
         let hold = lookup(key: holdThresholdKey, in: map)?.uintValue ?? DEFAULT_HOLD_THRESHOLD_MS
         let seize = lookup(key: seizeWootingUwUKey, in: map)?.boolValue ?? false
-        let biome = nonEmptyTrimmed(lookup(key: displayBiomeKey, in: map)?.stringValue)
-            ?? nonEmptyTrimmed(lookup(key: appearanceBiomeKey, in: map)?.stringValue)
-            ?? nonEmptyTrimmed(lookup(key: legacyDisplayPaletteKey, in: map)?.stringValue)
-            ?? nonEmptyTrimmed(lookup(key: legacyAppearancePaletteKey, in: map)?.stringValue)
-            ?? defaultDisplayBiome
+        let biome = parseDisplayBiome(in: map) ?? defaultDisplayBiome
         return MacroLKGConfig(
             chordWindowMs: chord,
             doubleTapWindowMs: doubleTap,
@@ -596,19 +597,36 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
     }
 
     public static func isDisplayOrAppearanceKey(_ key: String) -> Bool {
-        key == displayBiomeKey
-            || key == appearanceBiomeKey
-            || key.hasPrefix("display.")
-            || key.hasPrefix("appearance.")
+        key.hasPrefix("display.") || key.hasPrefix("appearance.")
     }
 
-    private static func nonEmptyTrimmed(_ raw: String?) -> String? {
+    /// Resolves `display.biome` (falling back to `appearance.biome`, then legacy `display.palette` /
+    /// `appearance.palette` only when biome is absent) across flat dotted and nested maps.
+    static func parseDisplayBiome(in map: [String: JSONValue]) -> String? {
+        lookupNonEmptyString(key: displayBiomeKey, in: map)
+            ?? lookupNonEmptyString(key: appearanceBiomeKey, in: map)
+            ?? lookupNonEmptyString(key: legacyDisplayPaletteKey, in: map)
+            ?? lookupNonEmptyString(key: legacyAppearancePaletteKey, in: map)
+    }
+
+    static func nonEmptyTrimmed(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty
         else {
             return nil
         }
         return trimmed
+    }
+
+    private static func lookupNonEmptyString(key: String, in map: [String: JSONValue]) -> String? {
+        if let direct = nonEmptyTrimmed(map[key]?.stringValue) {
+            return direct
+        }
+        let parts = key.split(separator: ".", maxSplits: 1)
+        if parts.count == 2 {
+            return nonEmptyTrimmed(map[String(parts[0])]?.objectValue?[String(parts[1])]?.stringValue)
+        }
+        return nil
     }
 
     private static func normalizeToken(_ raw: String, fallback: String) -> String {
@@ -849,23 +867,7 @@ public final class MacroVault: Sendable {
             return nil
         }
         let map = decoded["config"]?.objectValue ?? decoded
-        func lookupStr(_ dotted: String) -> String? {
-            if let s = map[dotted]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                return s
-            }
-            let parts = dotted.split(separator: ".", maxSplits: 1)
-            if parts.count == 2,
-               let s = map[String(parts[0])]?.objectValue?[String(parts[1])]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !s.isEmpty
-            {
-                return s
-            }
-            return nil
-        }
-        return lookupStr(MacroLKGConfig.displayBiomeKey)
-            ?? lookupStr(MacroLKGConfig.appearanceBiomeKey)
-            ?? lookupStr("display.palette")
-            ?? lookupStr("appearance.palette")
+        return MacroLKGConfig.parseDisplayBiome(in: map)
     }
 
     // MARK: - Low-level Hardened POSIX Storage Helpers
