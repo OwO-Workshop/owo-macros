@@ -1067,11 +1067,33 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
     // MARK: - 6. bundle-app.sh Unified Signing Contract & Info.plist Metadata
 
+    private static var packageRepoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private static func runSubprocess(
+        executable: String,
+        args: [String],
+        env: [String: String] = ["PATH": "/usr/bin:/bin"]
+    ) throws -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = args
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        try p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
     func testPackagingInfoPlistHasNonEmptyMicrophoneUsageDescription() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+        let repoRoot = Self.packageRepoRoot
         let plistURL = repoRoot.appendingPathComponent("Packaging/Info.plist")
         let plistData = try Data(contentsOf: plistURL)
         let plist = try XCTUnwrap(
@@ -1112,10 +1134,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
     }
 
     func testBundleAppScriptEnforcesSignOrderCanonicalIdUnifiedDRAndNoSignMode() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+        let repoRoot = Self.packageRepoRoot
         let scriptPath = repoRoot.appendingPathComponent("scripts/bundle-app.sh").path
         let tmpRoot = URL(fileURLWithPath: "/private/tmp/owo-bundle-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
@@ -1123,30 +1142,40 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         let fakeBin = tmpRoot.appendingPathComponent("owo-macrosd")
         try "#!/bin/sh\nexit 0\n".write(to: fakeBin, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: fakeBin.path)
 
-        func runBundle(args: [String], env: [String: String]) throws -> (Int32, String) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/bash")
-            p.arguments = [scriptPath] + args
-            p.environment = env
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            try p.run()
-            p.waitUntilExit()
-            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            return (p.terminationStatus, out)
+        // Attach detritus xattrs on the source binary to ensure bundle-app.sh strips xattrs and go+w bits.
+        for (attr, val) in [("com.apple.quarantine", "0081;00000000;Safari;"), ("user.owo.detritus", "stale")] {
+            let (xattrWriteRc, xattrWriteOut) = try Self.runSubprocess(
+                executable: "/usr/bin/xattr",
+                args: ["-w", attr, val, fakeBin.path]
+            )
+            XCTAssertEqual(xattrWriteRc, 0, xattrWriteOut)
         }
 
-        // 1. --no-sign builds valid bundle with NSHighResolutionCapable = true, NSMicrophoneUsageDescription, and canonical CFBundleIdentifier.
+        func runBundle(args: [String], env: [String: String]) throws -> (Int32, String) {
+            try Self.runSubprocess(executable: "/bin/bash", args: [scriptPath] + args, env: env)
+        }
+
+        // 1. --no-sign builds valid bundle with NSHighResolutionCapable = true, NSMicrophoneUsageDescription,
+        //    canonical CFBundleIdentifier, zero removable xattrs, and zero group/world-writable bits.
         let (noSignRc, noSignOut) = try runBundle(
             args: ["--no-sign", fakeBin.path, tmpRoot.path],
             env: ["PATH": "/usr/bin:/bin"]
         )
         XCTAssertEqual(noSignRc, 0, noSignOut)
         XCTAssertTrue(noSignOut.contains("Skipped codesigning (--no-sign)"), noSignOut)
-        let plistURL = tmpRoot.appendingPathComponent("OwO Macros.app/Contents/Info.plist")
+        let bundleURL = tmpRoot.appendingPathComponent("OwO Macros.app")
+        let (xattrListRc, xattrListOut) = try Self.runSubprocess(executable: "/usr/bin/xattr", args: ["-r", bundleURL.path])
+        XCTAssertEqual(xattrListRc, 0, xattrListOut)
+        let remainingXattrs = xattrListOut
+            .split(separator: "\n")
+            .filter { !$0.hasSuffix(": com.apple.provenance") && $0 != "com.apple.provenance" }
+        XCTAssertTrue(remainingXattrs.isEmpty, "bundle must have zero removable xattrs: \(remainingXattrs.joined(separator: "\n"))")
+        let (permRc, permOut) = try Self.runSubprocess(executable: "/usr/bin/find", args: [bundleURL.path, "-perm", "+022"])
+        XCTAssertEqual(permRc, 0, permOut)
+        XCTAssertTrue(permOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "bundle must have zero go+w entries: \(permOut)")
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
         let plistData = try Data(contentsOf: plistURL)
         let plist = try XCTUnwrap(
             try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
@@ -1159,7 +1188,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 .isEmpty
         )
 
-        // 2. Developer ID dry-run: --sign strictly precedes --options runtime, includes --timestamp, -i dev.owo.macrosd, unified Dev<->Prod DR.
+        // 2. Developer ID dry-run: --sign strictly precedes --options runtime, includes --timestamp, -i dev.owo.macrosd,
+        //    and passes normalized leading '=' DR via separate -r arg (no double '==').
         let (devIdRc, devIdOut) = try runBundle(
             args: ["--dry-run-sign", fakeBin.path, tmpRoot.path],
             env: [
@@ -1175,12 +1205,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(devIdOut.contains("[--timestamp]"), devIdOut)
         XCTAssertTrue(devIdOut.contains("[--entitlements] [\(repoRoot.appendingPathComponent("Packaging/OwOMacros.entitlements").path)]"), devIdOut)
         XCTAssertTrue(devIdOut.contains("[-i] [dev.owo.macrosd]"), devIdOut)
+        XCTAssertTrue(devIdOut.contains("[-r] [=designated => identifier \"dev.owo.macrosd\""), devIdOut)
+        XCTAssertFalse(devIdOut.contains("-r=="), devIdOut)
         XCTAssertTrue(devIdOut.contains("certificate leaf[subject.OU] = \"TEAM123456\""), devIdOut)
         XCTAssertTrue(devIdOut.contains("1.2.840.113635.100.6.2.6") && devIdOut.contains("1.2.840.113635.100.6.1.13"), devIdOut)
         XCTAssertTrue(devIdOut.contains("1.2.840.113635.100.6.2.1") && devIdOut.contains("1.2.840.113635.100.6.1.2"), devIdOut)
         XCTAssertTrue(devIdOut.contains("DRY_RUN_VERIFY: [codesign] [--verify] [--deep] [--strict] [-v]"), devIdOut)
 
-        // 3. Apple Development dry-run: uses --timestamp=none and the exact same unified Dev<->Prod DR.
+        // 3. Apple Development dry-run: defaults to --timestamp=none, while explicit --timestamp opts in.
         let (appleDevRc, appleDevOut) = try runBundle(
             args: ["--dry-run-sign", fakeBin.path, tmpRoot.path],
             env: [
@@ -1193,7 +1225,20 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(appleDevOut.contains("[--timestamp=none]"), appleDevOut)
         XCTAssertTrue(appleDevOut.contains("[--entitlements] [\(repoRoot.appendingPathComponent("Packaging/OwOMacros.entitlements").path)]"), appleDevOut)
         XCTAssertTrue(appleDevOut.contains("[-i] [dev.owo.macrosd]"), appleDevOut)
+        XCTAssertTrue(appleDevOut.contains("[-r] [=designated => identifier \"dev.owo.macrosd\""), appleDevOut)
         XCTAssertTrue(appleDevOut.contains("1.2.840.113635.100.6.2.6") && appleDevOut.contains("1.2.840.113635.100.6.2.1"), appleDevOut)
+
+        let (appleDevTsRc, appleDevTsOut) = try runBundle(
+            args: ["--dry-run-sign", "--timestamp", fakeBin.path, tmpRoot.path],
+            env: [
+                "PATH": "/usr/bin:/bin",
+                "OWO_CODESIGN_IDENTITY": "Apple Development: Example Dev (TEAM123456)",
+                "OWO_TEAM_ID": "TEAM123456",
+            ]
+        )
+        XCTAssertEqual(appleDevTsRc, 0, appleDevTsOut)
+        XCTAssertTrue(appleDevTsOut.contains("[--timestamp]"), appleDevTsOut)
+        XCTAssertFalse(appleDevTsOut.contains("[--timestamp=none]"), appleDevTsOut)
 
         // 4. Fail-closed: refuses silent ad-hoc "-" signing when --no-sign is omitted.
         let (adhocRc, adhocOut) = try runBundle(
@@ -1207,17 +1252,201 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertNotEqual(adhocRc, 0, "ad-hoc signing must fail closed without --no-sign")
         XCTAssertTrue(adhocOut.contains("refusing ad-hoc"), adhocOut)
 
-        // 5. Fail-closed: rejects malformed OWO_TEAM_ID (injection / invalid length).
-        let (badTeamRc, badTeamOut) = try runBundle(
-            args: ["--dry-run-sign", fakeBin.path, tmpRoot.path],
-            env: [
-                "PATH": "/usr/bin:/bin",
-                "OWO_CODESIGN_IDENTITY": "Developer ID Application: Example Corp (TEAM123456)",
-                "OWO_TEAM_ID": "BAD\"INJECT",
-            ]
+        // 5. Fail-closed: rejects malformed and multi-line OWO_TEAM_ID (injection / invalid length).
+        for badTeam in ["BAD\"INJECT", "TEAM123456\ninjected"] {
+            let (badTeamRc, badTeamOut) = try runBundle(
+                args: ["--dry-run-sign", fakeBin.path, tmpRoot.path],
+                env: [
+                    "PATH": "/usr/bin:/bin",
+                    "OWO_CODESIGN_IDENTITY": "Developer ID Application: Example Corp (TEAM123456)",
+                    "OWO_TEAM_ID": badTeam,
+                ]
+            )
+            XCTAssertNotEqual(badTeamRc, 0, "malformed OWO_TEAM_ID must fail closed: \(badTeam)")
+            XCTAssertTrue(badTeamOut.contains("10-character alphanumeric"), badTeamOut)
+        }
+    }
+
+    func testBundleAppScriptPostSignVerificationHandlesLetterAndDigitTeamIDsAndFailsClosed() throws {
+        let scriptPath = Self.packageRepoRoot.appendingPathComponent("scripts/bundle-app.sh").path
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/owo-bundle-verify-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let fakeBinDir = tmpRoot.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBinDir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let fakeTarget = tmpRoot.appendingPathComponent("owo-macrosd")
+        try "#!/bin/sh\nexit 0\n".write(to: fakeTarget, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: fakeTarget.path)
+        let (seedRc, seedOut) = try Self.runSubprocess(
+            executable: "/usr/bin/xattr",
+            args: ["-w", "user.owo.detritus", "stale", fakeTarget.path]
         )
-        XCTAssertNotEqual(badTeamRc, 0, "malformed OWO_TEAM_ID must fail closed")
-        XCTAssertTrue(badTeamOut.contains("10-character alphanumeric"), badTeamOut)
+        XCTAssertEqual(seedRc, 0, seedOut)
+
+        let fakeCodesign = fakeBinDir.appendingPathComponent("codesign")
+        let fakeCodesignScript = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "--force" ]; then
+          # Verify pre-sign hygiene: bundle must have zero removable xattrs and zero go+w permissions.
+          target="${!#}"
+          if /usr/bin/xattr -r "$target" | grep -Ev '(^|: )com\\.apple\\.provenance$' | grep -q .; then
+            echo "FAKE_CODESIGN_ERR: removable xattrs still present" >&2
+            exit 91
+          fi
+          if [ -n "$(/usr/bin/find "$target" -perm +022)" ]; then
+            echo "FAKE_CODESIGN_ERR: go+w permissions still present" >&2
+            exit 92
+          fi
+          # Verify -r receives literal '=designated => ...' argument.
+          saw_r=0
+          prev=""
+          for arg in "$@"; do
+            if [ "$prev" = "-r" ]; then
+              case "$arg" in
+                "=designated => "*) saw_r=1 ;;
+                *) echo "FAKE_CODESIGN_ERR: bad -r value: $arg" >&2; exit 93 ;;
+              esac
+            fi
+            prev="$arg"
+          done
+          if [ "$saw_r" -ne 1 ]; then
+            echo "FAKE_CODESIGN_ERR: missing separate -r '=designated => ...' arg" >&2
+            exit 94
+          fi
+          exit 0
+        fi
+        if [ "${1:-}" = "--verify" ]; then
+          exit 0
+        fi
+        if [ "${1:-}" = "-d" ] && [ "${2:-}" = "-r-" ]; then
+          echo "Executable=${3:-}/Contents/MacOS/owo-macrosd" >&2
+          if [ -n "${FAKE_DR_STDERR:-}" ]; then
+            printf '%s\\n' "$FAKE_DR_STDERR" >&2
+          fi
+          if [ -n "${FAKE_DR_STDOUT:-}" ]; then
+            printf '%s\\n' "$FAKE_DR_STDOUT"
+          fi
+          exit 0
+        fi
+        if [ "${1:-}" = "-dvv" ]; then
+          printf '%s\\n' "${FAKE_DVV_OUT:-}" >&2
+          exit 0
+        fi
+        echo "FAKE_CODESIGN_ERR: unexpected args: $*" >&2
+        exit 99
+        """
+        try fakeCodesignScript.write(to: fakeCodesign, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodesign.path)
+
+        func runWithFakeCodesign(teamId: String, drStdout: String, drStderr: String = "", dvvOut: String) throws -> (Int32, String) {
+            try Self.runSubprocess(
+                executable: "/bin/bash",
+                args: [scriptPath, fakeTarget.path, tmpRoot.path],
+                env: [
+                    "PATH": "\(fakeBinDir.path):/usr/bin:/bin",
+                    "OWO_CODESIGN_IDENTITY": "Apple Development: Example Dev (\(teamId))",
+                    "OWO_TEAM_ID": teamId,
+                    "FAKE_DR_STDOUT": drStdout,
+                    "FAKE_DR_STDERR": drStderr,
+                    "FAKE_DVV_OUT": dvvOut,
+                ]
+            )
+        }
+
+        let unifiedOids = "(certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */)"
+        let validDvv = { (team: String, flags: String, id: String) in
+            """
+            Executable=\(tmpRoot.path)/OwO Macros.app/Contents/MacOS/owo-macrosd
+            Identifier=\(id)
+            CodeDirectory v=20500 size=1000 flags=\(flags) hashes=10+5 location=embedded
+            TeamIdentifier=\(team)
+            """
+        }
+
+        // 1. Letter-leading Team ID (unquoted subject.OU from macOS csreq) passes cleanly.
+        let letterDr = "designated => identifier \"dev.owo.macrosd\" and anchor apple generic and certificate leaf[subject.OU] = TEAM123456 and \(unifiedOids)"
+        let (letterRc, letterOut) = try runWithFakeCodesign(
+            teamId: "TEAM123456",
+            drStdout: letterDr,
+            dvvOut: validDvv("TEAM123456", "0x10000(runtime)", "dev.owo.macrosd")
+        )
+        XCTAssertEqual(letterRc, 0, letterOut)
+        XCTAssertTrue(letterOut.contains("team=TEAM123456"), letterOut)
+
+        // 2. Digit-leading Team ID (quoted subject.OU from macOS csreq) passes cleanly.
+        let digitDr = "designated => identifier \"dev.owo.macrosd\" and anchor apple generic and certificate leaf[subject.OU] = \"9TEAM12345\" and \(unifiedOids)"
+        let (digitRc, digitOut) = try runWithFakeCodesign(
+            teamId: "9TEAM12345",
+            drStdout: digitDr,
+            dvvOut: validDvv("9TEAM12345", "0x10200(kill,runtime)", "dev.owo.macrosd")
+        )
+        XCTAssertEqual(digitRc, 0, digitOut)
+        XCTAssertTrue(digitOut.contains("team=9TEAM12345"), digitOut)
+
+        // 3. Fail-closed cases: assert both non-zero exit and exact verification diagnostic.
+        let negativeCases: [(label: String, drStdout: String, drStderr: String, dvvOut: String, expectedError: String)] = [
+            (
+                "stderr-only DR",
+                "",
+                letterDr,
+                validDvv("TEAM123456", "0x10000(runtime)", "dev.owo.macrosd"),
+                "Designated Requirement verification failed"
+            ),
+            (
+                "prefix Team ID in DR",
+                "designated => identifier \"dev.owo.macrosd\" and anchor apple generic and certificate leaf[subject.OU] = TEAM1234567 and \(unifiedOids)",
+                "",
+                validDvv("TEAM123456", "0x10000(runtime)", "dev.owo.macrosd"),
+                "Designated Requirement verification failed"
+            ),
+            (
+                "multi-OU smuggling in DR",
+                "\(letterDr) or certificate leaf[subject.OU] = OTHER99999",
+                "",
+                validDvv("TEAM123456", "0x10000(runtime)", "dev.owo.macrosd"),
+                "Designated Requirement verification failed"
+            ),
+            (
+                "cdhash in DR",
+                "\(letterDr) and cdhash H\"deadbeef\"",
+                "",
+                validDvv("TEAM123456", "0x10000(runtime)", "dev.owo.macrosd"),
+                "Designated Requirement verification failed"
+            ),
+            (
+                "wrong Identifier in -dvv",
+                letterDr,
+                "",
+                validDvv("TEAM123456", "0x10000(runtime)", "dev.owo.other"),
+                "Identifier verification failed"
+            ),
+            (
+                "missing Hardened Runtime flag",
+                letterDr,
+                "",
+                validDvv("TEAM123456", "0x0(nonruntime)", "dev.owo.macrosd"),
+                "Hardened Runtime (runtime) verification failed"
+            ),
+            (
+                "mismatched TeamIdentifier",
+                letterDr,
+                "",
+                validDvv("OTHER99999", "0x10000(runtime)", "dev.owo.macrosd"),
+                "TeamIdentifier verification failed"
+            ),
+        ]
+
+        for neg in negativeCases {
+            let (rc, out) = try runWithFakeCodesign(
+                teamId: "TEAM123456",
+                drStdout: neg.drStdout,
+                drStderr: neg.drStderr,
+                dvvOut: neg.dvvOut
+            )
+            XCTAssertNotEqual(rc, 0, "\(neg.label) must fail closed: \(out)")
+            XCTAssertTrue(out.contains(neg.expectedError), "\(neg.label): expected '\(neg.expectedError)' in output: \(out)")
+        }
     }
 
     func testHeadlessLoadBindingsStripsLegacyCmdOButPreservesCustomizedSameIdBinding() throws {
