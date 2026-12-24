@@ -13,6 +13,10 @@ let package = Package(
             targets: ["OwoCtlSwift"]
         ),
         .library(
+            name: "OwoKit",
+            targets: ["OwoKit"]
+        ),
+        .library(
             name: "OwoMacros",
             targets: ["OwoMacros"]
         ),
@@ -31,6 +35,11 @@ let package = Package(
             name: "OwoCtlSwift",
             dependencies: [],
             path: "Sources/OwoCtlSwift"
+        ),
+        .target(
+            name: "OwoKit",
+            dependencies: ["OwoCtlSwift"],
+            path: "Sources/OwoKit"
         ),
         .target(
             name: "OwoMacros",
@@ -52,6 +61,11 @@ let package = Package(
             dependencies: ["OwoCtlSwift"],
             path: "Tests/OwoCtlSwiftTests",
             resources: [.copy("Fixtures")]
+        ),
+        .testTarget(
+            name: "OwoKitTests",
+            dependencies: ["OwoKit", "OwoCtlSwift"],
+            path: "Tests/OwoKitTests"
         ),
         .testTarget(
             name: "OwoMacrosTests",
