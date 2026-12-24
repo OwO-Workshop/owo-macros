@@ -1,11 +1,11 @@
 import ApplicationServices
-import Darwin
 import Foundation
-import OwoCtlSwift
 import OwoKit
 
 /// Canonical macOS TCC permission identifiers managed by `OwO Macros`.
 public enum MacroPermissionId: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
+    public static let canonicalBundleId = "dev.owo.macrosd"
+
     case accessibility
     case inputMonitoring = "input_monitoring"
     case automation
@@ -169,8 +169,6 @@ public typealias MacroPermissionItem = PermissionItemV1
 public typealias MacroPermissionsSnapshot = PermissionsSnapshotV1
 
 extension PermissionsSnapshotV1 {
-    public static let canonicalBundleId = "dev.owo.macrosd"
-
     public func item(for id: MacroPermissionId) -> PermissionItemV1? {
         item(id: id.rawValue)
     }

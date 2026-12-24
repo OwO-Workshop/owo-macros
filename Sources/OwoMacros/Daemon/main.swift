@@ -32,6 +32,13 @@ private func redactHomePath(_ path: String) -> String {
     return path
 }
 
+private func redactHomePaths(in text: String) -> String {
+    if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty {
+        return text.replacingOccurrences(of: home, with: "~")
+    }
+    return text
+}
+
 /// Expands `${OWO_HOME}` and leading `~` in CLI socket arguments (since `launchd` does not shell-expand).
 private func expandSocketArg(_ raw: String) -> String {
     let env = ProcessInfo.processInfo.environment
@@ -131,81 +138,59 @@ private func runSelfCheck() -> Int32 {
     }
 }
 
+private enum DaemonLockAttempt {
+    case acquired(InstanceLock)
+    case alreadyRunning
+    case failed
+}
+
 /// Acquires the single-instance POSIX `flock` guard at `~/.owo/products/macros/macros.lock`
-/// (or `$OWO_HOME/products/macros/macros.lock`), reporting structured JSON on stderr and returning
-/// `nil` if another `owo-macrosd` instance already holds the lock or if lock acquisition fails.
-private func acquireDaemonInstanceLock() -> InstanceLock? {
+/// (or `$OWO_HOME/products/macros/macros.lock`). Emits redacted structured JSON to stderr when
+/// contended (`.alreadyRunning`, clean exit `0` for `launchd` `KeepAlive` compatibility) or on I/O/security failure (`.failed`, exit `1`).
+private func acquireDaemonInstanceLock() -> DaemonLockAttempt {
     let lockURL = InstanceLock.defaultLockURL(serviceId: MacroDispatcher.canonicalServiceId)
     do {
-        return try InstanceLock.acquire(at: lockURL)
-    } catch let err as InstanceLockError {
-        switch err {
-        case .alreadyRunning(let pid, let lockPath):
-            var payload: [String: JSONValue] = [
-                "ok": .bool(false),
-                "code": .string("ALREADY_RUNNING"),
-                "event": .string("instance_lock_held"),
-                "lock_path": .string(redactHomePath(lockPath)),
-                "error": .string(err.description),
-            ]
-            if let pid {
-                payload["pid"] = .int(Int64(pid))
-            }
-            printJSON(payload, toStderr: true)
-            return nil
-        case .ioError:
-            printJSON([
-                "ok": .bool(false),
-                "code": .string(ErrorCode.unavailable.rawValue),
-                "event": .string("instance_lock_error"),
-                "lock_path": .string(redactHomePath(lockURL.path)),
-                "error": .string(err.description),
-            ], toStderr: true)
-            return nil
-        }
-    } catch let err as OwoCtlError {
-        printJSON([
-            "ok": .bool(false),
-            "code": .string(err.errorCode.rawValue),
-            "event": .string("instance_lock_error"),
-            "lock_path": .string(redactHomePath(lockURL.path)),
-            "error": .string(err.description),
-        ], toStderr: true)
-        return nil
+        return .acquired(try InstanceLock.acquire(at: lockURL))
     } catch {
-        printJSON([
+        var code = ErrorCode.unavailable.rawValue
+        var event = "instance_lock_error"
+        var path = lockURL.path
+        var pid: Int32?
+        var attempt = DaemonLockAttempt.failed
+
+        switch error {
+        case InstanceLockError.alreadyRunning(let holderPid, let lockPath):
+            code = "ALREADY_RUNNING"
+            event = "instance_lock_held"
+            path = lockPath
+            pid = holderPid
+            attempt = .alreadyRunning
+        case let err as OwoCtlError:
+            code = err.errorCode.rawValue
+        default:
+            break
+        }
+
+        var payload: [String: JSONValue] = [
             "ok": .bool(false),
-            "code": .string(ErrorCode.unavailable.rawValue),
-            "event": .string("instance_lock_error"),
-            "lock_path": .string(redactHomePath(lockURL.path)),
-            "error": .string("\(error)"),
-        ], toStderr: true)
-        return nil
+            "code": .string(code),
+            "event": .string(event),
+            "lock_path": .string(redactHomePath(path)),
+            "error": .string(redactHomePaths(in: "\(error)")),
+        ]
+        if let pid {
+            payload["pid"] = .int(Int64(pid))
+        }
+        printJSON(payload, toStderr: true)
+        return attempt
     }
 }
 
 /// Runs the live `owo-macrosd` daemon in headless mode (no AppKit/WindowServer initialization).
 private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
-    let instanceLock: InstanceLock?
-    if !once {
-        guard let acquired = acquireDaemonInstanceLock() else {
-            return 1
-        }
-        instanceLock = acquired
-    } else {
-        instanceLock = nil
-    }
-    defer { instanceLock?.release() }
-
+    let resolvedPath: String
     do {
-        let resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
-        return MacroDaemonRunner.run(
-            socketPath: resolvedPath,
-            once: once,
-            hidSource: once ? nil : IOHIDManagerKeypadSource(),
-            vault: MacroVault(),
-            standaloneFallback: !once
-        )
+        resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
     } catch let err as OwoCtlError {
         printJSON([
             "ok": .bool(false),
@@ -221,6 +206,29 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
         ], toStderr: true)
         return 1
     }
+
+    let instanceLock: InstanceLock?
+    if once {
+        instanceLock = nil
+    } else {
+        switch acquireDaemonInstanceLock() {
+        case .acquired(let lock):
+            instanceLock = lock
+        case .alreadyRunning:
+            return 0
+        case .failed:
+            return 1
+        }
+    }
+    defer { instanceLock?.release() }
+
+    return MacroDaemonRunner.run(
+        socketPath: resolvedPath,
+        once: once,
+        hidSource: once ? nil : IOHIDManagerKeypadSource(),
+        vault: MacroVault(),
+        standaloneFallback: !once
+    )
 }
 
 private final class ShutdownFlag: @unchecked Sendable {
@@ -440,7 +448,13 @@ private func runWindowMode(socketArg: String?) -> Int32 {
         return 1
     }
 
-    guard let instanceLock = acquireDaemonInstanceLock() else {
+    let instanceLock: InstanceLock
+    switch acquireDaemonInstanceLock() {
+    case .acquired(let lock):
+        instanceLock = lock
+    case .alreadyRunning:
+        return 0
+    case .failed:
         return 1
     }
     defer { instanceLock.release() }
@@ -572,7 +586,7 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                     return true
                 case .claimed:
                     let scheduled = ProcessRelauncher.relaunchCurrentProcess(
-                        serviceLabel: MacroPermissionsSnapshot.canonicalBundleId
+                        serviceLabel: MacroPermissionId.canonicalBundleId
                     ) {
                         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
                             session.stopApp()

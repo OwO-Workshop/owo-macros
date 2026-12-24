@@ -909,7 +909,7 @@ public enum MacroDaemonRunner {
         logError: ErrorLogger
     ) throws {
         guard let prepared = latch.prepareIfChanged(
-            bundleId: MacroPermissionsSnapshot.canonicalBundleId,
+            bundleId: MacroPermissionId.canonicalBundleId,
             snapshot: snapshot
         ) else {
             return
@@ -1660,14 +1660,12 @@ public enum MacroDaemonRunner {
                 }
                 guard shouldContinue?() ?? true else { break }
                 frame = nextFrame
-            } catch OwoCtlError.ioError(let context, let code, let message) where context == "poll(wakePipe)" {
-                logError(
-                    "wake_poll_error",
-                    OwoCtlError.ioError(context: context, code: code, message: message),
-                    [:]
-                )
-                return 1
             } catch {
+                if case OwoCtlError.ioError("poll(wakePipe)", _, _) = error {
+                    logError("wake_poll_error", error, [:])
+                    return 1
+                }
+                guard shouldContinue?() ?? true else { break }
                 logError("transport_closed", error, [:])
                 if reconnectOnDisconnect || startedInStandalone {
                     demoteToStandalone(closing: client, error: error as? OwoCtlError)
