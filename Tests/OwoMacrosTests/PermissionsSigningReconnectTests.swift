@@ -1,5 +1,7 @@
 import AppKit
+import Darwin
 import Foundation
+import OwoKit
 import XCTest
 @testable import OwoCtlSwift
 @testable import OwoMacros
@@ -919,15 +921,15 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(control.allErrors().contains("service_call_reply_error"))
     }
 
-    func testSocketDirWatcherAndWakeNotificationAccelerateReconnect() throws {
+    func testSocketDirectoryWatcherAndWakeNotificationAccelerateReconnect() throws {
         let baseDir = "/tmp/owo-rec-wake-\(UUID().uuidString.prefix(8))"
         let sockPath = "\(baseDir)/owod.sock"
         try FileManager.default.createDirectory(atPath: baseDir, withIntermediateDirectories: true)
         XCTAssertEqual(Darwin.chmod(baseDir, 0o700), 0)
         defer { try? FileManager.default.removeItem(atPath: baseDir) }
 
-        let dirFired = expectation(description: "SocketDirWatcher observed initial directory change")
-        let recreatedDirFired = expectation(description: "SocketDirWatcher survived directory delete + recreate at same path")
+        let dirFired = expectation(description: "SocketDirectoryWatcher observed initial directory change")
+        let recreatedDirFired = expectation(description: "SocketDirectoryWatcher survived directory delete + recreate at same path")
         final class EventCounter: @unchecked Sendable {
             private let lock = NSLock()
             private var stage = 0
@@ -945,7 +947,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             }
         }
         let counter = EventCounter()
-        let watcher = SocketDirWatcher(socketPath: sockPath) {
+        let watcher = SocketDirectoryWatcher(socketPath: sockPath) {
             counter.record(
                 onFirst: { dirFired.fulfill() },
                 onAfterRecreate: { recreatedDirFired.fulfill() }
@@ -1532,7 +1534,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             inputMonitoringStatus: .granted,
             automationStatus: .notDetermined
         )
-        let healthyReport = healthySnap.authPermReportArguments()
+        let healthyReport = AuthPermReport.arguments(
+            bundleId: MacroPermissionId.canonicalBundleId,
+            snapshot: healthySnap
+        )
         XCTAssertEqual(
             healthyReport["permissions"],
             .array([
@@ -1545,7 +1550,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             inputMonitoringStatus: .granted,
             automationStatus: .denied
         )
-        XCTAssertEqual(deniedAutoSnap.authPermReportArguments()["permissions"]?.arrayValue?.count, 3)
+        XCTAssertEqual(
+            AuthPermReport.arguments(
+                bundleId: MacroPermissionId.canonicalBundleId,
+                snapshot: deniedAutoSnap
+            )["permissions"]?.arrayValue?.count,
+            3
+        )
 
         final class CheckedBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -1639,8 +1650,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
     @MainActor
     func testOneClickRelaunchInStudioBannerKeypadRowAndTier5ControlPlane() async throws {
-        // 1. Pure command planner uses positional args (zero shell injection), bounded wait, and forwards CLI args.
-        let appCmd = MacrosRelauncher.planCommand(
+        // 1. Pure command planner uses positional args (zero shell injection), bounded wait, non-focus-stealing `-g`, and forwards CLI args.
+        let appCmd = ProcessRelauncher.planCommand(
             currentPid: 4242,
             bundlePath: "/Applications/OwO Macros's \"Test\".app",
             executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
@@ -1652,13 +1663,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(appCmd.arguments[4], "/Applications/OwO Macros's \"Test\".app")
         XCTAssertEqual(Array(appCmd.arguments.dropFirst(5)), ["--socket", "/tmp/custom.sock"])
         XCTAssertTrue(appCmd.arguments[1].contains("-lt 100"), "wait loop must be bounded")
-        XCTAssertTrue(appCmd.arguments[1].contains("/usr/bin/open"), "must use full /usr/bin/open path")
+        XCTAssertTrue(appCmd.arguments[1].contains("/usr/bin/open -g"), "must use non-focus-stealing /usr/bin/open -g")
         XCTAssertFalse(appCmd.arguments[1].contains("4242"), "pid must be passed positionally, not interpolated")
         XCTAssertFalse(appCmd.arguments[1].contains("Test"), "bundle path must be passed positionally, not interpolated")
 
-        var spawnedCmd: MacrosRelauncher.LaunchCommand?
+        var spawnedCmd: ProcessRelauncher.LaunchCommand?
         var shutdownCalled = false
-        let ok = MacrosRelauncher.relaunchCurrentProcess(
+        let ok = ProcessRelauncher.relaunchCurrentProcess(
+            serviceLabel: MacroPermissionId.canonicalBundleId,
             currentPid: 99,
             bundlePath: "/Applications/OwO Macros.app",
             executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
@@ -1674,7 +1686,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         // Under launchd KeepAlive supervision (dev.owo.macrosd), skip spawning `open` and exit cleanly for respawn.
         var launchdSpawned = false
         var launchdShutdown = false
-        let launchdOk = MacrosRelauncher.relaunchCurrentProcess(
+        let launchdOk = ProcessRelauncher.relaunchCurrentProcess(
+            serviceLabel: MacroPermissionId.canonicalBundleId,
             currentPid: 99,
             bundlePath: "/Applications/OwO Macros.app",
             executablePath: "/Applications/OwO Macros.app/Contents/MacOS/owo-macrosd",
@@ -1926,5 +1939,245 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         let secondEntries = try XCTUnwrap(reports[1]["permissions"]?.arrayValue)
         XCTAssertEqual(secondEntries[0], .object(["permission": .string("accessibility"), "status": .string("granted")]))
+    }
+
+    // MARK: - 8. Issue #48: Single-Instance InstanceLock Guard & Coordinated Shutdown
+
+    func testOwoMacrosdSingleInstanceFlockGuardExitsCleanlyOnContention() throws {
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/owo-macros-lock-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let env: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "OWO_HOME": tmpRoot.path,
+            "HOME": tmpRoot.path,
+        ]
+        let lockURL = InstanceLock.defaultLockURL(
+            serviceId: MacroDispatcher.canonicalServiceId,
+            environment: env
+        )
+
+        let bundleDirBin = Bundle(for: type(of: self)).bundleURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("owo-macrosd")
+        let debugBin = Self.packageRepoRoot.appendingPathComponent(".build/debug/owo-macrosd")
+        let binURL = FileManager.default.isExecutableFile(atPath: bundleDirBin.path) ? bundleDirBin : debugBin
+        guard FileManager.default.isExecutableFile(atPath: binURL.path) else {
+            return XCTFail("Expected compiled owo-macrosd binary at \(binURL.path)")
+        }
+
+        // Hold the isolated temp lock to simulate an active owo-macrosd instance (never touches live ~/.owo).
+        let heldLock = try InstanceLock.acquire(at: lockURL, pid: 42424)
+        defer { heldLock.release() }
+
+        let runDir = tmpRoot.appendingPathComponent("run", isDirectory: true)
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        XCTAssertEqual(Darwin.chmod(runDir.path, mode_t(0o700)), 0)
+        let sockPath = runDir.appendingPathComponent("unused-owod.sock").path
+
+        // 1. Both --headless and --window exit cleanly (status 0 for launchd KeepAlive) with redacted ALREADY_RUNNING JSON.
+        for modeFlag in ["--headless", "--window"] {
+            let (rc, output) = try Self.runSubprocess(
+                executable: binURL.path,
+                args: [modeFlag, "--socket", sockPath],
+                env: env
+            )
+            XCTAssertEqual(rc, 0, "Duplicate \(modeFlag) owo-macrosd must exit 0 cleanly when lock is held; output=\(output)")
+            XCTAssertFalse(output.contains(tmpRoot.path), "stderr JSON must redact $HOME paths: \(output)")
+            let payload = try XCTUnwrap(
+                try JSONDecoder().decode([String: JSONValue].self, from: Data(output.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+            )
+            XCTAssertEqual(payload["ok"], .bool(false))
+            XCTAssertEqual(payload["code"], .string("ALREADY_RUNNING"))
+            XCTAssertEqual(payload["event"], .string("instance_lock_held"))
+            XCTAssertEqual(payload["pid"], .int(42424))
+            XCTAssertEqual(payload["lock_path"], .string("~/products/macros/macros.lock"))
+        }
+
+        // 2. Diagnostic, self-check, and one-shot --once invocations must NOT contend on the daemon InstanceLock.
+        let (selfCheckRc, selfCheckOut) = try Self.runSubprocess(
+            executable: binURL.path,
+            args: ["--self-check"],
+            env: env
+        )
+        XCTAssertEqual(selfCheckRc, 0, selfCheckOut)
+
+        let (doctorRc, doctorOut) = try Self.runSubprocess(
+            executable: binURL.path,
+            args: ["--doctor"],
+            env: env
+        )
+        XCTAssertEqual(doctorRc, 0, doctorOut)
+
+        let onceSockPath = runDir.appendingPathComponent("once-owod.sock").path
+        let onceListener = try UnixSocketListener.bind(path: onceSockPath)
+        defer { onceListener.close() }
+        let onceServerDone = expectation(description: "mock owod handled --once while daemon lock held")
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let conn = try? onceListener.acceptVerified(timeoutMs: 3_000) {
+                defer { conn.close() }
+                try? Self.performMockOwodHandshake(conn, clientId: "cli_once", expectConfigGet: false)
+            }
+            onceServerDone.fulfill()
+        }
+        let (onceRc, onceOut) = try Self.runSubprocess(
+            executable: binURL.path,
+            args: ["--headless", "--once", "--socket", onceSockPath],
+            env: env
+        )
+        wait(for: [onceServerDone], timeout: 4.0)
+        XCTAssertEqual(onceRc, 0, onceOut)
+        XCTAssertTrue(onceOut.contains("\"registered\":true"), onceOut)
+
+        // 3. Release our lock and verify a live owo-macrosd acquires it, writes its PID, and blocks duplicates.
+        heldLock.release()
+
+        let proc = Process()
+        proc.executableURL = binURL
+        proc.arguments = ["--headless", "--socket", sockPath]
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        defer {
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
+        }
+
+        let expectedPid = proc.processIdentifier
+        let deadline = Date().addingTimeInterval(3.0)
+        var pidWritten = false
+        while Date() < deadline {
+            if let text = try? String(contentsOf: lockURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                text == String(expectedPid)
+            {
+                pidWritten = true
+                break
+            }
+            usleep(25_000)
+        }
+        XCTAssertTrue(pidWritten, "Running owo-macrosd must write its PID \(expectedPid) to \(lockURL.path)")
+
+        XCTAssertThrowsError(try InstanceLock.acquire(at: lockURL, pid: 99999)) { err in
+            guard case InstanceLockError.alreadyRunning(let holderPid, _) = err else {
+                XCTFail("Expected InstanceLockError.alreadyRunning, got \(err)")
+                return
+            }
+            XCTAssertEqual(holderPid, expectedPid)
+        }
+
+        let (dupRc, dupOut) = try Self.runSubprocess(
+            executable: binURL.path,
+            args: ["--headless", "--socket", sockPath],
+            env: env
+        )
+        XCTAssertEqual(dupRc, 0, dupOut)
+        XCTAssertTrue(dupOut.contains("\"code\":\"ALREADY_RUNNING\""), dupOut)
+        XCTAssertTrue(dupOut.contains("\"pid\":\(expectedPid)"), dupOut)
+
+        proc.terminate()
+        proc.waitUntilExit()
+
+        // After graceful termination, the lock must be immediately re-acquirable.
+        let reacquired = try InstanceLock.acquire(at: lockURL, pid: 77777)
+        reacquired.release()
+
+        // 4. Security failure (symlink at lockfile) must fail closed with non-zero exit code 1.
+        let symlinkRoot = tmpRoot.appendingPathComponent("sym-owo", isDirectory: true)
+        let symParent = symlinkRoot.appendingPathComponent("products/macros", isDirectory: true)
+        try FileManager.default.createDirectory(at: symParent, withIntermediateDirectories: true)
+        XCTAssertEqual(Darwin.chmod(symParent.path, mode_t(0o700)), 0)
+        let decoy = symParent.appendingPathComponent("decoy.lock")
+        try Data().write(to: decoy)
+        try FileManager.default.createSymbolicLink(
+            at: symParent.appendingPathComponent("macros.lock"),
+            withDestinationURL: decoy
+        )
+        var symEnv = env
+        symEnv["OWO_HOME"] = symlinkRoot.path
+        let (symRc, symOut) = try Self.runSubprocess(
+            executable: binURL.path,
+            args: ["--headless", "--socket", sockPath],
+            env: symEnv
+        )
+        XCTAssertEqual(symRc, 1, "Symlink lockfile must fail closed with exit 1: \(symOut)")
+        XCTAssertTrue(symOut.contains("\"event\":\"instance_lock_error\""), symOut)
+    }
+
+    func testCoordinatedShutdownWithSimultaneousSocketEOFExitsCleanlyWithoutTransportError() throws {
+        let baseDir = "/tmp/owo-shut-eof-\(UUID().uuidString.prefix(8))"
+        let sockPath = "\(baseDir)/owod.sock"
+        defer { try? FileManager.default.removeItem(atPath: baseDir) }
+
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        final class Control: @unchecked Sendable {
+            private let lock = NSLock()
+            var keepRunning = true
+            var errors: [String] = []
+            func stop() { lock.lock(); keepRunning = false; lock.unlock() }
+            func shouldRun() -> Bool { lock.lock(); defer { lock.unlock() }; return keepRunning }
+            func recordErr(_ ev: String) { lock.lock(); errors.append(ev); lock.unlock() }
+            func allErrors() -> [String] { lock.lock(); defer { lock.unlock() }; return errors }
+        }
+        let control = Control()
+        let bridge = MacroDaemonRuntimeBridge()
+        let connectedExp = expectation(description: "connected")
+        let enteredIdlePoll = expectation(description: "blocked in poll(-1)")
+        enteredIdlePoll.assertForOverFulfill = false
+        let releaseServer = DispatchSemaphore(value: 0)
+        let serverDone = expectation(description: "server closed socket")
+
+        bridge.onConnectionChanged = { connected in
+            if connected { connectedExp.fulfill() }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let conn = try? listener.acceptVerified(timeoutMs: 3_000) {
+                try? Self.performMockOwodHandshake(conn, clientId: "cli_shut", expectConfigGet: false)
+                _ = releaseServer.wait(timeout: .now() + .seconds(3))
+                conn.close()
+            }
+            serverDone.fulfill()
+        }
+
+        let runnerDone = expectation(description: "runner exited cleanly")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let code = MacroDaemonRunner.run(
+                socketPath: sockPath,
+                once: false,
+                hotkeySource: MutableMockHotkeySource(axTrusted: true),
+                standaloneFallback: true,
+                reconnectOnDisconnect: true,
+                distributedNotificationCenter: NotificationCenter(),
+                appNotificationCenter: NotificationCenter(),
+                wakeNotificationCenter: NotificationCenter(),
+                runtimeBridge: bridge,
+                shouldContinue: { control.shouldRun() },
+                onError: { ev, _, _ in control.recordErr(ev) },
+                onPollWait: { timeoutMs in
+                    if timeoutMs == -1 { enteredIdlePoll.fulfill() }
+                }
+            )
+            XCTAssertEqual(code, 0)
+            runnerDone.fulfill()
+        }
+
+        wait(for: [connectedExp, enteredIdlePoll], timeout: 4.0)
+        // Trigger shutdown + wakePipe + socket EOF simultaneously.
+        control.stop()
+        releaseServer.signal()
+        bridge.requestWake()
+
+        wait(for: [serverDone, runnerDone], timeout: 3.0)
+        XCTAssertFalse(
+            control.allErrors().contains("transport_closed"),
+            "Coordinated shutdown racing socket EOF must not log spurious transport_closed; errors=\(control.allErrors())"
+        )
     }
 }

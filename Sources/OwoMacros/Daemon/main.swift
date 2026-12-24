@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoMacros
 import OwoMacrosUI
 
@@ -29,6 +30,13 @@ private func redactHomePath(_ path: String) -> String {
         return "~" + path.dropFirst(home.count)
     }
     return path
+}
+
+private func redactHomePaths(in text: String) -> String {
+    if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty {
+        return text.replacingOccurrences(of: home, with: "~")
+    }
+    return text
 }
 
 /// Expands `${OWO_HOME}` and leading `~` in CLI socket arguments (since `launchd` does not shell-expand).
@@ -130,17 +138,59 @@ private func runSelfCheck() -> Int32 {
     }
 }
 
+private enum DaemonLockAttempt {
+    case acquired(InstanceLock)
+    case alreadyRunning
+    case failed
+}
+
+/// Acquires the single-instance POSIX `flock` guard at `~/.owo/products/macros/macros.lock`
+/// (or `$OWO_HOME/products/macros/macros.lock`). Emits redacted structured JSON to stderr when
+/// contended (`.alreadyRunning`, clean exit `0` for `launchd` `KeepAlive` compatibility) or on I/O/security failure (`.failed`, exit `1`).
+private func acquireDaemonInstanceLock() -> DaemonLockAttempt {
+    let lockURL = InstanceLock.defaultLockURL(serviceId: MacroDispatcher.canonicalServiceId)
+    do {
+        return .acquired(try InstanceLock.acquire(at: lockURL))
+    } catch {
+        var code = ErrorCode.unavailable.rawValue
+        var event = "instance_lock_error"
+        var path = lockURL.path
+        var pid: Int32?
+        var attempt = DaemonLockAttempt.failed
+
+        switch error {
+        case InstanceLockError.alreadyRunning(let holderPid, let lockPath):
+            code = "ALREADY_RUNNING"
+            event = "instance_lock_held"
+            path = lockPath
+            pid = holderPid
+            attempt = .alreadyRunning
+        case let err as OwoCtlError:
+            code = err.errorCode.rawValue
+        default:
+            break
+        }
+
+        var payload: [String: JSONValue] = [
+            "ok": .bool(false),
+            "code": .string(code),
+            "event": .string(event),
+            "lock_path": .string(redactHomePath(path)),
+            "error": .string(redactHomePaths(in: "\(error)")),
+        ]
+        if let pid {
+            payload["pid"] = .int(Int64(pid))
+        }
+        printJSON(payload, toStderr: true)
+        return attempt
+    }
+}
+
 /// Runs the live `owo-macrosd` daemon in headless mode (no AppKit/WindowServer initialization).
 private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
+    let resolvedPath: String
     do {
-        let resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
-        return MacroDaemonRunner.run(
-            socketPath: resolvedPath,
-            once: once,
-            hidSource: once ? nil : IOHIDManagerKeypadSource(),
-            vault: MacroVault(),
-            standaloneFallback: !once
-        )
+        resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
     } catch let err as OwoCtlError {
         printJSON([
             "ok": .bool(false),
@@ -156,6 +206,29 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
         ], toStderr: true)
         return 1
     }
+
+    let instanceLock: InstanceLock?
+    if once {
+        instanceLock = nil
+    } else {
+        switch acquireDaemonInstanceLock() {
+        case .acquired(let lock):
+            instanceLock = lock
+        case .alreadyRunning:
+            return 0
+        case .failed:
+            return 1
+        }
+    }
+    defer { instanceLock?.release() }
+
+    return MacroDaemonRunner.run(
+        socketPath: resolvedPath,
+        once: once,
+        hidSource: once ? nil : IOHIDManagerKeypadSource(),
+        vault: MacroVault(),
+        standaloneFallback: !once
+    )
 }
 
 private final class ShutdownFlag: @unchecked Sendable {
@@ -375,6 +448,17 @@ private func runWindowMode(socketArg: String?) -> Int32 {
         return 1
     }
 
+    let instanceLock: InstanceLock
+    switch acquireDaemonInstanceLock() {
+    case .acquired(let lock):
+        instanceLock = lock
+    case .alreadyRunning:
+        return 0
+    case .failed:
+        return 1
+    }
+    defer { instanceLock.release() }
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     app.applicationIconImage = MacrosAppIcon.resolveApplicationIcon()
@@ -501,7 +585,9 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                 case .alreadyClaimed:
                     return true
                 case .claimed:
-                    let scheduled = MacrosRelauncher.relaunchCurrentProcess {
+                    let scheduled = ProcessRelauncher.relaunchCurrentProcess(
+                        serviceLabel: MacroPermissionId.canonicalBundleId
+                    ) {
                         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
                             session.stopApp()
                         }

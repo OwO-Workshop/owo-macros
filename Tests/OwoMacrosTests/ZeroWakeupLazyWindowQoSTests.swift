@@ -100,45 +100,7 @@ private final class QoSObservingHotkeySource: GlobalHotkeySource, @unchecked Sen
 }
 
 final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
-    // MARK: - 1. WakePipe
-
-    func testWakePipeWakesBlockingPollImmediatelyAndCoalescesSignals() throws {
-        let pipe = try WakePipe()
-        defer { pipe.close() }
-
-        let woke = expectation(description: "poll(-1) woke immediately on WakePipe.signal()")
-        let startNs = DispatchTime.now().uptimeNanoseconds
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            var pfd = pollfd(fd: pipe.readFileDescriptor, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, -1)
-            XCTAssertEqual(rc, 1)
-            XCTAssertNotEqual(pfd.revents & Int16(POLLIN), 0)
-            woke.fulfill()
-        }
-
-        usleep(30_000)
-        // Coalesce many signals without blocking.
-        for _ in 0..<64 {
-            pipe.signal()
-        }
-        wait(for: [woke], timeout: 1.0)
-        let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000
-        XCTAssertLessThan(elapsedMs, 500)
-
-        pipe.drain()
-        // After draining, immediate 0ms poll must report nothing readable.
-        var check = pollfd(fd: pipe.readFileDescriptor, events: Int16(POLLIN), revents: 0)
-        XCTAssertEqual(Darwin.poll(&check, 1, 0), 0)
-
-        // Closing twice and signaling after close must be safe no-ops.
-        pipe.close()
-        pipe.close()
-        pipe.signal()
-        pipe.drain()
-    }
-
-    // MARK: - 2. MacroDispatcher.nextDeadlineMs(nowMs:) across all 4 sources
+    // MARK: - 1. MacroDispatcher.nextDeadlineMs(nowMs:) across all 4 sources
 
     func testNextDeadlineMsAcrossGestureCaptureLayerAndPermissionRetry() throws {
         let clock = ManualClock(initialMs: 1_000)

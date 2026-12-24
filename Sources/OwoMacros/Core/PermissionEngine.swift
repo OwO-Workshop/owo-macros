@@ -1,10 +1,11 @@
 import ApplicationServices
-import Darwin
 import Foundation
-import OwoCtlSwift
+import OwoKit
 
 /// Canonical macOS TCC permission identifiers managed by `OwO Macros`.
 public enum MacroPermissionId: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
+    public static let canonicalBundleId = "dev.owo.macrosd"
+
     case accessibility
     case inputMonitoring = "input_monitoring"
     case automation
@@ -151,11 +152,7 @@ public enum AppleEventsPreflight {
 }
 
 /// Normalized TCC access status matching OwO v2 `StateTable` `permissions` schema v1.
-public enum MacroPermissionStatus: String, Codable, Sendable, Equatable, Hashable {
-    case granted
-    case denied
-    case notDetermined = "not_determined"
-}
+public typealias MacroPermissionStatus = PermissionStatusV1
 
 /// Supported request modes for `macros.request_permission`.
 public enum MacroPermissionRequestMode: String, Codable, Sendable, Equatable, Hashable {
@@ -166,161 +163,14 @@ public enum MacroPermissionRequestMode: String, Codable, Sendable, Equatable, Ha
 }
 
 /// Single permission entry inside `StateTable` key `"permissions"` (`schema_version: 1`).
-public struct MacroPermissionItem: Codable, Sendable, Equatable, Hashable {
-    public let id: String
-    public let label: String
-    public let required: Bool
-    public let status: MacroPermissionStatus
-    public let canPrompt: Bool
-    public let settingsUrl: String
-    public let requiresRestart: Bool
-    public let watching: Bool
-    public let affects: [String]
-    public let checkedAtUnixMs: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case label
-        case required
-        case status
-        case canPrompt = "can_prompt"
-        case settingsUrl = "settings_url"
-        case requiresRestart = "requires_restart"
-        case watching
-        case affects
-        case checkedAtUnixMs = "checked_at_unix_ms"
-    }
-
-    public init(
-        id: String,
-        label: String,
-        required: Bool,
-        status: MacroPermissionStatus,
-        canPrompt: Bool,
-        settingsUrl: String,
-        requiresRestart: Bool,
-        watching: Bool,
-        affects: [String],
-        checkedAtUnixMs: UInt64
-    ) {
-        self.id = id
-        self.label = label
-        self.required = required
-        self.status = status
-        self.canPrompt = canPrompt
-        self.settingsUrl = settingsUrl
-        self.requiresRestart = requiresRestart
-        self.watching = watching
-        self.affects = affects
-        self.checkedAtUnixMs = checkedAtUnixMs
-    }
-
-    /// Structural equality ignoring volatile `checkedAtUnixMs` so unchanged snapshots do not spam `state.publish`.
-    public func isEquivalentIgnoringTimestamp(to other: MacroPermissionItem) -> Bool {
-        id == other.id
-            && label == other.label
-            && required == other.required
-            && status == other.status
-            && canPrompt == other.canPrompt
-            && settingsUrl == other.settingsUrl
-            && requiresRestart == other.requiresRestart
-            && watching == other.watching
-            && affects == other.affects
-    }
-}
+public typealias MacroPermissionItem = PermissionItemV1
 
 /// Unified `StateTable` `"permissions"` payload (`schema_version: 1`) for `service_id: "macros"`.
-public struct MacroPermissionsSnapshot: Codable, Sendable, Equatable {
-    public static let stateKey = "permissions"
-    public static let currentSchemaVersion = 1
-    public static let canonicalBundleId = "dev.owo.macrosd"
+public typealias MacroPermissionsSnapshot = PermissionsSnapshotV1
 
-    public let schemaVersion: Int
-    public let serviceId: String
-    public let guiCapable: Bool
-    public let items: [MacroPermissionItem]
-
-    enum CodingKeys: String, CodingKey {
-        case schemaVersion = "schema_version"
-        case serviceId = "service_id"
-        case guiCapable = "gui_capable"
-        case items
-    }
-
-    public init(
-        schemaVersion: Int = MacroPermissionsSnapshot.currentSchemaVersion,
-        serviceId: String = MacroDispatcher.canonicalServiceId,
-        guiCapable: Bool,
-        items: [MacroPermissionItem]
-    ) {
-        self.schemaVersion = schemaVersion
-        self.serviceId = serviceId
-        self.guiCapable = guiCapable
-        self.items = items
-    }
-
-    public func item(for id: MacroPermissionId) -> MacroPermissionItem? {
-        items.first { $0.id == id.rawValue }
-    }
-
-    public var missingItems: [MacroPermissionItem] {
-        items.filter { $0.requiresRestart || ($0.required && $0.status != .granted) }
-    }
-
-    public var summaryState: SummaryState {
-        let needsAttention = items.contains { item in
-            item.requiresRestart || (item.required && item.status != .granted)
-        }
-        return needsAttention ? .alert : .idle
-    }
-
-    public func isEquivalentIgnoringTimestamps(to other: MacroPermissionsSnapshot) -> Bool {
-        guard schemaVersion == other.schemaVersion,
-            serviceId == other.serviceId,
-            guiCapable == other.guiCapable,
-            items.count == other.items.count
-        else {
-            return false
-        }
-        return zip(items, other.items).allSatisfy { $0.isEquivalentIgnoringTimestamp(to: $1) }
-    }
-
-    /// Filtered `(permission, status)` pairs sent to `owo-authd` via `auth.perm_report`.
-    /// Omits reserved `code_signing` and optional (`!required`) `.notDetermined` entries so healthy
-    /// Macs without AppleScript usage do not pin `auth:permissions.local` to `SummaryState::Alert`.
-    private func authReportPairs() -> [(id: String, status: MacroPermissionStatus)] {
-        items.compactMap { item in
-            guard item.id != "code_signing" else { return nil }
-            if !item.required && item.status == .notDetermined {
-                return nil
-            }
-            return (item.id, item.status)
-        }
-    }
-
-    /// Compares only the `(id, status)` pairs reported to `owo-authd` via `auth.perm_report`.
-    public func isAuthReportEquivalent(to other: MacroPermissionsSnapshot) -> Bool {
-        let lhs = authReportPairs()
-        let rhs = other.authReportPairs()
-        guard lhs.count == rhs.count else { return false }
-        return zip(lhs, rhs).allSatisfy { $0.id == $1.id && $0.status == $1.status }
-    }
-
-    /// Encodes the exact `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
-    /// `{"bundle_id": "dev.owo.macrosd", "permissions": [{"permission": "...", "status": "..."}]}`.
-    public func authPermReportArguments(
-        bundleId: String = MacroPermissionsSnapshot.canonicalBundleId
-    ) -> [String: JSONValue] {
-        let entries: [JSONValue] = authReportPairs().map { pair in
-            .object([
-                "permission": .string(pair.id),
-                "status": .string(pair.status.rawValue),
-            ])
-        }
-        return [
-            "bundle_id": .string(bundleId),
-            "permissions": .array(entries),
-        ]
+extension PermissionsSnapshotV1 {
+    public func item(for id: MacroPermissionId) -> PermissionItemV1? {
+        item(id: id.rawValue)
     }
 
     public static func make(
@@ -788,116 +638,5 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
             return false
         }
         return true
-    }
-}
-
-/// Plans and executes a clean, injection-free process relaunch for `OwO Macros.app`
-/// (required on macOS 15 when `IOHIDManagerOpen` caches an earlier Input Monitoring denial).
-public enum MacrosRelauncher {
-    public struct LaunchCommand: Sendable, Equatable {
-        public let executablePath: String
-        public let arguments: [String]
-    }
-
-    /// Returns `true` when running as a `launchd` `KeepAlive` job (`dev.owo.macrosd`), where
-    /// exiting cleanly lets `launchd` respawn with the original `--socket` args without racing `open`.
-    public static func isLaunchdSupervised(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
-        if environment["LAUNCH_JOB_LABEL"] == MacroPermissionsSnapshot.canonicalBundleId {
-            return true
-        }
-        return environment["XPC_SERVICE_NAME"] == MacroPermissionsSnapshot.canonicalBundleId
-    }
-
-    /// Builds a bounded `/bin/sh -c` command that waits up to 10 s for `currentPid` to exit and
-    /// reopens the exact `.app` bundle (forwarding non-`-psn_*` args) or re-execs the raw CLI binary
-    /// using strictly positional arguments (zero shell interpolation).
-    public static func planCommand(
-        currentPid: Int32,
-        bundlePath: String?,
-        executablePath: String,
-        processArguments: [String]
-    ) -> LaunchCommand {
-        let filteredArgs = processArguments.filter { !$0.hasPrefix("-psn_") }
-        if let bundlePath, bundlePath.hasSuffix(".app") {
-            if filteredArgs.isEmpty {
-                return LaunchCommand(
-                    executablePath: "/bin/sh",
-                    arguments: [
-                        "-c",
-                        "pid=\"$1\"; app=\"$2\"; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; /usr/bin/open -- \"$app\"",
-                        "_",
-                        String(currentPid),
-                        bundlePath,
-                    ]
-                )
-            }
-            return LaunchCommand(
-                executablePath: "/bin/sh",
-                arguments: [
-                    "-c",
-                    "pid=\"$1\"; app=\"$2\"; shift 2; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; /usr/bin/open \"$app\" --args \"$@\"",
-                    "_",
-                    String(currentPid),
-                    bundlePath,
-                ] + filteredArgs
-            )
-        }
-        return LaunchCommand(
-            executablePath: "/bin/sh",
-            arguments: [
-                "-c",
-                "pid=\"$1\"; shift; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; kill -0 \"$pid\" 2>/dev/null && exit 0; exec \"$@\"",
-                "_",
-                String(currentPid),
-                executablePath,
-            ] + filteredArgs
-        )
-    }
-
-    /// Spawns the detached relaunch helper (skipped when `launchd` `KeepAlive` already supervises
-    /// respawn) and calls `initiateShutdown` to exit the current process cleanly.
-    public static func relaunchCurrentProcess(
-        currentPid: Int32 = Darwin.getpid(),
-        bundlePath: String? = Bundle.main.bundlePath,
-        executablePath: String = CommandLine.arguments.first ?? "",
-        processArguments: [String] = Array(CommandLine.arguments.dropFirst()),
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        spawn: (LaunchCommand) throws -> Void = defaultSpawn,
-        initiateShutdown: () -> Void
-    ) -> Bool {
-        guard currentPid > 0 else { return false }
-        if isLaunchdSupervised(environment: environment) {
-            initiateShutdown()
-            return true
-        }
-        let normalizedBundle = bundlePath.flatMap { $0.hasSuffix(".app") ? $0 : nil }
-        if normalizedBundle == nil && executablePath.isEmpty {
-            return false
-        }
-        let command = planCommand(
-            currentPid: currentPid,
-            bundlePath: normalizedBundle,
-            executablePath: executablePath,
-            processArguments: processArguments
-        )
-        do {
-            try spawn(command)
-        } catch {
-            return false
-        }
-        initiateShutdown()
-        return true
-    }
-
-    public static func defaultSpawn(_ command: LaunchCommand) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command.executablePath)
-        process.arguments = command.arguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
     }
 }
