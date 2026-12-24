@@ -117,7 +117,6 @@ public final class MacrosStudioViewModel {
 
     public let dispatcher: MacroDispatcher
     public let vault: MacroVault
-    public let funModeEnabled: Bool
 
     public private(set) var selectedTab: MacrosPanelTab = .macros
     public private(set) var isPinned: Bool = false
@@ -168,7 +167,6 @@ public final class MacrosStudioViewModel {
         initialConfig: MacroLKGConfig = .default,
         isSyncedToOwod: Bool = false,
         controlCall: @escaping ControlCall = { try await callMacrosControl($0) },
-        funModeEnabled: Bool = true,
         copyToClipboard: @escaping @MainActor (String) -> Bool = MacrosStudioViewModel.defaultCopyToClipboard,
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> MacroLKGConfig = { key, val in
             try MacroLKGConfig.default.updating(key: key, value: val, markStandaloneDirty: true)
@@ -178,9 +176,8 @@ public final class MacrosStudioViewModel {
     ) {
         self.dispatcher = dispatcher
         self.vault = vault
-        self.funModeEnabled = funModeEnabled
         self.config = initialConfig
-        self.theme = MacrosBiomePalette.resolve(from: initialConfig, funModeEnabled: funModeEnabled)
+        self.theme = MacrosBiomePalette.resolve(from: initialConfig)
         self.isSyncedToOwod = isSyncedToOwod
         self.controlCall = controlCall
         self.isPaused = dispatcher.isPaused
@@ -345,24 +342,17 @@ public final class MacrosStudioViewModel {
 
     public func applyConfig(_ updated: MacroLKGConfig) {
         config = updated
-        theme = MacrosBiomePalette.resolve(from: updated, funModeEnabled: funModeEnabled)
+        theme = MacrosBiomePalette.resolve(from: updated)
         onDidChange?()
     }
 
-    /// Directly switches the active appearance mode / boring palette / fun biome (e.g. live `owo.theme.changed`).
-    public func applyTheme(mode: String?, palette: String? = nil, biome: String? = nil) {
-        let updated = config.withDisplayTheme(
-            mode: mode,
-            biome: biome,
-            palette: palette
-        )
+    /// Directly switches the active `display.biome` pack (e.g. live `owo.theme.changed`).
+    public func applyTheme(biome: String?) {
+        let trimmed = biome?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBiome = (trimmed?.isEmpty == false ? trimmed : nil) ?? MacroLKGConfig.defaultDisplayBiome
+        let updated = config.withDisplayTheme(biome: targetBiome)
         config = updated
-        theme = MacrosBiomePalette.resolve(
-            mode: mode ?? updated.displayMode,
-            palette: palette ?? updated.displayPalette,
-            biome: biome ?? updated.displayBiome,
-            funModeEnabled: funModeEnabled
-        )
+        theme = MacrosBiomePalette.resolve(from: updated)
         onDidChange?()
     }
 
@@ -1257,15 +1247,15 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     }
 
     /// Programmatically applies a live theme transition to the open Studio window.
-    public func applyTheme(mode: String?, palette: String? = nil, biome: String? = nil) {
-        viewModel.applyTheme(mode: mode, palette: palette, biome: biome)
+    public func applyTheme(biome: String?) {
+        viewModel.applyTheme(biome: biome)
     }
 
     // MARK: - Rendering
 
     private func renderAll(forceRebuild: Bool = false) {
         let theme = viewModel.theme
-        let isFun = theme.isFun
+        let pixelChrome = theme.usesPixelChrome
         let borderW = CGFloat(theme.borderPx)
         let controlRadius = theme.controlCornerRadius
 
@@ -1283,12 +1273,12 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         dividerView.layer?.backgroundColor = theme.border.cgColor
         headerDividerView.layer?.backgroundColor = theme.border.cgColor
 
-        brandTitleLabel.stringValue = isFun ? "OWO MACROS" : "OwO Macros"
-        brandTitleLabel.font = Self.uiFont(size: 14, monospace: isFun, weight: .semibold)
+        brandTitleLabel.stringValue = pixelChrome ? "OWO MACROS" : "OwO Macros"
+        brandTitleLabel.font = Self.uiFont(size: 14, monospace: pixelChrome, weight: .semibold)
         brandTitleLabel.textColor = theme.text.nsColor
 
         syncBadgeLabel.stringValue = viewModel.syncBadgeText
-        syncBadgeLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .medium)
+        syncBadgeLabel.font = Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium)
         syncBadgeLabel.textColor = viewModel.isPaused
             ? theme.warn.nsColor
             : (viewModel.isSyncedToOwod ? theme.ok.nsColor : theme.muted.nsColor)
@@ -1302,7 +1292,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: active ? theme.borderHi.nsColor : .clear,
                 borderWidth: active ? borderW : 0,
                 textColor: active ? theme.text.nsColor : theme.muted.nsColor,
-                font: Self.uiFont(size: 12.5, monospace: isFun, weight: active ? .semibold : .regular),
+                font: Self.uiFont(size: 12.5, monospace: pixelChrome, weight: active ? .semibold : .regular),
                 cornerRadius: controlRadius
             )
         }
@@ -1314,7 +1304,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: viewModel.isRecording ? theme.accent.nsColor : theme.border.nsColor,
             borderWidth: borderW,
             textColor: viewModel.isRecording ? theme.accentInk.nsColor : theme.text.nsColor,
-            font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
+            font: Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .semibold),
             cornerRadius: controlRadius
         )
 
@@ -1325,15 +1315,15 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: viewModel.isPaused ? theme.err.nsColor : theme.border.nsColor,
             borderWidth: borderW,
             textColor: viewModel.isPaused ? theme.err.contrastingInk.nsColor : theme.text.nsColor,
-            font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
+            font: Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .semibold),
             cornerRadius: controlRadius
         )
 
-        headerTitleLabel.stringValue = isFun ? viewModel.selectedTab.title.uppercased() : viewModel.selectedTab.title
-        headerTitleLabel.font = Self.uiFont(size: 13.5, monospace: isFun, weight: .semibold)
+        headerTitleLabel.stringValue = pixelChrome ? viewModel.selectedTab.title.uppercased() : viewModel.selectedTab.title
+        headerTitleLabel.font = Self.uiFont(size: 13.5, monospace: pixelChrome, weight: .semibold)
         headerTitleLabel.textColor = theme.text.nsColor
 
-        headerFeedbackLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
+        headerFeedbackLabel.font = Self.uiFont(size: 11, monospace: pixelChrome, weight: .regular)
         if let err = viewModel.lastErrorMessage {
             headerFeedbackLabel.stringValue = err
             headerFeedbackLabel.textColor = theme.labelInk(theme.err, on: theme.panel).nsColor
@@ -1351,7 +1341,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: viewModel.isPinned ? theme.accent.nsColor : theme.border.nsColor,
             borderWidth: borderW,
             textColor: viewModel.isPinned ? theme.accentInk.nsColor : theme.text.nsColor,
-            font: Self.uiFont(size: 11, monospace: isFun, weight: viewModel.isPinned ? .semibold : .regular),
+            font: Self.uiFont(size: 11, monospace: pixelChrome, weight: viewModel.isPinned ? .semibold : .regular),
             cornerRadius: controlRadius
         )
         Self.styleButton(
@@ -1360,7 +1350,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: theme.border.nsColor,
             borderWidth: borderW,
             textColor: theme.labelInk(theme.muted, on: theme.panel2).nsColor,
-            font: Self.uiFont(size: 13, monospace: isFun, weight: .semibold),
+            font: Self.uiFont(size: 13, monospace: pixelChrome, weight: .semibold),
             cornerRadius: controlRadius
         )
 
@@ -1380,7 +1370,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: (viewModel.draftTrigger != nil) ? theme.ok.nsColor : theme.border.nsColor,
                 borderWidth: borderW,
                 textColor: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? theme.accentInk.nsColor : theme.text.nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium),
                 cornerRadius: controlRadius
             )
         }
@@ -1493,7 +1483,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     ) {
         let paneW = contentHostView.bounds.width
         let paneH = contentHostView.bounds.height
-        let isFun = theme.isFun
+        let pixelChrome = theme.usesPixelChrome
         let borderW = CGFloat(theme.borderPx)
         let radius = theme.controlCornerRadius
 
@@ -1513,7 +1503,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
 
             let dot = NSView(frame: NSRect(x: 10, y: 16, width: 9, height: 9))
             dot.wantsLayer = true
-            dot.layer?.cornerRadius = isFun ? 0 : 4.5
+            dot.layer?.cornerRadius = pixelChrome ? 0 : 4.5
             dot.layer?.backgroundColor = theme.warn.cgColor
             banner.addSubview(dot)
 
@@ -1522,7 +1512,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             let buttonsWidth: CGFloat = showRelaunch ? 154 : (showAllow ? 140 : 80)
             let bannerText = Self.makeLabel(frame: NSRect(x: 24, y: 12, width: max(80, rowW - buttonsWidth - 32), height: 18))
             bannerText.stringValue = viewModel.missingPermissionBannerSummary
-            bannerText.font = Self.uiFont(size: 11, monospace: isFun, weight: .semibold)
+            bannerText.font = Self.uiFont(size: 11, monospace: pixelChrome, weight: .semibold)
             bannerText.textColor = theme.text.nsColor
             bannerText.lineBreakMode = .byTruncatingTail
             banner.addSubview(bannerText)
@@ -1537,7 +1527,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: theme.accent.nsColor,
                     borderWidth: borderW,
                     textColor: theme.accentInk.nsColor,
-                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .semibold),
+                    font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .semibold),
                     cornerRadius: radius
                 )
                 banner.addSubview(relaunchBtn)
@@ -1553,7 +1543,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: theme.accent.nsColor,
                     borderWidth: borderW,
                     textColor: theme.accentInk.nsColor,
-                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .semibold),
+                    font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .semibold),
                     cornerRadius: radius
                 )
                 banner.addSubview(allowBtn)
@@ -1569,7 +1559,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: theme.borderHi.nsColor,
                 borderWidth: borderW,
                 textColor: theme.text.nsColor,
-                font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .medium),
                 cornerRadius: radius
             )
             banner.addSubview(settingsBtn)
@@ -1594,7 +1584,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         if viewModel.bindings.isEmpty {
             let empty = Self.makeLabel(frame: NSRect(x: 16, y: 14, width: rowW, height: 34))
             empty.stringValue = "Add a macro below or restore UwU defaults in Keypad."
-            empty.font = Self.uiFont(size: 12, monospace: isFun, weight: .regular)
+            empty.font = Self.uiFont(size: 12, monospace: pixelChrome, weight: .regular)
             empty.textColor = theme.muted.nsColor
             empty.maximumNumberOfLines = 2
             docView.addSubview(empty)
@@ -1620,7 +1610,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
 
                 let nameLabel = Self.makeLabel(frame: NSRect(x: 28, y: 7, width: 124, height: 18))
                 nameLabel.stringValue = binding.name
-                nameLabel.font = Self.uiFont(size: 12.5, monospace: isFun, weight: .semibold)
+                nameLabel.font = Self.uiFont(size: 12.5, monospace: pixelChrome, weight: .semibold)
                 nameLabel.textColor = binding.enabled ? theme.text.nsColor : theme.labelInk(theme.muted, on: theme.panel2).nsColor
                 nameLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(nameLabel)
@@ -1629,7 +1619,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 let badgePill = FlippedMacrosView(frame: NSRect(x: 156, y: 6, width: 102, height: 19))
                 badgePill.wantsLayer = true
                 badgePill.layer?.backgroundColor = theme.panel2.cgColor
-                badgePill.layer?.cornerRadius = isFun ? 0 : 4
+                badgePill.layer?.cornerRadius = pixelChrome ? 0 : 4
                 badgePill.layer?.borderWidth = 1
                 badgePill.layer?.borderColor = theme.borderHi.cgColor
 
@@ -1644,7 +1634,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
 
                 let actionLabel = Self.makeLabel(frame: NSRect(x: 28, y: 29, width: 230, height: 16))
                 actionLabel.stringValue = MacrosStudioViewModel.actionSummary(for: binding.action)
-                actionLabel.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
+                actionLabel.font = Self.uiFont(size: 11, monospace: pixelChrome, weight: .regular)
                 actionLabel.textColor = theme.labelInk(theme.muted, on: theme.panel2).nsColor
                 actionLabel.lineBreakMode = .byTruncatingTail
                 row.addSubview(actionLabel)
@@ -1659,7 +1649,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: isTargetEditing ? theme.accent.nsColor : theme.border.nsColor,
                     borderWidth: borderW,
                     textColor: isTargetEditing ? theme.accentInk.nsColor : theme.text.nsColor,
-                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .medium),
                     cornerRadius: radius
                 )
                 row.addSubview(editBtn)
@@ -1677,7 +1667,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: isTargetRecording ? theme.accent.nsColor : theme.border.nsColor,
                     borderWidth: borderW,
                     textColor: isTargetRecording ? theme.accentInk.nsColor : theme.text.nsColor,
-                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .medium),
                     cornerRadius: radius
                 )
                 row.addSubview(recBtn)
@@ -1692,7 +1682,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: theme.border.nsColor,
                     borderWidth: borderW,
                     textColor: theme.text.nsColor,
-                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .medium),
                     cornerRadius: radius
                 )
                 row.addSubview(runBtn)
@@ -1707,7 +1697,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: theme.border.nsColor,
                     borderWidth: borderW,
                     textColor: theme.text.nsColor,
-                    font: Self.uiFont(size: 10.5, monospace: isFun, weight: .medium),
+                    font: Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .medium),
                     cornerRadius: radius
                 )
                 row.addSubview(copyBtn)
@@ -1722,7 +1712,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                     border: theme.border.nsColor,
                     borderWidth: borderW,
                     textColor: theme.labelInk(theme.err, on: theme.panel2).nsColor,
-                    font: Self.uiFont(size: 12, monospace: isFun, weight: .bold),
+                    font: Self.uiFont(size: 12, monospace: pixelChrome, weight: .bold),
                     cornerRadius: radius
                 )
                 row.addSubview(delBtn)
@@ -1774,7 +1764,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: (viewModel.draftTrigger != nil) ? theme.ok.nsColor : theme.border.nsColor,
             borderWidth: borderW,
             textColor: (viewModel.isRecording && viewModel.recordingTargetBindingId == nil) ? theme.accentInk.nsColor : theme.text.nsColor,
-            font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+            font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium),
             cornerRadius: radius
         )
 
@@ -1793,7 +1783,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: theme.border.nsColor,
                 borderWidth: borderW,
                 textColor: theme.labelInk(theme.muted, on: theme.panel2).nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium),
                 cornerRadius: radius
             )
             addBox.addSubview(cancelBtn)
@@ -1812,7 +1802,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: theme.accent.nsColor,
             borderWidth: borderW,
             textColor: theme.accentInk.nsColor,
-            font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
+            font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .semibold),
             cornerRadius: radius
         )
 
@@ -1905,7 +1895,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     private func buildKeypadTab(theme: MacrosBiomePalette) {
         let paneW = contentHostView.bounds.width
         let cardW = paneW - 28
-        let isFun = theme.isFun
+        let pixelChrome = theme.usesPixelChrome
         let borderW = CGFloat(theme.borderPx)
         let radius = theme.controlCornerRadius
         var y: CGFloat = 14
@@ -1914,20 +1904,20 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         let deviceCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92), theme: theme)
         let statusDot = NSView(frame: NSRect(x: 12, y: 16, width: 10, height: 10))
         statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = isFun ? 0 : 5
+        statusDot.layer?.cornerRadius = pixelChrome ? 0 : 5
         statusDot.layer?.backgroundColor = (viewModel.isWootingConnected ? theme.ok : theme.muted).cgColor
         deviceCard.addSubview(statusDot)
 
         let title = Self.makeLabel(frame: NSRect(x: 28, y: 12, width: 240, height: 18))
         title.stringValue = "Wooting UwU (VID 0x31E3)"
-        title.font = Self.uiFont(size: 13, monospace: isFun, weight: .semibold)
+        title.font = Self.uiFont(size: 13, monospace: pixelChrome, weight: .semibold)
         title.textColor = theme.text.nsColor
         deviceCard.addSubview(title)
 
         let statusBadge = Self.makeLabel(frame: NSRect(x: cardW - 120, y: 12, width: 108, height: 18))
         statusBadge.alignment = .right
         statusBadge.stringValue = viewModel.isWootingConnected ? "Connected" : "Disconnected"
-        statusBadge.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold)
+        statusBadge.font = Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .semibold)
         statusBadge.textColor = (viewModel.isWootingConnected ? theme.ok : theme.muted).nsColor
         deviceCard.addSubview(statusBadge)
 
@@ -1938,7 +1928,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         } else {
             detail.stringValue = "Connect a Wooting UwU via USB to use keypad bindings."
         }
-        detail.font = Self.uiFont(size: 11, monospace: isFun, weight: .regular)
+        detail.font = Self.uiFont(size: 11, monospace: pixelChrome, weight: .regular)
         detail.textColor = theme.muted.nsColor
         deviceCard.addSubview(detail)
 
@@ -1949,7 +1939,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         )
         seizeCheck.frame = NSRect(x: 12, y: 60, width: cardW - 24, height: 20)
         seizeCheck.state = viewModel.config.seizeWootingUwU ? .on : .off
-        seizeCheck.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
+        seizeCheck.font = Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .regular)
         seizeCheck.contentTintColor = theme.accent.nsColor
         seizeCheck.attributedTitle = NSAttributedString(
             string: seizeCheck.title, attributes: [.foregroundColor: theme.text.nsColor]
@@ -1963,7 +1953,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         let presetCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 52), theme: theme)
         let presetLabel = Self.makeLabel(frame: NSRect(x: 12, y: 17, width: cardW - 210, height: 18))
         presetLabel.stringValue = "Speak · Tab · Enter"
-        presetLabel.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .regular)
+        presetLabel.font = Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .regular)
         presetLabel.textColor = theme.text.nsColor
         presetCard.addSubview(presetLabel)
 
@@ -1979,7 +1969,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: theme.borderHi.nsColor,
             borderWidth: borderW,
             textColor: theme.text.nsColor,
-            font: Self.uiFont(size: 11.5, monospace: isFun, weight: .semibold),
+            font: Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .semibold),
             cornerRadius: radius
         )
         presetCard.addSubview(resetBtn)
@@ -2021,7 +2011,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         let liveCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 54), theme: theme)
         let liveTitle = Self.makeLabel(frame: NSRect(x: 12, y: 8, width: 160, height: 15))
         liveTitle.stringValue = "LAST KEY EVENT"
-        liveTitle.font = Self.uiFont(size: 10, monospace: isFun, weight: .semibold)
+        liveTitle.font = Self.uiFont(size: 10, monospace: pixelChrome, weight: .semibold)
         liveTitle.textColor = theme.muted.nsColor
         liveCard.addSubview(liveTitle)
 
@@ -2046,19 +2036,19 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         settingsAction: Selector,
         theme: MacrosBiomePalette
     ) {
-        let isFun = theme.isFun
+        let pixelChrome = theme.usesPixelChrome
         let requiresRestart = item?.requiresRestart ?? false
         let canPrompt = !granted && !requiresRestart && (item?.canPrompt ?? (permissionId == .accessibility))
         let dot = NSView(frame: NSRect(x: 12, y: y + 9, width: 9, height: 9))
         dot.wantsLayer = true
-        dot.layer?.cornerRadius = isFun ? 0 : 4.5
+        dot.layer?.cornerRadius = pixelChrome ? 0 : 4.5
         dot.layer?.backgroundColor = (granted ? theme.ok : theme.warn).cgColor
         card.addSubview(dot)
 
         let controlsWidth: CGFloat = requiresRestart ? 158 : (canPrompt ? 148 : 112)
         let label = Self.makeLabel(frame: NSRect(x: 28, y: y + 5, width: max(80, width - controlsWidth - 36), height: 18))
         label.stringValue = title
-        label.font = Self.uiFont(size: 11.5, monospace: isFun, weight: .medium)
+        label.font = Self.uiFont(size: 11.5, monospace: pixelChrome, weight: .medium)
         label.textColor = theme.text.nsColor
         label.lineBreakMode = .byTruncatingTail
         card.addSubview(label)
@@ -2082,7 +2072,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: theme.accent.nsColor,
                 borderWidth: CGFloat(theme.borderPx),
                 textColor: theme.accentInk.nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .semibold),
+                font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .semibold),
                 cornerRadius: theme.controlCornerRadius
             )
             card.addSubview(primaryBtn)
@@ -2096,7 +2086,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: theme.borderHi.nsColor,
                 borderWidth: CGFloat(theme.borderPx),
                 textColor: theme.text.nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium),
                 cornerRadius: theme.controlCornerRadius
             )
             card.addSubview(settingsBtn)
@@ -2111,7 +2101,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
                 border: (granted ? theme.ok : theme.borderHi).nsColor,
                 borderWidth: CGFloat(theme.borderPx),
                 textColor: (granted ? theme.ok : theme.text).nsColor,
-                font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+                font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium),
                 cornerRadius: theme.controlCornerRadius
             )
             card.addSubview(btn)
@@ -2123,7 +2113,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     private func buildSettingsTab(theme: MacrosBiomePalette) {
         let paneW = contentHostView.bounds.width
         let cardW = paneW - 28
-        let isFun = theme.isFun
+        let pixelChrome = theme.usesPixelChrome
         var y: CGFloat = 14
 
         let timingCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 176), theme: theme)
@@ -2166,14 +2156,13 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
         let vaultCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 114), theme: theme)
         let syncTitle = Self.makeLabel(frame: NSRect(x: 12, y: 12, width: cardW - 24, height: 18))
         syncTitle.stringValue = "Config Sync: \(viewModel.isSyncedToOwod ? "Connected to owod (live sync)" : "Standalone LKG mode")"
-        syncTitle.font = Self.uiFont(size: 12, monospace: isFun, weight: .semibold)
+        syncTitle.font = Self.uiFont(size: 12, monospace: pixelChrome, weight: .semibold)
         syncTitle.textColor = (viewModel.isSyncedToOwod ? theme.ok : theme.text).nsColor
         vaultCard.addSubview(syncTitle)
 
         let themeTitle = Self.makeLabel(frame: NSRect(x: 12, y: 36, width: cardW - 24, height: 16))
-        let modeText = theme.isFun ? "Fun Biome" : "Enterprise Boring"
-        themeTitle.stringValue = "Theme: \(modeText) · \(theme.label) (\(theme.id))"
-        themeTitle.font = Self.uiFont(size: 11, monospace: isFun, weight: .medium)
+        themeTitle.stringValue = "Theme: \(theme.label) (\(theme.id))"
+        themeTitle.font = Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium)
         themeTitle.textColor = theme.accent.nsColor
         vaultCard.addSubview(themeTitle)
 
@@ -2193,7 +2182,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             border: theme.borderHi.nsColor,
             borderWidth: CGFloat(theme.borderPx),
             textColor: theme.text.nsColor,
-            font: Self.uiFont(size: 11, monospace: isFun, weight: .medium),
+            font: Self.uiFont(size: 11, monospace: pixelChrome, weight: .medium),
             cornerRadius: theme.controlCornerRadius
         )
         vaultCard.addSubview(revealBtn)
@@ -2213,7 +2202,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
     ) {
         let label = Self.makeLabel(frame: NSRect(x: 12, y: y, width: 200, height: 18))
         label.stringValue = title
-        label.font = Self.uiFont(size: 12, monospace: theme.isFun, weight: .medium)
+        label.font = Self.uiFont(size: 12, monospace: theme.usesPixelChrome, weight: .medium)
         label.textColor = theme.text.nsColor
         card.addSubview(label)
 
@@ -2458,7 +2447,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
 
     private static func stylePopup(_ popup: NSPopUpButton, theme: MacrosBiomePalette) {
         popup.isBordered = false
-        popup.font = uiFont(size: 11, monospace: theme.isFun, weight: .medium)
+        popup.font = uiFont(size: 11, monospace: theme.usesPixelChrome, weight: .medium)
         popup.contentTintColor = theme.text.nsColor
         styleEditorSurface(popup, theme: theme)
     }
@@ -2478,7 +2467,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate {
             string: placeholder, attributes: [.foregroundColor: theme.labelInk(theme.muted, on: theme.panel2).nsColor]
         )
         field.stringValue = value
-        field.font = uiFont(size: 11.5, monospace: theme.isFun, weight: .regular)
+        field.font = uiFont(size: 11.5, monospace: theme.usesPixelChrome, weight: .regular)
         field.textColor = theme.text.nsColor
         field.isBezeled = false
         field.drawsBackground = false

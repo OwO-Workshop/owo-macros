@@ -48,71 +48,22 @@ public struct MacrosRGBA8: Sendable, Equatable, Hashable {
         let white = Self(r: 255, g: 255, b: 255)
         return contrast(with: black) > contrast(with: white) ? black : white
     }
+
     /// Relative perceptual brightness (`0...255`) for choosing high-contrast foreground ink.
     public var perceptualLuma: Double {
         0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
     }
 }
 
-/// Global display appearance mode (`display.mode` / `appearance.mode`). Option A: strictly defaults to `.boring`.
-public enum MacrosAppearanceMode: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
-    case boring
-    case fun
-
-    public static func resolve(_ raw: String?) -> MacrosAppearanceMode {
-        guard let raw else { return .boring }
-        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized == "fun" ? .fun : .boring
-    }
-}
-
-/// Enterprise Boring palette slugs matching `owo-mux/src/palette.rs` + `SpeakSkinProtocol.swift`,
-/// plus dedicated `high-contrast` accessibility palette.
-public enum MacrosBoringPaletteID: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+/// Unified `display.biome` pack identifiers mirroring `owo-mux/src/palette.rs` & `SpeakSkinProtocol.swift`:
+/// 4 canonical clean minimal packs (`slate-dark` default, `graphite`, `paper-light`, `nord-clean`),
+/// the clean minimal `high-contrast` accessibility pack, and 10 pixel biomes.
+public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case slateDark = "slate-dark"
     case graphite = "graphite"
     case paperLight = "paper-light"
     case nordClean = "nord-clean"
     case highContrast = "high-contrast"
-
-    public var label: String {
-        switch self {
-        case .slateDark: return "Slate Dark"
-        case .graphite: return "Graphite"
-        case .paperLight: return "Paper Light"
-        case .nordClean: return "Nord Clean"
-        case .highContrast: return "High Contrast"
-        }
-    }
-
-    /// Parses a Boring palette slug (or common alias), returning `nil` on unknown IDs.
-    public static func parse(_ raw: String?) -> MacrosBoringPaletteID? {
-        guard let raw else { return nil }
-        let normalized = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "_", with: "-")
-        if let direct = MacrosBoringPaletteID(rawValue: normalized) {
-            return direct
-        }
-        switch normalized {
-        case "default", "slate": return .slateDark
-        case "paper", "light": return .paperLight
-        case "nord", "arctic": return .nordClean
-        case "hc": return .highContrast
-        default: return nil
-        }
-    }
-
-    /// Resolves a Boring palette slug with guaranteed fallback to `.slateDark`.
-    public static func resolve(_ raw: String?) -> MacrosBoringPaletteID {
-        parse(raw) ?? .slateDark
-    }
-}
-
-/// Canonical 10 Fun biome slugs mirroring `owo-mux/src/palette.rs` & `SpeakSkinProtocol.swift`,
-/// with ergonomic alias parsing (`underwater`, `cyberpunk`, `forest`, `desert`, `cherry-blossom`, `retro-arcade`).
-public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case ancientTemple = "ancient-temple"
     case space = "space"
     case christmas = "christmas"
@@ -126,6 +77,11 @@ public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseI
 
     public var label: String {
         switch self {
+        case .slateDark: return "Slate Dark"
+        case .graphite: return "Graphite"
+        case .paperLight: return "Paper Light"
+        case .nordClean: return "Nord Clean"
+        case .highContrast: return "High Contrast"
         case .ancientTemple: return "Ancient Temple"
         case .space: return "Space"
         case .christmas: return "Christmas"
@@ -139,7 +95,18 @@ public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseI
         }
     }
 
-    /// Parses a Fun biome slug or known alias; returns `nil` on unknown IDs.
+    /// Whether this pack uses crisp pixel-styled corners and monospaced chrome (`false` for minimal packs).
+    public var usesPixelChrome: Bool {
+        switch self {
+        case .slateDark, .graphite, .paperLight, .nordClean, .highContrast:
+            return false
+        case .ancientTemple, .space, .christmas, .cozyStudio, .deepOcean,
+             .sakuraShrine, .cyberArcade, .enchantedForest, .fourthOfJuly, .halloween:
+            return true
+        }
+    }
+
+    /// Parses a `display.biome` slug or ergonomic alias; returns `nil` on unknown IDs.
     public static func parse(_ raw: String?) -> MacrosBiomeID? {
         guard let raw else { return nil }
         let normalized = raw
@@ -150,7 +117,11 @@ public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseI
             return direct
         }
         switch normalized {
-        case "default", "temple", "desert": return .ancientTemple
+        case "default", "slate": return .slateDark
+        case "paper", "light": return .paperLight
+        case "nord", "arctic": return .nordClean
+        case "hc": return .highContrast
+        case "temple", "desert": return .ancientTemple
         case "studio": return .cozyStudio
         case "underwater", "ocean", "sea", "reef": return .deepOcean
         case "cherry-blossom", "sakura": return .sakuraShrine
@@ -162,13 +133,18 @@ public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseI
         default: return nil
         }
     }
+
+    /// Resolves a `display.biome` slug with guaranteed fallback to `.slateDark`.
+    public static func resolve(_ raw: String?) -> MacrosBiomeID {
+        parse(raw) ?? .slateDark
+    }
 }
 
 /// Complete resolved theme token set applied across `MacrosStudioWindowController`.
 public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
-    public let mode: MacrosAppearanceMode
     public let id: String
     public let label: String
+    public let usesPixelChrome: Bool
     public let bg: MacrosRGBA8
     public let panel: MacrosRGBA8
     public let panel2: MacrosRGBA8
@@ -186,10 +162,6 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
     public let borderPx: Double
     public let isLight: Bool
 
-    public var isFun: Bool {
-        mode == .fun
-    }
-
     /// High-contrast text color suitable for drawing directly on top of `accent` fills.
     public var accentInk: MacrosRGBA8 {
         accent.contrastingInk
@@ -200,26 +172,27 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
         token.contrast(with: fill) >= 4.5 ? token : text
     }
 
-    /// Corner radius for window container (`0` crisp pixel corners in Fun mode, `10` smooth in Boring).
+    /// Corner radius for window container (`0` for pixel biomes, `10` for clean minimal packs).
     public var windowCornerRadius: CGFloat {
-        isFun ? 0.0 : 10.0
+        usesPixelChrome ? 0.0 : 10.0
     }
 
-    /// Corner radius for cards/buttons/inputs (`0` crisp pixel corners in Fun mode, `6` smooth in Boring).
+    /// Corner radius for cards/buttons/inputs (`0` for pixel biomes, `6` for clean minimal packs).
     public var controlCornerRadius: CGFloat {
-        isFun ? 0.0 : 6.0
+        usesPixelChrome ? 0.0 : 6.0
     }
 
-    /// Default Enterprise Boring `slate-dark` palette.
-    public static let slateDark = MacrosBiomePalette.boring(.slateDark)
+    /// Default `slate-dark` pack.
+    public static let slateDark = MacrosBiomePalette.pack(.slateDark)
 
-    public static func boring(_ palette: MacrosBoringPaletteID) -> MacrosBiomePalette {
-        switch palette {
+    public static func pack(_ biome: MacrosBiomeID) -> MacrosBiomePalette {
+        let errCol = MacrosRGBA8(r: 0xF8, g: 0x71, b: 0x71)
+        switch biome {
         case .slateDark:
             return MacrosBiomePalette(
-                mode: .boring,
-                id: palette.rawValue,
-                label: palette.label,
+                id: biome.rawValue,
+                label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x0F, g: 0x11, b: 0x17),
                 panel: MacrosRGBA8(r: 0x16, g: 0x19, b: 0x22),
                 panel2: MacrosRGBA8(r: 0x1E, g: 0x22, b: 0x2E),
@@ -231,7 +204,7 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
                 accent2: MacrosRGBA8(r: 0x38, g: 0xBD, b: 0xF8),
                 ok: MacrosRGBA8(r: 0x34, g: 0xD3, b: 0x99),
                 warn: MacrosRGBA8(r: 0xF5, g: 0x9E, b: 0x0B),
-                err: MacrosRGBA8(r: 0xF8, g: 0x71, b: 0x71),
+                err: errCol,
                 idle: MacrosRGBA8(r: 0x6B, g: 0x72, b: 0x80),
                 glow: MacrosRGBA8(r: 0x5B, g: 0x8D, b: 0xEF, a: 46),
                 borderPx: 1.0,
@@ -239,9 +212,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .graphite:
             return MacrosBiomePalette(
-                mode: .boring,
-                id: palette.rawValue,
-                label: palette.label,
+                id: biome.rawValue,
+                label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x14, g: 0x14, b: 0x16),
                 panel: MacrosRGBA8(r: 0x1C, g: 0x1C, b: 0x20),
                 panel2: MacrosRGBA8(r: 0x25, g: 0x25, b: 0x2B),
@@ -253,7 +226,7 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
                 accent2: MacrosRGBA8(r: 0x71, g: 0x71, b: 0x7A),
                 ok: MacrosRGBA8(r: 0x4A, g: 0xDE, b: 0x80),
                 warn: MacrosRGBA8(r: 0xFB, g: 0xBF, b: 0x24),
-                err: MacrosRGBA8(r: 0xF8, g: 0x71, b: 0x71),
+                err: errCol,
                 idle: MacrosRGBA8(r: 0x71, g: 0x71, b: 0x7A),
                 glow: MacrosRGBA8(r: 0xA1, g: 0xA1, b: 0xAA, a: 36),
                 borderPx: 1.0,
@@ -261,9 +234,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .paperLight:
             return MacrosBiomePalette(
-                mode: .boring,
-                id: palette.rawValue,
-                label: palette.label,
+                id: biome.rawValue,
+                label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0xF3, g: 0xF4, b: 0xF6),
                 panel: MacrosRGBA8(r: 0xFF, g: 0xFF, b: 0xFF),
                 panel2: MacrosRGBA8(r: 0xEE, g: 0xF0, b: 0xF4),
@@ -283,9 +256,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .nordClean:
             return MacrosBiomePalette(
-                mode: .boring,
-                id: palette.rawValue,
-                label: palette.label,
+                id: biome.rawValue,
+                label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x24, g: 0x29, b: 0x33),
                 panel: MacrosRGBA8(r: 0x2E, g: 0x34, b: 0x40),
                 panel2: MacrosRGBA8(r: 0x3B, g: 0x42, b: 0x52),
@@ -305,9 +278,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .highContrast:
             return MacrosBiomePalette(
-                mode: .boring,
-                id: palette.rawValue,
-                label: palette.label,
+                id: biome.rawValue,
+                label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x00, g: 0x00, b: 0x00),
                 panel: MacrosRGBA8(r: 0x0A, g: 0x0A, b: 0x0D),
                 panel2: MacrosRGBA8(r: 0x16, g: 0x16, b: 0x1C),
@@ -325,17 +298,11 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
                 borderPx: 1.5,
                 isLight: false
             )
-        }
-    }
-
-    public static func fun(_ biome: MacrosBiomeID) -> MacrosBiomePalette {
-        let errCol = MacrosRGBA8(r: 0xF8, g: 0x71, b: 0x71)
-        switch biome {
         case .ancientTemple:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x14, g: 0x10, b: 0x0D),
                 panel: MacrosRGBA8(r: 0x1F, g: 0x19, b: 0x15),
                 panel2: MacrosRGBA8(r: 0x2A, g: 0x21, b: 0x1B),
@@ -355,9 +322,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .space:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x07, g: 0x0B, b: 0x14),
                 panel: MacrosRGBA8(r: 0x0E, g: 0x17, b: 0x26),
                 panel2: MacrosRGBA8(r: 0x16, g: 0x22, b: 0x38),
@@ -377,9 +344,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .christmas:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x12, g: 0x17, b: 0x14),
                 panel: MacrosRGBA8(r: 0x24, g: 0x19, b: 0x14),
                 panel2: MacrosRGBA8(r: 0x31, g: 0x21, b: 0x19),
@@ -399,9 +366,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .cozyStudio:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x17, g: 0x14, b: 0x12),
                 panel: MacrosRGBA8(r: 0x23, g: 0x1F, b: 0x1C),
                 panel2: MacrosRGBA8(r: 0x2D, g: 0x28, b: 0x24),
@@ -421,9 +388,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .deepOcean:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x04, g: 0x13, b: 0x1A),
                 panel: MacrosRGBA8(r: 0x08, g: 0x20, b: 0x2C),
                 panel2: MacrosRGBA8(r: 0x0D, g: 0x2C, b: 0x3B),
@@ -443,9 +410,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .sakuraShrine:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x17, g: 0x0D, b: 0x12),
                 panel: MacrosRGBA8(r: 0x24, g: 0x14, b: 0x1B),
                 panel2: MacrosRGBA8(r: 0x31, g: 0x1A, b: 0x24),
@@ -465,9 +432,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .cyberArcade:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x0B, g: 0x06, b: 0x14),
                 panel: MacrosRGBA8(r: 0x15, g: 0x0C, b: 0x26),
                 panel2: MacrosRGBA8(r: 0x20, g: 0x12, b: 0x38),
@@ -487,9 +454,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .enchantedForest:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x0B, g: 0x13, b: 0x0E),
                 panel: MacrosRGBA8(r: 0x15, g: 0x21, b: 0x18),
                 panel2: MacrosRGBA8(r: 0x1D, g: 0x2E, b: 0x22),
@@ -509,9 +476,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .fourthOfJuly:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x0B, g: 0x11, b: 0x24),
                 panel: MacrosRGBA8(r: 0x13, g: 0x1C, b: 0x38),
                 panel2: MacrosRGBA8(r: 0x1B, g: 0x27, b: 0x4D),
@@ -531,9 +498,9 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
             )
         case .halloween:
             return MacrosBiomePalette(
-                mode: .fun,
                 id: biome.rawValue,
                 label: biome.label,
+                usesPixelChrome: biome.usesPixelChrome,
                 bg: MacrosRGBA8(r: 0x12, g: 0x0C, b: 0x1A),
                 panel: MacrosRGBA8(r: 0x1D, g: 0x13, b: 0x2B),
                 panel2: MacrosRGBA8(r: 0x28, g: 0x1A, b: 0x3B),
@@ -554,33 +521,13 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
         }
     }
 
-    /// Resolves the active palette using the same per-mode defaults as Mux.
-    public static func resolve(
-        mode: String?,
-        palette: String?,
-        biome: String?,
-        funModeEnabled: Bool = true
-    ) -> MacrosBiomePalette {
-        let resolvedMode = funModeEnabled ? MacrosAppearanceMode.resolve(mode) : .boring
-        switch resolvedMode {
-        case .boring:
-            let boringId = MacrosBoringPaletteID.resolve(palette)
-            return .boring(boringId)
-        case .fun:
-            return .fun(MacrosBiomeID.parse(biome) ?? .ancientTemple)
-        }
+    /// Resolves the active pack directly from `display.biome`, defaulting to `slate-dark`.
+    public static func resolve(biome: String?) -> MacrosBiomePalette {
+        pack(MacrosBiomeID.resolve(biome))
     }
 
     /// Convenience resolver reading directly from `MacroLKGConfig`.
-    public static func resolve(
-        from config: MacroLKGConfig,
-        funModeEnabled: Bool = true
-    ) -> MacrosBiomePalette {
-        resolve(
-            mode: config.displayMode,
-            palette: config.displayPalette,
-            biome: config.displayBiome,
-            funModeEnabled: funModeEnabled
-        )
+    public static func resolve(from config: MacroLKGConfig) -> MacrosBiomePalette {
+        resolve(biome: config.displayBiome)
     }
 }

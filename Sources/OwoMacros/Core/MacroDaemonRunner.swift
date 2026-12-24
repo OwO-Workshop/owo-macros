@@ -1053,25 +1053,31 @@ public enum MacroDaemonRunner {
         }
     }
 
-    /// Applies an incoming `owo.theme.changed` payload dictionary onto `baseConfig`.
+    /// Applies an incoming `owo.theme.changed` payload dictionary onto `baseConfig`,
+    /// treating `biome` / `display.biome` as authoritative and falling back to legacy `palette`
+    /// only when no biome key is present.
     public static func applyThemeChangedPayload(
         _ payload: [String: JSONValue],
         baseConfig: MacroLKGConfig
     ) -> MacroLKGConfig {
-        let mode = payload["mode"]?.stringValue
-            ?? payload["display.mode"]?.stringValue
-            ?? payload["appearance.mode"]?.stringValue
-        let biome = payload["biome"]?.stringValue
-            ?? payload["display.biome"]?.stringValue
-            ?? payload["appearance.biome"]?.stringValue
-        let palette = payload["palette"]?.stringValue
-            ?? payload["display.palette"]?.stringValue
-            ?? payload["appearance.palette"]?.stringValue
-        return baseConfig.withDisplayTheme(
-            mode: mode,
-            biome: biome,
-            palette: palette
-        )
+        let display = payload["display"]?.objectValue
+        let appearance = payload["appearance"]?.objectValue
+        let candidates: [JSONValue?] = [
+            payload["biome"],
+            payload["display.biome"],
+            payload["appearance.biome"],
+            display?["biome"],
+            appearance?["biome"],
+            payload["palette"],
+            payload["display.palette"],
+            payload["appearance.palette"],
+            display?["palette"],
+            appearance?["palette"],
+        ]
+        let biome = candidates.lazy
+            .compactMap { $0?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        return baseConfig.withDisplayTheme(biome: biome)
     }
 
     /// Applies an optional `HelloSnapshot.themePreset` hint when `owod` `config.get` did not supply display keys.
@@ -1085,10 +1091,6 @@ public enum MacroDaemonRunner {
               raw != "default"
         else {
             return config
-        }
-        let boringSlugs: Set<String> = ["slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast"]
-        if boringSlugs.contains(raw) {
-            return config.withDisplayTheme(palette: raw)
         }
         return config.withDisplayTheme(biome: raw)
     }
@@ -1217,12 +1219,8 @@ public enum MacroDaemonRunner {
         do {
             if let vault {
                 var loadedLKG = try vault.loadLKGConfig() ?? .default
-                if let globalTheme = vault.loadGlobalDisplayConfig() {
-                    loadedLKG = loadedLKG.withDisplayTheme(
-                        mode: globalTheme.mode,
-                        biome: globalTheme.biome,
-                        palette: globalTheme.palette
-                    )
+                if let globalBiome = vault.loadGlobalDisplayConfig() {
+                    loadedLKG = loadedLKG.withDisplayTheme(biome: globalBiome)
                 }
                 initialLKG = loadedLKG
                 if seedWootingDefaultsIfMissing {

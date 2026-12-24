@@ -21,120 +21,146 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         return dir
     }
 
-    // MARK: - Ticket #18: Fun Biome Skins & Enterprise Boring Theme Parity
+    // MARK: - Ticket #51: Unified display.biome Pack Resolution & Config Hydration
 
-    func testAllEnterpriseBoringPalettesAndTenFunBiomesResolveWithDistinctTokens() {
-        // 1. All Enterprise Boring palettes resolve with distinct (bg, accent) tokens.
-        let boringIds: [MacrosBoringPaletteID] = [
+    func testAllCleanMinimalPacksAndTenPixelBiomesResolveDirectlyViaDisplayBiome() {
+        let minimalPacks: [MacrosBiomeID] = [
             .slateDark, .graphite, .paperLight, .nordClean, .highContrast,
         ]
-        var boringSignatures = Set<String>()
-        for pid in boringIds {
-            let resolved = MacrosBiomePalette.resolve(mode: "boring", palette: pid.rawValue, biome: "cyber-arcade")
-            XCTAssertEqual(resolved.mode, .boring)
-            XCTAssertFalse(resolved.isFun)
-            XCTAssertEqual(resolved.id, pid.rawValue)
-            XCTAssertEqual(resolved.isLight, pid == .paperLight)
+        let pixelBiomes: [MacrosBiomeID] = [
+            .ancientTemple, .space, .christmas, .cozyStudio, .deepOcean,
+            .sakuraShrine, .cyberArcade, .enchantedForest, .fourthOfJuly, .halloween,
+        ]
+        XCTAssertEqual(MacrosBiomeID.allCases.count, minimalPacks.count + pixelBiomes.count)
+
+        var signatures = Set<String>()
+
+        for pack in minimalPacks {
+            let resolved = MacrosBiomePalette.resolve(biome: pack.rawValue)
+            XCTAssertFalse(resolved.usesPixelChrome)
+            XCTAssertEqual(resolved.windowCornerRadius, 10.0)
+            XCTAssertEqual(resolved.controlCornerRadius, 6.0)
+            XCTAssertEqual(resolved.id, pack.rawValue)
+            XCTAssertEqual(resolved.isLight, pack == .paperLight)
             let sig = "\(resolved.bg.r),\(resolved.bg.g),\(resolved.bg.b)|\(resolved.accent.r),\(resolved.accent.g),\(resolved.accent.b)"
-            XCTAssertTrue(boringSignatures.insert(sig).inserted, "Duplicate boring palette tokens for \(pid.rawValue)")
+            XCTAssertTrue(signatures.insert(sig).inserted, "Duplicate palette tokens for \(pack.rawValue)")
         }
 
         // Exact token parity spot-checks against owo-speak / owo-mux palette.rs.
-        let slate = MacrosBiomePalette.boring(.slateDark)
+        let slate = MacrosBiomePalette.pack(.slateDark)
         XCTAssertEqual(slate.bg, MacrosRGBA8(r: 0x0F, g: 0x11, b: 0x17))
         XCTAssertEqual(slate.accent, MacrosRGBA8(r: 0x5B, g: 0x8D, b: 0xEF))
-        let paper = MacrosBiomePalette.boring(.paperLight)
+        let paper = MacrosBiomePalette.pack(.paperLight)
         XCTAssertEqual(paper.bg, MacrosRGBA8(r: 0xF3, g: 0xF4, b: 0xF6))
         XCTAssertEqual(paper.accent, MacrosRGBA8(r: 0x25, g: 0x63, b: 0xEB))
         XCTAssertTrue(paper.isLight)
         XCTAssertEqual(paper.accentInk, MacrosRGBA8(r: 0xFF, g: 0xFF, b: 0xFF))
 
-        // 2. All 10 canonical Fun biomes resolve cleanly with distinct color tokens.
-        XCTAssertEqual(MacrosBiomeID.allCases.count, 10)
-        var funSignatures = Set<String>()
-        for biome in MacrosBiomeID.allCases {
-            let resolved = MacrosBiomePalette.resolve(mode: "fun", palette: "slate-dark", biome: biome.rawValue)
-            XCTAssertEqual(resolved.mode, .fun)
-            XCTAssertTrue(resolved.isFun)
+        for biome in pixelBiomes {
+            let resolved = MacrosBiomePalette.resolve(biome: biome.rawValue)
+            XCTAssertTrue(resolved.usesPixelChrome)
+            XCTAssertEqual(resolved.windowCornerRadius, 0.0)
+            XCTAssertEqual(resolved.controlCornerRadius, 0.0)
             XCTAssertEqual(resolved.id, biome.rawValue)
             XCTAssertFalse(resolved.isLight)
             let sig = "\(resolved.bg.r),\(resolved.bg.g),\(resolved.bg.b)|\(resolved.accent.r),\(resolved.accent.g),\(resolved.accent.b)"
-            XCTAssertTrue(funSignatures.insert(sig).inserted, "Duplicate fun biome tokens for \(biome.rawValue)")
+            XCTAssertTrue(signatures.insert(sig).inserted, "Duplicate biome tokens for \(biome.rawValue)")
         }
 
-        // 3. Ergonomic alias slugs from issue #18 resolve to canonical biomes.
         let aliasChecks: [(String, MacrosBiomeID)] = [
+            ("default", .slateDark),
+            ("slate", .slateDark),
+            ("paper", .paperLight),
+            ("light", .paperLight),
+            ("nord", .nordClean),
+            ("arctic", .nordClean),
+            ("hc", .highContrast),
+            ("temple", .ancientTemple),
+            ("desert", .ancientTemple),
+            ("studio", .cozyStudio),
             ("cozy-studio", .cozyStudio),
             ("underwater", .deepOcean),
-            ("halloween", .halloween),
-            ("christmas", .christmas),
-            ("cyberpunk", .cyberArcade),
-            ("forest", .enchantedForest),
-            ("desert", .ancientTemple),
-            ("space", .space),
+            ("ocean", .deepOcean),
+            ("sea", .deepOcean),
+            ("reef", .deepOcean),
             ("cherry-blossom", .sakuraShrine),
+            ("sakura", .sakuraShrine),
+            ("cyberpunk", .cyberArcade),
             ("retro-arcade", .cyberArcade),
+            ("arcade", .cyberArcade),
+            ("neon", .cyberArcade),
+            ("synthwave", .cyberArcade),
+            ("forest", .enchantedForest),
+            ("july-4", .fourthOfJuly),
+            ("4th-of-july", .fourthOfJuly),
+            ("july4", .fourthOfJuly),
+            ("xmas", .christmas),
+            ("spooky", .halloween),
+            ("space", .space),
         ]
         for (alias, expected) in aliasChecks {
-            let resolved = MacrosBiomePalette.resolve(mode: "fun", palette: nil, biome: alias)
+            let resolved = MacrosBiomePalette.resolve(biome: alias)
             XCTAssertEqual(resolved.id, expected.rawValue, "Alias '\(alias)' should resolve to '\(expected.rawValue)'")
-            XCTAssertTrue(resolved.isFun)
+            XCTAssertEqual(resolved.usesPixelChrome, expected.usesPixelChrome)
         }
     }
 
-    func testBoringModeEnforcesEnterprisePalettesAndUnknownFallback() {
-        // Option A Boring-first: boring mode MUST ignore Fun biome even when configured.
-        let boringDefault = MacrosBiomePalette.resolve(mode: "boring", palette: nil, biome: "halloween")
-        XCTAssertEqual(boringDefault, .slateDark)
-        XCTAssertFalse(boringDefault.isFun)
+    func testNilEmptyAndUnknownDisplayBiomeFallBackToSlateDark() {
+        XCTAssertEqual(MacrosBiomeID.resolve(nil), .slateDark)
+        XCTAssertEqual(MacrosBiomeID.resolve(""), .slateDark)
+        XCTAssertEqual(MacrosBiomeID.resolve("   "), .slateDark)
+        XCTAssertEqual(MacrosBiomeID.resolve("mars-colony-99"), .slateDark)
 
-        // Fun mode disabled flag forces Enterprise Boring even when mode == "fun".
-        let forcedBoring = MacrosBiomePalette.resolve(
-            mode: "fun",
-            palette: "graphite",
-            biome: "cyber-arcade",
-            funModeEnabled: false
-        )
-        XCTAssertEqual(forcedBoring.mode, .boring)
-        XCTAssertEqual(forcedBoring.id, "graphite")
-
-        // Unknown mode defaults to boring.
-        let unknownMode = MacrosBiomePalette.resolve(mode: "neon-turbo", palette: "paper-light", biome: "space")
-        XCTAssertEqual(unknownMode.mode, .boring)
-        XCTAssertEqual(unknownMode.id, "paper-light")
-
-        // Unknown boring palette falls back gracefully to slate-dark.
-        let unknownPalette = MacrosBiomePalette.resolve(mode: "boring", palette: "does-not-exist", biome: nil)
-        XCTAssertEqual(unknownPalette, .slateDark)
-
-        // Unknown Fun IDs retain the shared Fun default.
-        let unknownBiome = MacrosBiomePalette.resolve(mode: "fun", palette: "graphite", biome: "mars-colony-99")
-        XCTAssertEqual(unknownBiome, .fun(.ancientTemple))
+        XCTAssertEqual(MacrosBiomePalette.resolve(biome: nil), .slateDark)
+        XCTAssertEqual(MacrosBiomePalette.resolve(biome: ""), .slateDark)
+        XCTAssertEqual(MacrosBiomePalette.resolve(biome: "mars-colony-99"), .slateDark)
+        XCTAssertEqual(MacroLKGConfig.default.displayBiome, "slate-dark")
     }
 
     @MainActor
     func testLegacyCacheAndLiveControlAppearanceReachNativeControls() throws {
-        let legacy = try JSONDecoder().decode(MacroLKGConfig.self, from: Data(#"{"config_rev":302}"#.utf8))
+        let legacyEmpty = try JSONDecoder().decode(MacroLKGConfig.self, from: Data(#"{"config_rev":302}"#.utf8))
+        XCTAssertEqual(legacyEmpty.configRev, 302)
+        XCTAssertEqual(legacyEmpty.displayBiome, "slate-dark")
+
+        let legacyPaletteOnly = try JSONDecoder().decode(
+            MacroLKGConfig.self,
+            from: Data(#"{"config_rev":303,"display_mode":"boring","display_palette":"paper-light"}"#.utf8)
+        )
+        XCTAssertEqual(legacyPaletteOnly.displayBiome, "paper-light")
+
+        let authoritativeBiome = try JSONDecoder().decode(
+            MacroLKGConfig.self,
+            from: Data(#"{"config_rev":304,"display_mode":"boring","display_palette":"paper-light","display_biome":"cyber-arcade"}"#.utf8)
+        )
+        XCTAssertEqual(authoritativeBiome.displayBiome, "cyber-arcade")
+
+        let encoded = try JSONEncoder().encode(authoritativeBiome)
+        let encodedObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(encodedObj["display_biome"] as? String, "cyber-arcade")
+        XCTAssertNil(encodedObj["display_mode"])
+        XCTAssertNil(encodedObj["display_palette"])
+
         let dispatcher = MacroDispatcher(clock: ManualClock(initialMs: 0), baseBindings: [], sink: ThemeTestSink())
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: legacy)
+        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: legacyEmpty)
         let controller = MacrosStudioWindowController(viewModel: vm)
         XCTAssertEqual(vm.config.configRev, 302)
 
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
-        let palettes = MacrosBiomeID.allCases.map(MacrosBiomePalette.fun)
-            + MacrosBoringPaletteID.allCases.map(MacrosBiomePalette.boring)
+        let palettes = MacrosBiomeID.allCases.map(MacrosBiomePalette.pack)
         for theme in palettes {
             XCTAssertGreaterThanOrEqual(theme.accentInk.contrast(with: theme.accent), 4.5)
             XCTAssertGreaterThanOrEqual(theme.err.contrastingInk.contrast(with: theme.err), 4.5)
             for token in [theme.accent, theme.muted, theme.err] {
                 XCTAssertGreaterThanOrEqual(theme.labelInk(token, on: theme.panel2).contrast(with: theme.panel2), 4.5)
             }
+            // display.biome is authoritative even when legacy display.mode / display.palette disagree.
             vm.applyConfig(.parse(fromConfigResult: ["config": .object([
-                "display.mode": .string(theme.mode.rawValue),
-                "display.biome": .string(theme.isFun ? theme.id : "deep-ocean"),
-                "display.palette": .string(theme.isFun ? "graphite" : theme.id),
+                "display.mode": .string("boring"),
+                "display.palette": .string("graphite"),
+                "display.biome": .string(theme.id),
             ])]))
             XCTAssertEqual(controller.currentTheme, theme)
             XCTAssertEqual(controller.effectiveAppearanceName, theme.isLight ? .aqua : .darkAqua)
@@ -153,9 +179,20 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
                 XCTAssertEqual(field.textColor, theme.text.nsColor)
             }
             vm.selectTab(.settings)
-            let sliders = descendants(controller.contentView).compactMap { $0 as? NSSlider }
+            let settingsViews = descendants(controller.contentView)
+            let sliders = settingsViews.compactMap { $0 as? NSSlider }
             XCTAssertEqual(sliders.count, 3)
             for slider in sliders { XCTAssertEqual(slider.trackFillColor, theme.accent.nsColor) }
+
+            let labels = settingsViews.compactMap { ($0 as? NSTextField)?.stringValue }
+            XCTAssertTrue(
+                labels.contains("Theme: \(theme.label) (\(theme.id))"),
+                "Expected Settings theme label for \(theme.id), got \(labels)"
+            )
+            for text in labels {
+                XCTAssertFalse(text.contains("Enterprise Boring"), "Unexpected legacy mode wording: \(text)")
+                XCTAssertFalse(text.contains("Fun Biome"), "Unexpected legacy mode wording: \(text)")
+            }
         }
     }
 
@@ -166,28 +203,37 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: .default)
         let controller = MacrosStudioWindowController(viewModel: vm)
 
-        // Initial Boring default -> slate-dark + darkAqua.
+        // Initial default -> slate-dark + darkAqua + rounded minimal chrome.
         XCTAssertEqual(controller.currentTheme.id, "slate-dark")
-        XCTAssertFalse(controller.currentTheme.isFun)
+        XCTAssertFalse(controller.currentTheme.usesPixelChrome)
+        XCTAssertEqual(controller.currentTheme.windowCornerRadius, 10.0)
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
 
         // Switch live to paper-light -> light aqua NSAppearance.
-        vm.applyConfig(MacroLKGConfig(displayMode: "boring", displayBiome: "space", displayPalette: "paper-light"))
+        vm.applyConfig(MacroLKGConfig(displayBiome: "paper-light"))
         XCTAssertEqual(controller.currentTheme.id, "paper-light")
         XCTAssertTrue(controller.currentTheme.isLight)
+        XCTAssertFalse(controller.currentTheme.usesPixelChrome)
         XCTAssertEqual(controller.effectiveAppearanceName, .aqua)
 
-        // Switch live to Fun cyber-arcade -> darkAqua + 3px neon border.
-        controller.applyTheme(mode: "fun", palette: "paper-light", biome: "cyber-arcade")
+        // Switch live to cyber-arcade -> darkAqua + 3px neon border + pixel chrome.
+        controller.applyTheme(biome: "cyber-arcade")
         XCTAssertEqual(controller.currentTheme.id, "cyber-arcade")
-        XCTAssertTrue(controller.currentTheme.isFun)
+        XCTAssertTrue(controller.currentTheme.usesPixelChrome)
+        XCTAssertEqual(controller.currentTheme.windowCornerRadius, 0.0)
         XCTAssertEqual(controller.currentTheme.borderPx, 3.0)
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
 
-        // Switch back to Boring high-contrast -> strictly Enterprise Boring.
-        controller.applyTheme(mode: "boring", palette: "high-contrast", biome: "cyber-arcade")
+        // Switch to high-contrast -> clean minimal accessibility pack.
+        controller.applyTheme(biome: "high-contrast")
         XCTAssertEqual(controller.currentTheme.id, "high-contrast")
-        XCTAssertFalse(controller.currentTheme.isFun)
+        XCTAssertFalse(controller.currentTheme.usesPixelChrome)
+        XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
+
+        // Nil biome falls back to slate-dark cleanly.
+        controller.applyTheme(biome: nil)
+        XCTAssertEqual(controller.currentTheme.id, "slate-dark")
+        XCTAssertEqual(vm.config.displayBiome, "slate-dark")
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
     }
 
@@ -201,7 +247,7 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         let json = """
         {
           "appearance": {
-            "mode": "fun",
+            "mode": "boring",
             "biome": "sakura-shrine",
             "palette": "paper-light"
           }
@@ -210,37 +256,68 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         try Data(json.utf8).write(to: globalConfigURL)
 
         let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
-        let loaded = vault.loadGlobalDisplayConfig(environment: [:])
-        XCTAssertEqual(loaded?.mode, "fun")
-        XCTAssertEqual(loaded?.biome, "sakura-shrine")
-        XCTAssertEqual(loaded?.palette, "paper-light")
+        XCTAssertEqual(vault.loadGlobalDisplayConfig(environment: [:]), "sakura-shrine")
 
-        // Verify owod config.get parsing with display.* keys.
+        // Legacy global/config.json lacking display.biome gracefully falls back to palette.
+        let legacyGlobalJson = """
+        {
+          "display": {
+            "mode": "boring",
+            "palette": "nord-clean"
+          }
+        }
+        """
+        try Data(legacyGlobalJson.utf8).write(to: globalConfigURL)
+        XCTAssertEqual(vault.loadGlobalDisplayConfig(environment: [:]), "nord-clean")
+
+        // Verify owod config.get parsing with display.biome authoritative over legacy display.mode / display.palette.
         let parsed = MacroLKGConfig.parse(fromConfigResult: [
             "config_rev": .int(9),
             "config": .object([
-                "display.mode": .string("fun"),
+                "display.mode": .string("boring"),
                 "display.biome": .string("deep-ocean"),
                 "display.palette": .string("graphite"),
             ]),
         ])
-        XCTAssertEqual(parsed.displayMode, "fun")
         XCTAssertEqual(parsed.displayBiome, "deep-ocean")
-        XCTAssertEqual(parsed.displayPalette, "graphite")
         XCTAssertEqual(parsed.configRev, 9)
 
-        // Verify owo.theme.changed event payload application.
-        let updated = MacroDaemonRunner.applyThemeChangedPayload(
+        // Legacy config.get lacking display.biome falls back to display.palette, else slate-dark.
+        let legacyParsed = MacroLKGConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.mode": .string("boring"),
+                "display.palette": .string("paper-light"),
+            ])
+        ])
+        XCTAssertEqual(legacyParsed.displayBiome, "paper-light")
+
+        let emptyParsed = MacroLKGConfig.parse(fromConfigResult: ["config": .object([:])])
+        XCTAssertEqual(emptyParsed.displayBiome, "slate-dark")
+
+        // Verify owo.theme.changed event payload application: biome is authoritative, legacy palette fallback works, mode-only is ignored.
+        let updatedByBiome = MacroDaemonRunner.applyThemeChangedPayload(
+            ["mode": .string("boring"), "biome": .string("enchanted-forest"), "palette": .string("paper-light")],
+            baseConfig: parsed
+        )
+        XCTAssertEqual(updatedByBiome.displayBiome, "enchanted-forest")
+
+        let updatedByLegacyPalette = MacroDaemonRunner.applyThemeChangedPayload(
             ["mode": .string("boring"), "palette": .string("paper-light")],
             baseConfig: parsed
         )
-        XCTAssertEqual(updated.displayMode, "boring")
-        XCTAssertEqual(updated.displayPalette, "paper-light")
-        XCTAssertEqual(updated.displayBiome, "deep-ocean")
+        XCTAssertEqual(updatedByLegacyPalette.displayBiome, "paper-light")
 
-        // Verify HelloSnapshot themePreset hint helper.
-        let hinted = MacroDaemonRunner.applyHelloThemeHint("cozy-studio", to: .default)
-        XCTAssertEqual(hinted.displayBiome, "cozy-studio")
+        let unchangedModeOnly = MacroDaemonRunner.applyThemeChangedPayload(
+            ["mode": .string("boring")],
+            baseConfig: parsed
+        )
+        XCTAssertEqual(unchangedModeOnly, parsed)
+
+        // Verify HelloSnapshot themePreset hint helper routes both minimal and pixel packs onto display.biome.
+        XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("cozy-studio", to: .default).displayBiome, "cozy-studio")
+        XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("paper-light", to: .default).displayBiome, "paper-light")
+        XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("owo_brass", to: .default), .default)
+        XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("default", to: .default), .default)
     }
 
     // MARK: - Ticket #19: Shell Script Macros, UI Edit Flow & Live `owo control` Sync
