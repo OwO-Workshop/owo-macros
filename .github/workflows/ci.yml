@@ -33,11 +33,21 @@ jobs:
           print(f"ADR-0002 check passed across {len(files)} tracked files.")
           PY
 
+      - name: Swift Zone B1 zero-network guard
+        run: |
+          if git grep -nE '(URLSession|NWConnection|(^|[[:space:]])import[[:space:]]+Network($|[[:space:];])|CFStreamCreatePairWithSocketToHost)' -- Sources/; then
+            echo "Zone B1 violation: network client usage detected in Sources/"
+            exit 1
+          fi
+
       - name: Build (debug, warnings as errors)
         run: swift build -Xswiftc -warnings-as-errors
 
       - name: Test (debug)
         run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Test (NATIVE_MINIMAL_ONLY)
+        run: swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
 
       - name: Build (release, warnings as errors)
         run: swift build -c release -Xswiftc -warnings-as-errors
