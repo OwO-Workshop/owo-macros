@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoMacros
 import OwoMacrosUI
 
@@ -130,8 +131,72 @@ private func runSelfCheck() -> Int32 {
     }
 }
 
+/// Acquires the single-instance POSIX `flock` guard at `~/.owo/products/macros/macros.lock`
+/// (or `$OWO_HOME/products/macros/macros.lock`), reporting structured JSON on stderr and returning
+/// `nil` if another `owo-macrosd` instance already holds the lock or if lock acquisition fails.
+private func acquireDaemonInstanceLock() -> InstanceLock? {
+    let lockURL = InstanceLock.defaultLockURL(serviceId: MacroDispatcher.canonicalServiceId)
+    do {
+        return try InstanceLock.acquire(at: lockURL)
+    } catch let err as InstanceLockError {
+        switch err {
+        case .alreadyRunning(let pid, let lockPath):
+            var payload: [String: JSONValue] = [
+                "ok": .bool(false),
+                "code": .string("ALREADY_RUNNING"),
+                "event": .string("instance_lock_held"),
+                "lock_path": .string(redactHomePath(lockPath)),
+                "error": .string(err.description),
+            ]
+            if let pid {
+                payload["pid"] = .int(Int64(pid))
+            }
+            printJSON(payload, toStderr: true)
+            return nil
+        case .ioError:
+            printJSON([
+                "ok": .bool(false),
+                "code": .string(ErrorCode.unavailable.rawValue),
+                "event": .string("instance_lock_error"),
+                "lock_path": .string(redactHomePath(lockURL.path)),
+                "error": .string(err.description),
+            ], toStderr: true)
+            return nil
+        }
+    } catch let err as OwoCtlError {
+        printJSON([
+            "ok": .bool(false),
+            "code": .string(err.errorCode.rawValue),
+            "event": .string("instance_lock_error"),
+            "lock_path": .string(redactHomePath(lockURL.path)),
+            "error": .string(err.description),
+        ], toStderr: true)
+        return nil
+    } catch {
+        printJSON([
+            "ok": .bool(false),
+            "code": .string(ErrorCode.unavailable.rawValue),
+            "event": .string("instance_lock_error"),
+            "lock_path": .string(redactHomePath(lockURL.path)),
+            "error": .string("\(error)"),
+        ], toStderr: true)
+        return nil
+    }
+}
+
 /// Runs the live `owo-macrosd` daemon in headless mode (no AppKit/WindowServer initialization).
 private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
+    let instanceLock: InstanceLock?
+    if !once {
+        guard let acquired = acquireDaemonInstanceLock() else {
+            return 1
+        }
+        instanceLock = acquired
+    } else {
+        instanceLock = nil
+    }
+    defer { instanceLock?.release() }
+
     do {
         let resolvedPath = try socketArg.map(expandSocketArg) ?? resolveSocketPath()
         return MacroDaemonRunner.run(
@@ -375,6 +440,11 @@ private func runWindowMode(socketArg: String?) -> Int32 {
         return 1
     }
 
+    guard let instanceLock = acquireDaemonInstanceLock() else {
+        return 1
+    }
+    defer { instanceLock.release() }
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     app.applicationIconImage = MacrosAppIcon.resolveApplicationIcon()
@@ -501,7 +571,9 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                 case .alreadyClaimed:
                     return true
                 case .claimed:
-                    let scheduled = MacrosRelauncher.relaunchCurrentProcess {
+                    let scheduled = ProcessRelauncher.relaunchCurrentProcess(
+                        serviceLabel: MacroPermissionsSnapshot.canonicalBundleId
+                    ) {
                         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
                             session.stopApp()
                         }

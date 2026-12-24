@@ -3,6 +3,7 @@ import CoreFoundation
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 
 /// Parse errors raised by `MacrosCLIOptions.parse(_:)`.
 public enum MacrosCLIParseError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -239,116 +240,6 @@ public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
     }
 }
 
-/// Non-blocking POSIX self-pipe (`FD_CLOEXEC`, `O_NONBLOCK`, `F_SETNOSIGPIPE`) used to wake
-/// `MacroDaemonRunner`'s `Darwin.poll(2)` loop immediately from background input, watcher, or UI threads.
-final class WakePipe: @unchecked Sendable {
-    private let lock = NSLock()
-    private var readFD: Int32
-    private var writeFD: Int32
-
-    init() throws {
-        var fds: [Int32] = [-1, -1]
-        if Darwin.pipe(&fds) != 0 {
-            let code = errno
-            throw OwoCtlError.ioError(
-                context: "pipe(WakePipe)",
-                code: code,
-                message: String(cString: Darwin.strerror(code))
-            )
-        }
-        do {
-            try Self.configure(fd: fds[0], noSigPipe: false)
-            try Self.configure(fd: fds[1], noSigPipe: true)
-        } catch {
-            _ = Darwin.close(fds[0])
-            _ = Darwin.close(fds[1])
-            throw error
-        }
-        self.readFD = fds[0]
-        self.writeFD = fds[1]
-    }
-
-    deinit {
-        close()
-    }
-
-    var readFileDescriptor: Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return readFD
-    }
-
-    /// Writes a single non-blocking wake byte; full-pipe `EAGAIN` is coalesced naturally.
-    func signal() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard writeFD >= 0 else { return }
-        var byte: UInt8 = 1
-        while true {
-            let n = Darwin.write(writeFD, &byte, 1)
-            if n < 0 && errno == EINTR { continue }
-            break
-        }
-    }
-
-    /// Drains all coalesced wake bytes without blocking.
-    func drain() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard readFD >= 0 else { return }
-        var buf = [UInt8](repeating: 0, count: 64)
-        while true {
-            let n = buf.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(readFD, base, raw.count)
-            }
-            if n > 0 { continue }
-            if n < 0 && errno == EINTR { continue }
-            break
-        }
-    }
-
-    func close() {
-        lock.lock()
-        let w = writeFD
-        let r = readFD
-        writeFD = -1
-        readFD = -1
-        lock.unlock()
-        if w >= 0 { _ = Darwin.close(w) }
-        if r >= 0 { _ = Darwin.close(r) }
-    }
-
-    private static func configure(fd: Int32, noSigPipe: Bool) throws {
-        let fdFlags = Darwin.fcntl(fd, F_GETFD)
-        if fdFlags < 0 || Darwin.fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) < 0 {
-            let code = errno
-            throw OwoCtlError.ioError(
-                context: "fcntl(WakePipe, FD_CLOEXEC)",
-                code: code,
-                message: String(cString: Darwin.strerror(code))
-            )
-        }
-        let statusFlags = Darwin.fcntl(fd, F_GETFL)
-        if statusFlags < 0 || Darwin.fcntl(fd, F_SETFL, statusFlags | O_NONBLOCK) < 0 {
-            let code = errno
-            throw OwoCtlError.ioError(
-                context: "fcntl(WakePipe, O_NONBLOCK)",
-                code: code,
-                message: String(cString: Darwin.strerror(code))
-            )
-        }
-        if noSigPipe && Darwin.fcntl(fd, F_SETNOSIGPIPE, 1) < 0 {
-            let code = errno
-            throw OwoCtlError.ioError(
-                context: "fcntl(WakePipe, F_SETNOSIGPIPE)",
-                code: code,
-                message: String(cString: Darwin.strerror(code))
-            )
-        }
-    }
-}
-
 private struct HotkeySourceBox: @unchecked Sendable {
     let source: GlobalHotkeySource
     init(_ source: GlobalHotkeySource) { self.source = source }
@@ -381,119 +272,6 @@ private final class InputEventQueue: @unchecked Sendable {
         let items = buffer
         buffer.removeAll(keepingCapacity: true)
         return items
-    }
-}
-
-/// Watches the parent directory of `owod.sock` (or nearest existing ancestor) using a kernel
-/// `O_EVTONLY` `DispatchSourceFileSystemObject` so `ReconnectMachine.onDirEvent()` fires immediately
-/// when `owod.sock` appears without polling.
-final class SocketDirWatcher: @unchecked Sendable {
-    private let lock = NSLock()
-    private let queue = DispatchQueue(label: "dev.owo.macros.socket-dir-watcher")
-    private let targetDirPath: String
-    private let onDirEvent: @Sendable () -> Void
-    private var watchedPath: String?
-    private var source: DispatchSourceFileSystemObject?
-    private var stopped = false
-
-    init(socketPath: String, onDirEvent: @escaping @Sendable () -> Void) {
-        self.targetDirPath = URL(fileURLWithPath: socketPath)
-            .deletingLastPathComponent()
-            .standardizedFileURL
-            .path
-        self.onDirEvent = onDirEvent
-    }
-
-    deinit {
-        stop()
-    }
-
-    func start() {
-        lock.lock()
-        guard !stopped else {
-            lock.unlock()
-            return
-        }
-        installWatchLocked(forceReopen: false)
-        lock.unlock()
-    }
-
-    func stop() {
-        lock.lock()
-        stopped = true
-        let src = source
-        source = nil
-        watchedPath = nil
-        lock.unlock()
-        src?.cancel()
-    }
-
-    /// Walks up from `targetDirPath` opening each candidate directly with `O_EVTONLY` (no `fileExists` TOCTOU).
-    private func openWatchableDirectory() -> (path: String, fd: Int32)? {
-        var current = URL(fileURLWithPath: targetDirPath, isDirectory: true).standardizedFileURL
-        for _ in 0..<16 {
-            let fd = Darwin.open(current.path, O_EVTONLY)
-            if fd >= 0 {
-                var st = stat()
-                if Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
-                    return (current.path, fd)
-                }
-                _ = Darwin.close(fd)
-            }
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path {
-                break
-            }
-            current = parent
-        }
-        return nil
-    }
-
-    private func installWatchLocked(forceReopen: Bool) {
-        guard !stopped else { return }
-        if !forceReopen, watchedPath == targetDirPath, source != nil {
-            return
-        }
-        guard let opened = openWatchableDirectory() else { return }
-        if !forceReopen, watchedPath == opened.path, source != nil {
-            _ = Darwin.close(opened.fd)
-            return
-        }
-
-        let oldSource = source
-        let fd = opened.fd
-        let path = opened.path
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .link, .delete],
-            queue: queue
-        )
-        src.setEventHandler { [weak self] in
-            guard let self else { return }
-            let eventData = src.data
-            self.onDirEvent()
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            guard !self.stopped, self.source === src else { return }
-            let mustReopen = eventData.contains(.rename) || eventData.contains(.delete)
-            let needsUpgrade = self.watchedPath != self.targetDirPath
-            if mustReopen || needsUpgrade {
-                self.installWatchLocked(forceReopen: mustReopen)
-            }
-        }
-        src.setCancelHandler {
-            _ = Darwin.close(fd)
-        }
-        self.source = src
-        self.watchedPath = path
-        src.resume()
-        oldSource?.cancel()
-
-        // Close the TOCTOU window where `targetDirPath` is created after falling back to an ancestor
-        // but before the ancestor DispatchSource resumes.
-        if path != targetDirPath, Darwin.access(targetDirPath, F_OK) == 0 {
-            installWatchLocked(forceReopen: false)
-        }
     }
 }
 
@@ -1092,7 +870,7 @@ public enum MacroDaemonRunner {
         _ snapshot: MacroPermissionsSnapshot,
         to client: OwoCtlClient<UnixSocketStream>
     ) throws {
-        let payload = try encodeToJSONObject(snapshot)
+        let payload = try snapshot.toStatePayload()
         _ = try client.publishState(StatePublishParams(
             serviceId: MacroDispatcher.canonicalServiceId,
             key: MacroPermissionsSnapshot.stateKey,
@@ -1107,7 +885,7 @@ public enum MacroDaemonRunner {
         _ snapshot: MacroPermissionsSnapshot,
         to client: OwoCtlClient<UnixSocketStream>,
         authServiceOnline: Bool,
-        lastReported: inout MacroPermissionsSnapshot?,
+        authPermLatch: AuthPermReportLatch,
         logError: ErrorLogger
     ) throws {
         try publishPermissions(snapshot, to: client)
@@ -1115,7 +893,7 @@ public enum MacroDaemonRunner {
             try reportPermissionsToAuthd(
                 snapshot,
                 to: client,
-                lastReported: &lastReported,
+                latch: authPermLatch,
                 logError: logError
             )
         }
@@ -1127,21 +905,24 @@ public enum MacroDaemonRunner {
     private static func reportPermissionsToAuthd<Transport: OwoCtlTransport>(
         _ snapshot: MacroPermissionsSnapshot,
         to client: OwoCtlClient<Transport>,
-        lastReported: inout MacroPermissionsSnapshot?,
+        latch: AuthPermReportLatch,
         logError: ErrorLogger
     ) throws {
-        if let prev = lastReported, prev.isAuthReportEquivalent(to: snapshot) {
+        guard let prepared = latch.prepareIfChanged(
+            bundleId: MacroPermissionsSnapshot.canonicalBundleId,
+            snapshot: snapshot
+        ) else {
             return
         }
         let params = ServiceCallParams(
-            serviceId: "auth",
-            action: "perm_report",
-            arguments: snapshot.authPermReportArguments(),
+            serviceId: AuthPermReport.serviceId,
+            action: AuthPermReport.action,
+            arguments: prepared.arguments,
             callStack: [MacroDispatcher.canonicalServiceId]
         )
         do {
             _ = try client.callService(params)
-            lastReported = snapshot
+            latch.markReported(prepared.token)
         } catch OwoCtlError.remoteError(let errObj) {
             logError("auth_perm_report_error", OwoCtlError.remoteError(errObj), [:])
         }
@@ -1204,7 +985,7 @@ public enum MacroDaemonRunner {
         discoveredLayerIds: inout Set<String>,
         cachedState: inout [String: StateEntry],
         authServiceOnline: inout Bool,
-        lastReportedAuthSnapshot: inout MacroPermissionsSnapshot?,
+        authPermLatch: AuthPermReportLatch,
         initialLKG: MacroLKGConfig,
         syncConfig: Bool,
         runtimeBridge: MacroDaemonRuntimeBridge?,
@@ -1227,12 +1008,12 @@ public enum MacroDaemonRunner {
                 logError: logError
             )
             authServiceOnline = discoveredAuthOnline
-            lastReportedAuthSnapshot = nil
+            authPermLatch.reset()
             if discoveredAuthOnline {
                 try reportPermissionsToAuthd(
                     permissionsSnapshot,
                     to: session.client,
-                    lastReported: &lastReportedAuthSnapshot,
+                    latch: authPermLatch,
                     logError: logError
                 )
             }
@@ -1506,7 +1287,7 @@ public enum MacroDaemonRunner {
         var discoveredLayerIds = Set<String>()
         var cachedState: [String: StateEntry] = [:]
         var authServiceOnline = false
-        var lastReportedAuthSnapshot: MacroPermissionsSnapshot? = nil
+        let authPermLatch = AuthPermReportLatch()
         var activeClient: OwoCtlClient<UnixSocketStream>? = nil
         var reconnectMachine = ReconnectMachine(
             seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53
@@ -1591,7 +1372,7 @@ public enum MacroDaemonRunner {
             client.close()
             activeClient = nil
             authServiceOnline = false
-            lastReportedAuthSnapshot = nil
+            authPermLatch.reset()
             switchableSink.replace(with: StandaloneControlPlaneSink())
             runtimeBridge?.recordConnectionChanged(false)
             if let error {
@@ -1620,7 +1401,7 @@ public enum MacroDaemonRunner {
                 discoveredLayerIds: &discoveredLayerIds,
                 cachedState: &cachedState,
                 authServiceOnline: &authServiceOnline,
-                lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
+                authPermLatch: authPermLatch,
                 initialLKG: initialLKG,
                 syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
                 runtimeBridge: runtimeBridge,
@@ -1706,7 +1487,10 @@ public enum MacroDaemonRunner {
         }
 
         let reconnectWakeFlag = ReconnectWakeFlag()
-        let dirWatcher = SocketDirWatcher(socketPath: socketPath) {
+        let dirWatcher = SocketDirectoryWatcher(
+            socketPath: socketPath,
+            queueLabel: "dev.owo.macros.socket-dir-watcher"
+        ) {
             reconnectWakeFlag.mark()
             wakePipe.signal()
         }
@@ -1778,7 +1562,7 @@ public enum MacroDaemonRunner {
                         updatedPermissions,
                         to: client,
                         authServiceOnline: authServiceOnline,
-                        lastReported: &lastReportedAuthSnapshot,
+                        authPermLatch: authPermLatch,
                         logError: logError
                     )
                 } catch OwoCtlError.remoteError(let errObj) {
@@ -1793,7 +1577,7 @@ public enum MacroDaemonRunner {
                 }
             }
 
-            // Standalone mode: honor `SocketDirWatcher` / `didWakeNotification` hooks and attempt background promotion.
+            // Standalone mode: honor `SocketDirectoryWatcher` / `didWakeNotification` hooks and attempt background promotion.
             guard let client = activeClient else {
                 if reconnectWakeFlag.consume(), !reconnectMachine.isSecurityHalted {
                     reconnectMachine.onDirEvent()
@@ -1817,7 +1601,7 @@ public enum MacroDaemonRunner {
                             discoveredLayerIds: &discoveredLayerIds,
                             cachedState: &cachedState,
                             authServiceOnline: &authServiceOnline,
-                            lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
+                            authPermLatch: authPermLatch,
                             initialLKG: runtimeBridge?.latestConfig ?? initialLKG,
                             syncConfig: true,
                             runtimeBridge: runtimeBridge,
@@ -1845,27 +1629,10 @@ public enum MacroDaemonRunner {
                     reconnectDeadlineMs: reconnectMachine.isSecurityHalted ? nil : nextReconnectAtMs
                 )
                 onPollWait?(timeoutMs)
-                var wakePfd = pollfd(fd: wakePipe.readFileDescriptor, events: Int16(POLLIN), revents: 0)
-                let rc = Darwin.poll(&wakePfd, 1, timeoutMs)
-                if rc < 0 && errno != EINTR {
-                    let code = errno
-                    logError(
-                        "wake_poll_error",
-                        OwoCtlError.ioError(
-                            context: "poll(wakePipe)",
-                            code: code,
-                            message: String(cString: Darwin.strerror(code))
-                        ),
-                        [:]
-                    )
-                    return 1
-                }
-                if rc > 0 && (wakePfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
-                    logError(
-                        "wake_poll_error",
-                        OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe error"),
-                        [:]
-                    )
+                do {
+                    _ = try pollSocketOrWake(socketFD: nil, wakePipe: wakePipe, timeoutMs: timeoutMs)
+                } catch {
+                    logError("wake_poll_error", error, [:])
                     return 1
                 }
                 continue
@@ -1873,53 +1640,33 @@ public enum MacroDaemonRunner {
 
             let frame: WireFrame
             do {
+                let timeoutMs: Int32
                 if !client.hasBufferedIncoming {
-                    let sockFD = client.socketFileDescriptor
-                    guard sockFD >= 0 else {
-                        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-                    }
-                    let timeoutMs = pollTimeoutMs(
+                    timeoutMs = pollTimeoutMs(
                         dispatcher: dispatcher,
                         nowMs: clock.nowMs(),
                         reconnectDeadlineMs: nil
                     )
                     onPollWait?(timeoutMs)
-                    var pfds = [
-                        pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0),
-                        pollfd(fd: wakePipe.readFileDescriptor, events: Int16(POLLIN), revents: 0),
-                    ]
-                    let rc = pfds.withUnsafeMutableBufferPointer { buf in
-                        Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
-                    }
-                    if rc < 0 {
-                        let code = errno
-                        if code == EINTR { continue }
-                        throw OwoCtlError.ioError(
-                            context: "poll",
-                            code: code,
-                            message: String(cString: Darwin.strerror(code))
-                        )
-                    }
-                    if rc == 0 { continue }
-                    if (pfds[1].revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
-                        logError(
-                            "wake_poll_error",
-                            OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe error"),
-                            [:]
-                        )
-                        return 1
-                    }
-                    if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
-                        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "invalid socket descriptor")
-                    }
-                    if (pfds[1].revents & Int16(POLLIN)) != 0 && !(shouldContinue?() ?? true) {
-                        break
-                    }
-                    guard (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 else {
-                        continue
-                    }
+                } else {
+                    timeoutMs = 0
                 }
-                frame = try client.nextWireFrame()
+                guard let nextFrame = try waitForFrameOrWake(
+                    client: client,
+                    wakePipe: wakePipe,
+                    timeoutMs: timeoutMs
+                ) else {
+                    continue
+                }
+                guard shouldContinue?() ?? true else { break }
+                frame = nextFrame
+            } catch OwoCtlError.ioError(let context, let code, let message) where context == "poll(wakePipe)" {
+                logError(
+                    "wake_poll_error",
+                    OwoCtlError.ioError(context: context, code: code, message: message),
+                    [:]
+                )
+                return 1
             } catch {
                 logError("transport_closed", error, [:])
                 if reconnectOnDisconnect || startedInStandalone {
@@ -1988,7 +1735,7 @@ public enum MacroDaemonRunner {
                             discoveredLayerIds: &discoveredLayerIds,
                             cachedState: cachedState,
                             authServiceOnline: &authServiceOnline,
-                            lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
+                            authPermLatch: authPermLatch,
                             permissionCoordinator: permissionCoordinator,
                             runtimeBridge: runtimeBridge,
                             logError: logError
@@ -2036,7 +1783,7 @@ public enum MacroDaemonRunner {
                         discoveredLayerIds: &discoveredLayerIds,
                         cachedState: cachedState,
                         authServiceOnline: &authServiceOnline,
-                        lastReportedAuthSnapshot: &lastReportedAuthSnapshot,
+                        authPermLatch: authPermLatch,
                         permissionCoordinator: permissionCoordinator,
                         runtimeBridge: runtimeBridge,
                         logError: logError
@@ -2059,7 +1806,7 @@ public enum MacroDaemonRunner {
                         cachedState.removeValue(forKey: cacheKey)
                         if delta.serviceId == "auth" && delta.key == "permissions.local" {
                             authServiceOnline = false
-                            lastReportedAuthSnapshot = nil
+                            authPermLatch.reset()
                         }
                     } else {
                         cachedState[cacheKey] = StateEntry(
@@ -2084,7 +1831,7 @@ public enum MacroDaemonRunner {
                         try reportPermissionsToAuthd(
                             permissionCoordinator.currentSnapshot(),
                             to: client,
-                            lastReported: &lastReportedAuthSnapshot,
+                            latch: authPermLatch,
                             logError: logError
                         )
                     } catch {
@@ -2124,7 +1871,7 @@ public enum MacroDaemonRunner {
                                     updatedPerms,
                                     to: client,
                                     authServiceOnline: authServiceOnline,
-                                    lastReported: &lastReportedAuthSnapshot,
+                                    authPermLatch: authPermLatch,
                                     logError: logError
                                 )
                             }
@@ -2175,7 +1922,7 @@ public enum MacroDaemonRunner {
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
         authServiceOnline: inout Bool,
-        lastReportedAuthSnapshot: inout MacroPermissionsSnapshot?,
+        authPermLatch: AuthPermReportLatch,
         permissionCoordinator: MacroPermissionCoordinator,
         runtimeBridge: MacroDaemonRuntimeBridge?,
         logError: ErrorLogger
@@ -2193,15 +1940,15 @@ public enum MacroDaemonRunner {
             errorEvent: "config_changed_discover_error",
             logError: logError
         )
-        let authBecameOnline = discoveredAuthOnline && (!authServiceOnline || lastReportedAuthSnapshot == nil)
+        let authBecameOnline = discoveredAuthOnline && (!authServiceOnline || authPermLatch.lastReportedPairs == nil)
         authServiceOnline = discoveredAuthOnline
         if !discoveredAuthOnline {
-            lastReportedAuthSnapshot = nil
+            authPermLatch.reset()
         } else if authBecameOnline {
             try reportPermissionsToAuthd(
                 permissionCoordinator.currentSnapshot(),
                 to: client,
-                lastReported: &lastReportedAuthSnapshot,
+                latch: authPermLatch,
                 logError: logError
             )
         }

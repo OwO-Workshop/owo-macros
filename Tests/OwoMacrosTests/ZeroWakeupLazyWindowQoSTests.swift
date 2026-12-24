@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import XCTest
 @testable import OwoCtlSwift
+@testable import OwoKit
 @testable import OwoMacros
 @testable import OwoMacrosUI
 

@@ -43,17 +43,17 @@ let package = Package(
         ),
         .target(
             name: "OwoMacros",
-            dependencies: ["OwoCtlSwift"],
+            dependencies: ["OwoCtlSwift", "OwoKit"],
             path: "Sources/OwoMacros/Core"
         ),
         .target(
             name: "OwoMacrosUI",
-            dependencies: ["OwoMacros", "OwoCtlSwift"],
+            dependencies: ["OwoMacros", "OwoCtlSwift", "OwoKit"],
             path: "Sources/OwoMacros/UI"
         ),
         .executableTarget(
             name: "owo-macrosd",
-            dependencies: ["OwoCtlSwift", "OwoMacros", "OwoMacrosUI"],
+            dependencies: ["OwoCtlSwift", "OwoKit", "OwoMacros", "OwoMacrosUI"],
             path: "Sources/OwoMacros/Daemon"
         ),
         .testTarget(
@@ -69,7 +69,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OwoMacrosTests",
-            dependencies: ["OwoMacros", "OwoMacrosUI", "OwoCtlSwift"],
+            dependencies: ["OwoMacros", "OwoMacrosUI", "OwoCtlSwift", "OwoKit"],
             path: "Tests/OwoMacrosTests"
         ),
     ]
