@@ -394,24 +394,19 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
     public static let doubleTapWindowKey = "macros.double_tap_window_ms"
     public static let holdThresholdKey = "macros.hold_threshold_ms"
     public static let seizeWootingUwUKey = "macros.seize_wooting_uwu"
-    public static let displayModeKey = "display.mode"
     public static let displayBiomeKey = "display.biome"
-    public static let displayPaletteKey = "display.palette"
-    public static let appearanceModeKey = "appearance.mode"
     public static let appearanceBiomeKey = "appearance.biome"
-    public static let appearancePaletteKey = "appearance.palette"
 
-    public static let defaultDisplayMode = "boring"
-    public static let defaultDisplayBiome = "ancient-temple"
-    public static let defaultDisplayPalette = "slate-dark"
+    public static let defaultDisplayBiome = "slate-dark"
+
+    private static let legacyDisplayPaletteKey = "display.palette"
+    private static let legacyAppearancePaletteKey = "appearance.palette"
 
     public let chordWindowMs: UInt64
     public let doubleTapWindowMs: UInt64
     public let holdThresholdMs: UInt64
     public let seizeWootingUwU: Bool
-    public let displayMode: String
     public let displayBiome: String
-    public let displayPalette: String
     public let configRev: UInt64
     public let standaloneDirtyKeys: [String]
 
@@ -420,11 +415,13 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         case doubleTapWindowMs = "double_tap_window_ms"
         case holdThresholdMs = "hold_threshold_ms"
         case seizeWootingUwU = "seize_wooting_uwu"
-        case displayMode = "display_mode"
         case displayBiome = "display_biome"
-        case displayPalette = "display_palette"
         case configRev = "config_rev"
         case standaloneDirtyKeys = "standalone_dirty_keys"
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case displayPalette = "display_palette"
     }
 
     public static let `default` = MacroLKGConfig()
@@ -434,9 +431,7 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         doubleTapWindowMs: UInt64 = DEFAULT_DOUBLE_TAP_WINDOW_MS,
         holdThresholdMs: UInt64 = DEFAULT_HOLD_THRESHOLD_MS,
         seizeWootingUwU: Bool = false,
-        displayMode: String = MacroLKGConfig.defaultDisplayMode,
         displayBiome: String = MacroLKGConfig.defaultDisplayBiome,
-        displayPalette: String = MacroLKGConfig.defaultDisplayPalette,
         configRev: UInt64 = 0,
         standaloneDirtyKeys: [String] = []
     ) {
@@ -444,9 +439,7 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         self.doubleTapWindowMs = Self.clamp(doubleTapWindowMs, min: 100, max: 600)
         self.holdThresholdMs = Self.clamp(holdThresholdMs, min: 200, max: 2_000)
         self.seizeWootingUwU = seizeWootingUwU
-        self.displayMode = Self.normalizeDisplayMode(displayMode)
         self.displayBiome = Self.normalizeToken(displayBiome, fallback: Self.defaultDisplayBiome)
-        self.displayPalette = Self.normalizeToken(displayPalette, fallback: Self.defaultDisplayPalette)
         self.configRev = configRev
         self.standaloneDirtyKeys = Array(Set(standaloneDirtyKeys)).sorted()
     }
@@ -457,9 +450,15 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         let doubleTap = try c.decodeIfPresent(UInt64.self, forKey: .doubleTapWindowMs) ?? DEFAULT_DOUBLE_TAP_WINDOW_MS
         let hold = try c.decodeIfPresent(UInt64.self, forKey: .holdThresholdMs) ?? DEFAULT_HOLD_THRESHOLD_MS
         let seize = try c.decodeIfPresent(Bool.self, forKey: .seizeWootingUwU) ?? false
-        let mode = try c.decodeIfPresent(String.self, forKey: .displayMode) ?? Self.defaultDisplayMode
-        let biome = try c.decodeIfPresent(String.self, forKey: .displayBiome) ?? Self.defaultDisplayBiome
-        let palette = try c.decodeIfPresent(String.self, forKey: .displayPalette) ?? Self.defaultDisplayPalette
+        let decodedBiome = Self.nonEmptyTrimmed(try c.decodeIfPresent(String.self, forKey: .displayBiome))
+        let biome: String
+        if let decodedBiome {
+            biome = decodedBiome
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            biome = Self.nonEmptyTrimmed(try legacy.decodeIfPresent(String.self, forKey: .displayPalette))
+                ?? Self.defaultDisplayBiome
+        }
         let rev = try c.decodeIfPresent(UInt64.self, forKey: .configRev) ?? 0
         let dirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
@@ -467,9 +466,7 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             doubleTapWindowMs: doubleTap,
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
-            displayMode: mode,
             displayBiome: biome,
-            displayPalette: palette,
             configRev: rev,
             standaloneDirtyKeys: dirty
         )
@@ -489,9 +486,7 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             doubleTapWindowMs: doubleTapWindowMs,
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
-            displayMode: displayMode,
             displayBiome: displayBiome,
-            displayPalette: displayPalette,
             configRev: configRev,
             standaloneDirtyKeys: []
         )
@@ -503,27 +498,22 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             doubleTapWindowMs: doubleTapWindowMs,
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
-            displayMode: displayMode,
             displayBiome: displayBiome,
-            displayPalette: displayPalette,
             configRev: configRev,
             standaloneDirtyKeys: keys
         )
     }
 
-    public func withDisplayTheme(
-        mode: String? = nil,
-        biome: String? = nil,
-        palette: String? = nil
-    ) -> MacroLKGConfig {
-        MacroLKGConfig(
+    public func withDisplayTheme(biome: String?) -> MacroLKGConfig {
+        guard let biome = Self.nonEmptyTrimmed(biome) else {
+            return self
+        }
+        return MacroLKGConfig(
             chordWindowMs: chordWindowMs,
             doubleTapWindowMs: doubleTapWindowMs,
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
-            displayMode: mode ?? displayMode,
-            displayBiome: biome ?? displayBiome,
-            displayPalette: palette ?? displayPalette,
+            displayBiome: biome,
             configRev: configRev,
             standaloneDirtyKeys: standaloneDirtyKeys
         )
@@ -579,16 +569,14 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             doubleTapWindowMs: doubleTap,
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
-            displayMode: displayMode,
             displayBiome: displayBiome,
-            displayPalette: displayPalette,
             configRev: configRev,
             standaloneDirtyKeys: Array(dirty)
         )
     }
 
-    /// Parses `macros.*` and global `display.*` / `appearance.*` keys from an `owod` `config.get` result dictionary
-    /// (supporting flat dotted keys or nested `"config"` / `"display"` / `"appearance"` maps).
+    /// Parses `macros.*` and authoritative `display.biome` (with legacy `display.palette` fallback only
+    /// when `display.biome` is absent) from an `owod` `config.get` result dictionary.
     public static func parse(fromConfigResult raw: [String: JSONValue]) -> MacroLKGConfig {
         let map = raw["config"]?.objectValue ?? raw
         let rev = raw["config_rev"]?.uintValue ?? 0
@@ -596,42 +584,49 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         let doubleTap = lookup(key: doubleTapWindowKey, in: map)?.uintValue ?? DEFAULT_DOUBLE_TAP_WINDOW_MS
         let hold = lookup(key: holdThresholdKey, in: map)?.uintValue ?? DEFAULT_HOLD_THRESHOLD_MS
         let seize = lookup(key: seizeWootingUwUKey, in: map)?.boolValue ?? false
-        let mode = lookup(key: displayModeKey, in: map)?.stringValue
-            ?? lookup(key: appearanceModeKey, in: map)?.stringValue
-            ?? defaultDisplayMode
-        let biome = lookup(key: displayBiomeKey, in: map)?.stringValue
-            ?? lookup(key: appearanceBiomeKey, in: map)?.stringValue
-            ?? defaultDisplayBiome
-        let palette = lookup(key: displayPaletteKey, in: map)?.stringValue
-            ?? lookup(key: appearancePaletteKey, in: map)?.stringValue
-            ?? defaultDisplayPalette
+        let biome = parseDisplayBiome(in: map) ?? defaultDisplayBiome
         return MacroLKGConfig(
             chordWindowMs: chord,
             doubleTapWindowMs: doubleTap,
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
-            displayMode: mode,
             displayBiome: biome,
-            displayPalette: palette,
             configRev: rev,
             standaloneDirtyKeys: []
         )
     }
 
     public static func isDisplayOrAppearanceKey(_ key: String) -> Bool {
-        key == displayModeKey
-            || key == displayBiomeKey
-            || key == displayPaletteKey
-            || key == appearanceModeKey
-            || key == appearanceBiomeKey
-            || key == appearancePaletteKey
-            || key.hasPrefix("display.")
-            || key.hasPrefix("appearance.")
+        key.hasPrefix("display.") || key.hasPrefix("appearance.")
     }
 
-    private static func normalizeDisplayMode(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return trimmed == "fun" ? "fun" : defaultDisplayMode
+    /// Resolves `display.biome` (falling back to `appearance.biome`, then legacy `display.palette` /
+    /// `appearance.palette` only when biome is absent) across flat dotted and nested maps.
+    static func parseDisplayBiome(in map: [String: JSONValue]) -> String? {
+        lookupNonEmptyString(key: displayBiomeKey, in: map)
+            ?? lookupNonEmptyString(key: appearanceBiomeKey, in: map)
+            ?? lookupNonEmptyString(key: legacyDisplayPaletteKey, in: map)
+            ?? lookupNonEmptyString(key: legacyAppearancePaletteKey, in: map)
+    }
+
+    static func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func lookupNonEmptyString(key: String, in map: [String: JSONValue]) -> String? {
+        if let direct = nonEmptyTrimmed(map[key]?.stringValue) {
+            return direct
+        }
+        let parts = key.split(separator: ".", maxSplits: 1)
+        if parts.count == 2 {
+            return nonEmptyTrimmed(map[String(parts[0])]?.objectValue?[String(parts[1])]?.stringValue)
+        }
+        return nil
     }
 
     private static func normalizeToken(_ raw: String, fallback: String) -> String {
@@ -802,10 +797,10 @@ public final class MacroVault: Sendable {
     }
 
     /// Best-effort read of `~/.owo/global/config.json` (respecting `OWO_HOME` or vault parent root)
-    /// for standalone display theme hydration when `owod.sock` is unavailable.
+    /// for standalone `display.biome` hydration when `owod.sock` is unavailable.
     public func loadGlobalDisplayConfig(
         environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> (mode: String?, biome: String?, palette: String?)? {
+    ) -> String? {
         let owoHomeURL: URL
         if let envHome = environment["OWO_HOME"], !envHome.isEmpty {
             owoHomeURL = URL(fileURLWithPath: envHome, isDirectory: true)
@@ -826,10 +821,11 @@ public final class MacroVault: Sendable {
         return Self.readOptionalGlobalDisplayConfig(at: globalConfigURL)
     }
 
-    /// Safely reads optional display/appearance keys from a JSON config file (refusing symlinks, ignoring ENOENT).
+    /// Safely reads `display.biome` (with legacy `palette` fallback only when `biome` is absent)
+    /// from a JSON config file, refusing symlinks and ignoring ENOENT.
     public static func readOptionalGlobalDisplayConfig(
         at url: URL
-    ) -> (mode: String?, biome: String?, palette: String?)? {
+    ) -> String? {
         let path = url.standardizedFileURL.path
         guard (try? verifyNoAncestorSymlinks(forPath: path)) != nil else {
             return nil
@@ -871,26 +867,7 @@ public final class MacroVault: Sendable {
             return nil
         }
         let map = decoded["config"]?.objectValue ?? decoded
-        func lookupStr(_ dotted: String) -> String? {
-            if let s = map[dotted]?.stringValue, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return s
-            }
-            let parts = dotted.split(separator: ".", maxSplits: 1)
-            if parts.count == 2,
-               let s = map[String(parts[0])]?.objectValue?[String(parts[1])]?.stringValue,
-               !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                return s
-            }
-            return nil
-        }
-        let mode = lookupStr(MacroLKGConfig.displayModeKey) ?? lookupStr(MacroLKGConfig.appearanceModeKey)
-        let biome = lookupStr(MacroLKGConfig.displayBiomeKey) ?? lookupStr(MacroLKGConfig.appearanceBiomeKey)
-        let palette = lookupStr(MacroLKGConfig.displayPaletteKey) ?? lookupStr(MacroLKGConfig.appearancePaletteKey)
-        if mode == nil && biome == nil && palette == nil {
-            return nil
-        }
-        return (mode, biome, palette)
+        return MacroLKGConfig.parseDisplayBiome(in: map)
     }
 
     // MARK: - Low-level Hardened POSIX Storage Helpers
